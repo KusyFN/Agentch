@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+*.sqlite*
+*.m4a
+*.wav
+*.flac
+*.mp3
+.claude/settings.local.json
