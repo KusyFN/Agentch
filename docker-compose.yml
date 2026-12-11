@@ -1,4 +1,14 @@
 # The API never receives the OpenAI key; only the worker does.
+# Resource limits are concrete defaults; override them through .env (see docs/operations.md).
+# The optional file-secret mode lives in docker-compose.secrets.yml.
+
+x-logging: &bounded-logs
+  # Bounded local logs: at most max-size x max-file per container.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   api:
     build: .
@@ -7,10 +17,30 @@ services:
       AGENTCH_DATA_DIR: /data
       AGENTCH_TIMEZONE: ${AGENTCH_TIMEZONE:-UTC}
     volumes:
+      # Persistent: SQLite (WAL) and stored audio. Never tmpfs.
       - agentch-data:/data
     ports:
       # Bound to localhost. Put a TLS reverse proxy in front before exposing it to a device.
       - "127.0.0.1:8080:8080"
+    cpus: ${AGENTCH_API_CPUS:-1.0}
+    mem_limit: ${AGENTCH_API_MEMORY:-512m}
+    memswap_limit: ${AGENTCH_API_MEMORY:-512m}
+    pids_limit: ${AGENTCH_API_PIDS:-128}
+    security_opt:
+      - no-new-privileges:true
+    logging: *bounded-logs
+    healthcheck:
+      # Liveness via the existing unauthenticated /healthz route, inside the container
+      # (python is in the image; curl is not). No port is added.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
 
   worker:
@@ -22,9 +52,22 @@ services:
       AGENTCH_TRANSCRIPTION_PROVIDER: ${AGENTCH_TRANSCRIPTION_PROVIDER:?set to openai or fake}
       AGENTCH_OPENAI_MODEL: ${AGENTCH_OPENAI_MODEL:-}
       AGENTCH_TRANSCRIPTION_LANGUAGE: ${AGENTCH_TRANSCRIPTION_LANGUAGE:-ja}
+      AGENTCH_MAX_AUDIO_DURATION_SECONDS: ${AGENTCH_MAX_AUDIO_DURATION_SECONDS:-7200}
+      # Env mode (default). In file-secret mode docker-compose.secrets.yml blanks this
+      # and points the worker at a mounted key file instead.
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - agentch-data:/data
+    cpus: ${AGENTCH_WORKER_CPUS:-1.0}
+    # Sized for the default 7200 s duration cap; the PCM pipeline is in memory
+    # (see "Resource limits" in docs/operations.md before lowering it).
+    mem_limit: ${AGENTCH_WORKER_MEMORY:-4g}
+    memswap_limit: ${AGENTCH_WORKER_MEMORY:-4g}
+    pids_limit: ${AGENTCH_WORKER_PIDS:-64}
+    security_opt:
+      - no-new-privileges:true
+    logging: *bounded-logs
+    # No healthcheck: the worker serves no route. Docker restarts it if the process exits.
     restart: unless-stopped
 
 volumes:
