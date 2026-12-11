@@ -319,6 +319,17 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
         "duration_ms": row["duration_ms"],
         "speech_ms": row["speech_ms"],
         "segment_count": row["segment_count"],
+        # Null unless an admin erased this recording's transcript (FR-07). Never contains erased text.
+        "transcript_erasure": (
+            {
+                "erased": True,
+                "erasure_id": row["transcript_erasure_id"],
+                "erased_at": iso_from_ms(row["transcript_erased_at_ms"]),
+                "segments_erased": row["transcript_segments_erased"],
+                "tasks_erased": row["transcript_tasks_erased"],
+            }
+            if row["transcript_erasure_id"] is not None else None
+        ),
         "diarization_status": row["diarization_status"],
         "transcription": {
             "provider": row["transcription_provider"],

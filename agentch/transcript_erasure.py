@@ -1,0 +1,204 @@
+"""Recording-wide transcript erasure (FR-07): an explicit admin text deletion, not audio deletion.
+
+Two steps, both admin scope and both POST (no GET ever deletes):
+
+1. preview: counts what would be deleted and returns an opaque preview_token. The token is a
+   SHA-256 fingerprint over the recording id, its status, its job state, the recording's
+   transcript_mutations counter and the ids/versions (never the text, notes or names) of every
+   row that would be deleted. The counter is bumped by triggers on every insert, update or delete
+   of a deletable row, so a note-only or name-only edit within the same millisecond still yields
+   a different token; it never decreases, so an earlier token cannot become valid again by
+   reverting a value. It contains no time, so an unchanged recording keeps the same token.
+   Rows of this recording linked to a segment of another recording (or vice versa) are refused
+   with 409 inconsistent_transcript_links; neither recording is changed.
+2. confirm: inside one BEGIN IMMEDIATE transaction the fingerprint is recomputed and compared;
+   a mismatch is 409 and nothing is deleted. On match the rows are deleted and one marker row
+   is inserted into transcript_erasures. Any failure rolls the whole transaction back.
+
+A repeated confirm for an already erased recording returns the existing marker (changed: false).
+There is no restore operation. Database triggers (db.SCHEMA) refuse any later insert of segments,
+revisions, tasks or speaker slots for an erased recording, so no worker, retry, dedup or admin
+route can repopulate it.
+
+Only recordings with status 'transcribed' whose job (if any) is 'succeeded' are eligible: such a
+job is never claimed again and /jobs/{id}/retry refuses transcribed recordings. Queued, processing
+and failed recordings are refused (failed jobs can be retried and could republish text).
+
+Deleted per recording: task_due_revalidations of its tasks, task_candidates (incl. review and
+completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
+and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
+their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
+(its private reason is clock metadata, not transcript text) and api_tokens.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from agentch.timeutil import iso_from_ms
+
+FINGERPRINT_VERSION = b"agentch-transcript-erasure-v2"  # v2 adds the mutation counter
+ELIGIBLE_RECORDING_STATUS = "transcribed"
+ELIGIBLE_JOB_STATUS = "succeeded"
+
+
+class ErasureError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class ErasurePlan:
+    recording_id: str
+    preview_token: str
+    segments: int
+    revisions: int
+    tasks: int
+    due_revalidations: int
+    speakers: int
+
+    def counts(self) -> dict[str, int]:
+        return {
+            "segments": self.segments,
+            "segment_revisions": self.revisions,
+            "tasks": self.tasks,
+            "task_due_revalidations": self.due_revalidations,
+            "speakers": self.speakers,
+        }
+
+
+# Each query streams (id-like, state-like) tuples in a fixed order; text columns are never read.
+_FINGERPRINT_QUERIES = (
+    ("segments", "SELECT id, chunk_id, start_ms, end_ms, speaker_label FROM segments WHERE recording_id = ? ORDER BY id"),
+    ("revisions", "SELECT id, segment_id, version, action FROM segment_revisions WHERE recording_id = ? ORDER BY id"),
+    ("tasks", """SELECT id, segment_id, review_state, reviewed_at_ms, completed_at_ms, review_evidence_version,
+                        due_clock_revision FROM task_candidates WHERE recording_id = ? ORDER BY id"""),
+    ("due_revalidations", """SELECT v.id, v.task_id FROM task_due_revalidations AS v
+                             JOIN task_candidates AS t ON t.id = v.task_id WHERE t.recording_id = ? ORDER BY v.id"""),
+    ("speakers", """SELECT label, speaker_id, is_self, name_updated_at_ms FROM recording_speakers
+                    WHERE recording_id = ? ORDER BY label"""),
+)
+
+
+# Logically inconsistent legacy links (never written by this codebase). Each returns a row when a
+# revision or task labelled with one recording cites a segment of another, in either direction.
+# Erasure refuses such a recording instead of deleting rows labelled with another recording.
+_CROSS_LINK_QUERIES = (
+    """SELECT 1 FROM segments AS s JOIN segment_revisions AS r ON r.segment_id = s.id
+       WHERE s.recording_id = ?1 AND r.recording_id IS NOT s.recording_id LIMIT 1""",
+    """SELECT 1 FROM segment_revisions AS r JOIN segments AS s ON s.id = r.segment_id
+       WHERE r.recording_id = ?1 AND s.recording_id IS NOT r.recording_id LIMIT 1""",
+    """SELECT 1 FROM segments AS s JOIN task_candidates AS t ON t.segment_id = s.id
+       WHERE s.recording_id = ?1 AND t.recording_id IS NOT s.recording_id LIMIT 1""",
+    """SELECT 1 FROM task_candidates AS t JOIN segments AS s ON s.id = t.segment_id
+       WHERE t.recording_id = ?1 AND s.recording_id IS NOT t.recording_id LIMIT 1""",
+)
+
+
+def erasure_marker(conn: sqlite3.Connection, recording_id: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM transcript_erasures WHERE recording_id = ?", (recording_id,)).fetchone()
+
+
+def marker_view(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "erasure_id": row["erasure_id"],
+        "erased_at": iso_from_ms(row["erased_at_ms"]),
+        "erased_counts": {
+            "segments": row["segments_erased"],
+            "segment_revisions": row["revisions_erased"],
+            "tasks": row["tasks_erased"],
+            "task_due_revalidations": row["due_revalidations_erased"],
+            "speakers": row["speakers_erased"],
+        },
+    }
+
+
+def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
+    """Raises ErasureError when the recording is missing, already erased or not in a safe state."""
+    recording = conn.execute("SELECT status FROM recordings WHERE id = ?", (recording_id,)).fetchone()
+    if recording is None:
+        raise ErasureError(404, "recording_not_found", "No recording with this id.")
+    if erasure_marker(conn, recording_id) is not None:
+        raise ErasureError(409, "transcript_already_erased", "The transcript of this recording is already erased.")
+    job = conn.execute(
+        "SELECT status, inflight_chunk_id FROM jobs WHERE recording_id = ?", (recording_id,)
+    ).fetchone()
+    if recording["status"] != ELIGIBLE_RECORDING_STATUS or (
+        job is not None and (job["status"] != ELIGIBLE_JOB_STATUS or job["inflight_chunk_id"] is not None)
+    ):
+        raise ErasureError(
+            409, "recording_not_erasable",
+            "Only successfully transcribed recordings whose job has finished can be erased; queued, processing "
+            "and failed recordings (whose jobs may still publish or be retried) are refused.",
+        )
+    for sql in _CROSS_LINK_QUERIES:
+        if conn.execute(sql, (recording_id,)).fetchone() is not None:
+            raise ErasureError(
+                409, "inconsistent_transcript_links",
+                "Some transcript rows of this recording are linked to a segment of another recording; nothing was "
+                "erased. Repair the inconsistent rows first.",
+            )
+    mutation = conn.execute(
+        "SELECT counter FROM transcript_mutations WHERE recording_id = ?", (recording_id,)
+    ).fetchone()
+    digest = hashlib.sha256()
+    digest.update(FINGERPRINT_VERSION)
+    for part in (recording_id, recording["status"], job["status"] if job else "-",
+                 str(mutation["counter"] if mutation else 0)):
+        digest.update(b"\x1f" + part.encode())
+    counts: dict[str, int] = {}
+    for name, sql in _FINGERPRINT_QUERIES:
+        digest.update(b"\x1e" + name.encode())
+        count = 0
+        for row in conn.execute(sql, (recording_id,)):  # streamed, never materialized
+            digest.update(repr(tuple(row)).encode() + b"\n")
+            count += 1
+        counts[name] = count
+    return ErasurePlan(
+        recording_id=recording_id, preview_token="tep_" + digest.hexdigest(), segments=counts["segments"],
+        revisions=counts["revisions"], tasks=counts["tasks"], due_revalidations=counts["due_revalidations"],
+        speakers=counts["speakers"],
+    )
+
+
+def confirm(
+    conn: sqlite3.Connection, recording_id: str, preview_token: str, *, now_ms: int, token_id: int | None
+) -> tuple[sqlite3.Row, bool]:
+    """Must run inside db.transaction(). Returns (marker row, changed)."""
+    existing = erasure_marker(conn, recording_id)
+    if existing is not None:
+        return existing, False
+    plan = build_plan(conn, recording_id)
+    if not hmac.compare_digest(plan.preview_token, preview_token):
+        raise ErasureError(
+            409, "stale_preview", "The recording changed since the preview (or the token is wrong); preview again."
+        )
+    conn.execute(
+        """DELETE FROM task_due_revalidations WHERE task_id IN
+               (SELECT id FROM task_candidates WHERE recording_id = ?)""",
+        (recording_id,),
+    )
+    conn.execute("DELETE FROM task_candidates WHERE recording_id = ?", (recording_id,))
+    conn.execute("DELETE FROM segment_revisions WHERE recording_id = ?", (recording_id,))
+    # Rows of another recording that point at these segments were refused by build_plan, so a
+    # remaining foreign key reference here fails the statement and rolls everything back.
+    conn.execute("DELETE FROM segments WHERE recording_id = ?", (recording_id,))
+    conn.execute("DELETE FROM recording_speakers WHERE recording_id = ?", (recording_id,))
+    conn.execute(
+        """INSERT INTO transcript_erasures (recording_id, erasure_id, erased_at_ms, segments_erased, revisions_erased,
+               tasks_erased, due_revalidations_erased, speakers_erased, created_by_token_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (recording_id, f"era_{uuid.uuid4().hex}", now_ms, plan.segments, plan.revisions, plan.tasks,
+         plan.due_revalidations, plan.speakers, token_id),
+    )
+    marker = erasure_marker(conn, recording_id)
+    assert marker is not None
+    return marker, True

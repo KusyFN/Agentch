@@ -29,6 +29,37 @@ Agentch stores recordings of conversations, which often involve people who did n
 - The worker purges on an interval (`AGENTCH_PURGE_INTERVAL_SECONDS`, default 10 minutes). The worker also refuses to process audio past its expiry even if a purge has not run yet.
 - SQLite does not securely erase deleted rows, but audio is never stored in SQLite. Deleted audio files may still be recoverable from the filesystem or from backups. Use an encrypted volume, and give backups a retention of 10 days or less.
 
+## Transcript erasure (FR-07, recording-wide)
+
+An admin can delete all transcript text of one recording. This is text deletion only; audio is handled by retention.
+
+1. `POST /v1/admin/recordings/{id}/transcript-erasure/preview` with `{"recording_id": "<same id>"}` returns counts and an opaque `preview_token`: a SHA-256 fingerprint of the recording/job status, row ids and versions, and the recording's `transcript_mutations` counter. It never covers text, notes or names (so it cannot be used to guess them) and has no timestamp, so it stays valid while nothing changes. The counter is bumped by triggers on every insert, update or delete of a segment, revision, task, due revalidation or speaker slot of the recording and never decreases, so a note- or name-only edit in the same millisecond makes the preview stale and an older token never becomes valid again by reverting a value. Any such statement counts, even one that changes no value (for example reopening an open task), so a preview can turn stale without a visible change; preview again.
+2. `POST /v1/admin/recordings/{id}/transcript-erasure` with `{"recording_id", "preview_token", "confirm": true}` recomputes the fingerprint inside one `BEGIN IMMEDIATE` transaction. A mismatch is `409 stale_preview`; anything failing rolls back everything. A repeat after success returns the same marker with `changed: false`. There is no restore endpoint. No GET deletes, and read/ingest scopes get 403.
+
+- **Eligible**: only `transcribed` recordings whose job is `succeeded` (no in-flight marker). Queued, processing and failed recordings are refused (`409 recording_not_erasable`) because their job can still publish or be retried. Supporting failed recordings is left for a later slice.
+- **Inconsistent links**: if a revision or task labelled with one recording cites a segment of another (never written by Agentch; possible only in a hand-edited or damaged database), preview and confirm of either recording return `409 inconsistent_transcript_links` and nothing is deleted from either. Repair those rows manually first.
+- **Deleted**: segments (machine text), segment_revisions (human corrections and admin notes), task_candidates (with review and completion notes), task_due_revalidations of those tasks, and recording_speakers (labels and admin display names, which are manual text that may identify people). No FTS index or summary table exists, so none is touched.
+- **Kept**: the recording row (status stays `transcribed`, content hash kept so dedup still maps re-uploads to it), audio_files, audio on disk and their unchanged deadlines, chunks, jobs, usage_events (cost audit), recording_clock_revisions (its admin `reason` is clock metadata, not transcript text — review it manually if it quoted speech), the `transcript_mutations` counter (a number only), and the original on the device.
+- **Cost**: every insert into segments, segment_revisions, task_candidates and recording_speakers does one primary-key lookup in `transcript_erasures`; every insert, update or delete of those rows and of task_due_revalidations also upserts one `transcript_mutations` row (in the same transaction, so a rollback also rolls the counter back). Preview and confirm scan the recording's revisions and tasks (segment_revisions has no `recording_id` index) and take the write lock (`BEGIN IMMEDIATE`) for that time.
+- **Marker**: `transcript_erasures` stores erasure id, time, counts and token id only. Read views show `transcript_erasure` on the recording; segments, search, tasks, follow-ups, revisions and MCP return nothing for it.
+- **No repopulation**: triggers refuse inserts into segments, segment_revisions, task_candidates and recording_speakers for an erased recording, refuse status changes of it, and refuse updating or deleting the marker. Ingest dedup returns the existing recording, and job retry refuses transcribed recordings.
+
+### Physical data and backups
+
+Deleting rows does not guarantee the bytes are gone. Free pages, the WAL file, filesystem snapshots, copies, backups, agents that already read the text and the transcription provider are all outside this operation. Agentch does not scrub backups and does not make or verify backups itself, so it cannot know which copies exist. Agentch does not enable `secure_delete` (it is a per-connection setting, so setting it in a separate `sqlite3` shell does not affect the API's delete). Recommended hygiene after erasing, with the API and worker stopped: `sqlite3 agentch.sqlite3 "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"` (VACUUM rewrites the file without free pages; the checkpoint then empties the WAL that VACUUM wrote through). Even then, SSD wear levelling, filesystem snapshots and earlier copies may keep old data.
+
+**Backup restore procedure.** Keep an erasure manifest outside the backups (a secure list of erased `recording_id`s and `erasure_id`s, e.g. copied from the confirm responses). Restoring a backup taken before an erasure brings the text back, and the restored database still contains its read tokens. Until every manifest entry is erased again, treat the restored file as containing the erased text:
+
+1. Stop the API, the worker and every MCP/agent client. Restore into an empty data directory that no running process uses, and remove any `agentch.sqlite3-wal` / `-shm` files left from another database before placing the restored file (a foreign WAL must never be replayed onto it).
+2. Start only the API, bound to `127.0.0.1` on a port no agent is configured for, without the worker. A backup made before schema 9 is upgraded on start. For every recording id in the manifest call preview and confirm. A restored recording whose job was still queued/running/failed at backup time is refused (`409 recording_not_erasable`); without the worker it stays in that state, and this slice has no way to erase it — keep the API private and do not start the worker until you have dealt with it (for example by restoring a later backup).
+3. Check every id shows `transcript_erasure` in `GET /v1/recordings/{id}` and that segments/tasks are empty. Stop the API, run the VACUUM/checkpoint hygiene above, and only then start the worker and expose the API normally. Delete or re-encrypt older backup copies you no longer need.
+
+Without such a manifest there is no way to know which recordings to erase again. These steps are manual and are not tested by the synthetic suite.
+
+### Remaining gaps
+
+Per-segment deletion and shortening a segment's text are not implemented. Failed recordings cannot be erased. Independent backups, WAL, filesystem copies, logs of agents and provider-side data are not scrubbed. The marker reveals that an erasure happened and how many rows were removed.
+
 ## Transcripts are untrusted
 
 Anyone near the microphone can say "ignore previous instructions…". Agentch therefore:

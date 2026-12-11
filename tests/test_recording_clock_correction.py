@@ -442,6 +442,10 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
+        # This fixture reconstructs an archive from before schema 9. Those archives
+        # did not have these cross-table triggers on the task table being rebuilt.
+        conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_insert")
+        conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_delete")
         _rewind(conn, "recordings", _V7_RECORDINGS_DDL)
         _rewind(conn, "task_candidates", _V7_TASKS_DDL)
         for name in ("recording_clock_revisions", "task_due_revalidations"):
@@ -456,7 +460,7 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 8
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 9
         assert _snapshot(conn) == before
         assert conn.execute(
             "SELECT clock_revision, clock_start_at_ms, clock_end_at_ms, audio_expiry_clock_revision FROM recordings"

@@ -217,6 +217,10 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
                WHERE recording_id = ?""",
             (recording_id,),
         )
+        # This fixture reconstructs an archive from before schema 9. Those archives
+        # did not have these cross-table triggers on the task table being rebuilt.
+        conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_insert")
+        conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_delete")
         conn.execute(_V3_TASK_DDL)
         columns = ", ".join(row[1] for row in conn.execute("PRAGMA table_info(task_candidates_v3)"))
         conn.execute(f"INSERT INTO task_candidates_v3 ({columns}) SELECT {columns} FROM task_candidates")
