@@ -88,7 +88,7 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
         params.append(filters.speaker_name_norm)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     sql = f"""{_SEGMENT_SELECT} WHERE {where}
-              ORDER BY r.occurred_at_ms DESC, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
+              ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
     return conn.execute(sql, [*params, filters.limit, filters.offset]).fetchall()
 
 
@@ -108,7 +108,7 @@ def list_recordings(
         params.append(end_ms)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
-        f"{_RECORDING_SELECT} WHERE {where} ORDER BY r.occurred_at_ms DESC, r.id LIMIT ? OFFSET ?",
+        f"{_RECORDING_SELECT} WHERE {where} ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, r.id LIMIT ? OFFSET ?",
         [*params, limit, offset],
     ).fetchall()
 
@@ -152,7 +152,7 @@ def list_tasks(
         clauses.append("t.completed_at_ms IS NOT NULL")
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
-        f"{_TASK_SELECT} WHERE {where} ORDER BY r.occurred_at_ms DESC, s.start_ms, t.id LIMIT ? OFFSET ?",
+        f"{_TASK_SELECT} WHERE {where} ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, s.start_ms, t.id LIMIT ? OFFSET ?",
         [*params, limit, offset],
     ).fetchall()
 

@@ -77,7 +77,7 @@ Each result contains:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/recordings?from_date&to_date&limit&offset` | Lists recording metadata, including recording time, retention state and provenance. A date filter applies to the trusted source start and excludes recordings with unknown recording time. |
+| `GET /v1/recordings?from_date&to_date&limit&offset` | Lists recording metadata, including recording time, retention state and provenance. A date filter applies to the trusted source start and excludes recordings with unknown recording time. Without a date filter, unknown-time items follow source-dated items; their order uses receipt time only within the unknown group. |
 | `GET /v1/recordings/{recording_id}` | Returns metadata plus `speakers` (labels and admin names). |
 | `GET /v1/recordings/{recording_id}/segments?limit&offset` | Returns the full transcript in time order. |
 | `GET /v1/tasks?review_state&commitment&recording_id&completion&limit&offset` | Lists task candidates. `completion` is `open` or `completed`; when it is omitted, both are listed. |

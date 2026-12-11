@@ -246,3 +246,25 @@ def test_recheck_rederives_legacy_dates_per_chunk_and_preserves_admin_state(
     after = tasks[version_3_archive["after_id"]]
     assert after["due"]["date"] == "2026-12-02" and after["due"]["reference"] == "chunk_local_date"
     assert [f["task_id"] for f in harness.get("/v1/follow-ups").json()["follow_ups"]] == [after["task_id"]]
+
+
+def test_recheck_counts_only_legacy_candidates_with_derived_dates(harness: Harness) -> None:
+    _transcribed(harness, ["2026-12-02までに送ります。", "来週までに返します。"],
+                 recorded_at="2026-11-30T10:00:00+09:00", seed=188)
+    conn = sqlite3.connect(harness.settings.db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        before = [tuple(row) for row in conn.execute("SELECT * FROM task_candidates")]
+        assert len(before) == 2
+        assert recheck_legacy_due_dates(conn, ZoneInfo("Asia/Tokyo")).examined == 0
+        assert [tuple(row) for row in conn.execute("SELECT * FROM task_candidates")] == before
+    finally:
+        conn.close()
+
+
+def test_new_receipt_with_unknown_time_does_not_outrank_dated_history(harness: Harness) -> None:
+    dated = _transcribed(harness, ["合成の順序", "順序の対照"],
+                         recorded_at="2026-11-30T10:00:00+09:00", seed=189)
+    unknown = _transcribed(harness, ["合成の順序", "順序の対照"], seed=190)
+    rows = harness.get("/v1/recordings").json()["recordings"]
+    assert [row["recording_id"] for row in rows] == [dated, unknown]

@@ -48,6 +48,7 @@ def recheck_legacy_due_dates(conn: sqlite3.Connection, tz: ZoneInfo) -> DueReche
            JOIN chunks AS c ON c.id = s.chunk_id
            JOIN recordings AS r ON r.id = t.recording_id
            WHERE t.due_date_reference IS NULL AND t.due_text IS NOT NULL
+             AND t.due_date_basis IN ('relative_to_recording_time', 'month_day_year_inferred')
            ORDER BY t.id"""
     ).fetchall()
     unchanged = changed = cleared = skipped = 0
