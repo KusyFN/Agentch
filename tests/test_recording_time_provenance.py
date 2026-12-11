@@ -23,6 +23,32 @@ from agentch.providers import FakeTranscriptionProvider
 _START_BEFORE_MIDNIGHT = "2026-11-30T23:59:57.500+09:00"
 
 
+# Verbatim task table columns and constraints from schema 3 (44902a6);
+# the temporary name allows copying test rows without relying on DROP COLUMN.
+_V3_TASK_DDL = """
+CREATE TABLE task_candidates_v3 (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    segment_id INTEGER NOT NULL REFERENCES segments(id),
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('commitment', 'request', 'deadline')),
+    commitment TEXT NOT NULL CHECK (commitment IN ('explicit', 'uncertain')),
+    owner_label TEXT CHECK (owner_label IS NULL OR owner_label GLOB '[A-Z]'),
+    due_text TEXT,
+    due_date TEXT,
+    due_date_basis TEXT,
+    review_state TEXT NOT NULL DEFAULT 'pending' CHECK (review_state IN ('pending', 'accepted', 'dismissed')),
+    review_note TEXT,
+    reviewed_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    -- Set only by an admin, and only while review_state = 'accepted'. NULL means open.
+    -- Clearing it reopens the task; completion never deletes the row or its citation.
+    completed_at_ms INTEGER,
+    completion_note TEXT
+);
+"""
+
+
 def _transcribed(harness: Harness, texts_for: list[str], *, seed: int, recorded_at: str | None = None) -> str:
     texts: dict[str, list[str]] = {}
     worker = harness.make_worker(FakeTranscriptionProvider(script=texts_script(texts)))
@@ -176,7 +202,11 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
                WHERE recording_id = ?""",
             (recording_id,),
         )
-        conn.execute("ALTER TABLE task_candidates DROP COLUMN due_date_reference")
+        conn.execute(_V3_TASK_DDL)
+        columns = ", ".join(row[1] for row in conn.execute("PRAGMA table_info(task_candidates_v3)"))
+        conn.execute(f"INSERT INTO task_candidates_v3 ({columns}) SELECT {columns} FROM task_candidates")
+        conn.execute("DROP TABLE task_candidates")
+        conn.execute("ALTER TABLE task_candidates_v3 RENAME TO task_candidates")
         conn.execute("UPDATE schema_meta SET version = 3")
         conn.commit()
         recording_before = _row_dict(conn, recording_id)
