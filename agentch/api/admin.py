@@ -1,4 +1,4 @@
-"""Admin API (scope: admin): speaker names, task review, jobs, usage metering and retention.
+"""Admin API (scope: admin): speaker names, transcript corrections, task review, jobs, usage metering and retention.
 
 All changes stay inside the local database. Nothing here sends data to
 external services; accepting a task candidate only records the review state.
@@ -27,7 +27,8 @@ from agentch.api.deps import (
     require_admin,
 )
 from agentch.api.read import date_window
-from agentch.api.views import speaker_row_view, speaker_view, task_view
+from agentch.api.views import revision_kind, revision_ref, segment_view, speaker_row_view, speaker_view, task_view
+from agentch.auth import Principal
 from agentch.config import Settings
 from agentch.db import transaction
 from agentch.diarization import new_speaker_id
@@ -55,6 +56,9 @@ class TaskReviewUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     review_state: Literal["pending", "accepted", "dismissed"]
     note: str | None = Field(default=None, max_length=500)
+    # Optional optimistic check: the source segment's latest revision version the reviewer saw
+    # (task source.evidence.latest_revision_version; 0 or null = never revised). A mismatch is 409.
+    expected_revision_version: int | None = Field(default=None, ge=0)
 
 
 @router.put("/recordings/{recording_id}/speakers/{label}")
@@ -206,6 +210,117 @@ def assign_segment_speaker(
     }
 
 
+class SegmentCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=4000)
+    note: str | None = Field(default=None, max_length=500)
+    # Optional optimistic check: the history_version the admin saw (null = never revised).
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+def _segment_for_revision(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> tuple[int, str | None]:
+    """Returns (latest revision version, its action); (0, None) when none. 404 when the segment is not in the recording."""
+    if conn.execute(
+        "SELECT 1 FROM segments WHERE id = ? AND recording_id = ?", (segment_id, recording_id)
+    ).fetchone() is None:
+        raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
+    row = conn.execute(
+        "SELECT version, action FROM segment_revisions WHERE segment_id = ? ORDER BY version DESC LIMIT 1",
+        (segment_id,),
+    ).fetchone()
+    return (row["version"], row["action"]) if row is not None else (0, None)
+
+
+def _revision_response(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> dict[str, Any]:
+    row = queries.get_segment(conn, recording_id, segment_id)
+    history = queries.list_segment_revisions(conn, segment_id)
+    return {
+        "recording_id": recording_id,
+        "segment": segment_view(row, include_original=True),
+        "original": {"kind": "machine_transcript", "text": row["original_text"]},
+        "history": [
+            {
+                "version": h["version"],
+                "action": h["action"],
+                "kind": revision_kind(h["action"]),
+                "text": h["text"],
+                "note": h["note"],
+                "created_at": iso_from_ms(h["created_at_ms"]),
+                "evidence_ref": revision_ref(recording_id, segment_id, h["version"]),
+            }
+            for h in history
+        ],
+    }
+
+
+@router.post("/recordings/{recording_id}/segments/{segment_id}/corrections")
+def correct_segment(
+    body: SegmentCorrection,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Appends a human correction that becomes the current text of the segment.
+
+    The machine transcript, offsets, citation and any task candidates stay unchanged;
+    tasks are not regenerated. Works after the audio was purged (text only).
+    """
+    text = clean_text(body.text)
+    if not text:
+        raise api_error(422, "invalid_text", "text must contain visible characters")
+    note = clean_text(body.note) if body.note else None
+    with transaction(conn):
+        version, _ = _segment_for_revision(conn, recording_id, segment_id)
+        _check_expected(body.expected_version, version)
+        conn.execute(
+            """INSERT INTO segment_revisions (segment_id, recording_id, version, action, text, text_norm, note,
+                   created_at_ms, created_by_token_id) VALUES (?, ?, ?, 'correct', ?, ?, ?, ?, ?)""",
+            (segment_id, recording_id, version + 1, text, normalize_for_search(text), note or None,
+             to_ms(clock()), principal.token_id),
+        )
+    return _revision_response(conn, recording_id, segment_id)
+
+
+@router.delete("/recordings/{recording_id}/segments/{segment_id}/correction")
+def clear_segment_correction(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Reverts to the machine transcript by appending a 'clear' event; history is kept.
+
+    Idempotent: when no correction is in force nothing is appended.
+    """
+    with transaction(conn):
+        version, action = _segment_for_revision(conn, recording_id, segment_id)
+        if action == "correct":
+            conn.execute(
+                """INSERT INTO segment_revisions (segment_id, recording_id, version, action, created_at_ms,
+                       created_by_token_id) VALUES (?, ?, ?, 'clear', ?, ?)""",
+                (segment_id, recording_id, version + 1, to_ms(clock()), principal.token_id),
+            )
+    return _revision_response(conn, recording_id, segment_id)
+
+
+@router.get("/recordings/{recording_id}/segments/{segment_id}/revisions")
+def list_segment_revisions(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    _segment_for_revision(conn, recording_id, segment_id)
+    return _revision_response(conn, recording_id, segment_id)
+
+
+def _check_expected(expected: int | None, actual: int) -> None:
+    if expected is not None and expected != actual:
+        raise api_error(409, "revision_conflict", f"The segment is at history version {actual}, not {expected}.")
+
+
 @router.patch("/tasks/{task_id}")
 def review_task(
     body: TaskReviewUpdate,
@@ -214,7 +329,13 @@ def review_task(
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
     """Changes the review state. A completed task must be reopened before it leaves 'accepted',
-    so a dismissed or pending task is never also marked completed."""
+    so a dismissed or pending task is never also marked completed.
+
+    An explicit review also records which revision of the source segment it was made against
+    (expected_revision_version, required if a revision exists), which clears
+    needs_recheck. The task text, due date and owner are never changed here: accepting a task
+    after a source correction does not mean the task words were corrected.
+    """
     note = clean_text(body.note) if body.note else None
     with transaction(conn):
         task = _task_completion_row(conn, task_id)
@@ -222,9 +343,19 @@ def review_task(
             raise api_error(
                 409, "task_completed", "The task is completed; reopen it (DELETE .../completion) before changing review."
             )
+        latest = queries.latest_revision_version(conn, task["segment_id"])
+        if (latest or body.expected_revision_version is not None) and body.expected_revision_version != latest:
+            raise api_error(
+                409, "revision_conflict",
+                f"The source segment is at revision version {latest}, not {body.expected_revision_version}; "
+                "re-read the task evidence before reviewing.",
+            )
+        # Never lowered (versions only grow; the guard keeps it so if history is ever erased).
+        observed = max(latest, task["review_evidence_version"] or 0)
         conn.execute(
-            "UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ? WHERE id = ?",
-            (body.review_state, note or None, to_ms(clock()), task_id),
+            """UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ?,
+                   review_evidence_version = ? WHERE id = ?""",
+            (body.review_state, note or None, to_ms(clock()), observed or None, task_id),
         )
     return task_view(queries.get_task(conn, task_id))
 
@@ -276,7 +407,8 @@ def reopen_task(
 
 def _task_completion_row(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT review_state, completed_at_ms FROM task_candidates WHERE id = ?", (task_id,)
+        "SELECT review_state, completed_at_ms, segment_id, review_evidence_version FROM task_candidates WHERE id = ?",
+        (task_id,),
     ).fetchone()
     if row is None:
         raise api_error(404, "task_not_found", "No task candidate with this id.")
