@@ -52,15 +52,18 @@ services:
       AGENTCH_TRANSCRIPTION_PROVIDER: ${AGENTCH_TRANSCRIPTION_PROVIDER:?set to openai or fake}
       AGENTCH_OPENAI_MODEL: ${AGENTCH_OPENAI_MODEL:-}
       AGENTCH_TRANSCRIPTION_LANGUAGE: ${AGENTCH_TRANSCRIPTION_LANGUAGE:-ja}
-      AGENTCH_MAX_AUDIO_DURATION_SECONDS: ${AGENTCH_MAX_AUDIO_DURATION_SECONDS:-7200}
+      AGENTCH_MAX_AUDIO_DURATION_SECONDS: ${AGENTCH_MAX_AUDIO_DURATION_SECONDS:-64800}
+      AGENTCH_MAX_CHUNKS_PER_RECORDING: ${AGENTCH_MAX_CHUNKS_PER_RECORDING:-4096}
+      AGENTCH_MAX_DERIVED_AUDIO_BYTES: ${AGENTCH_MAX_DERIVED_AUDIO_BYTES:-536870912}
+      AGENTCH_MIN_FREE_DISK_BYTES: ${AGENTCH_MIN_FREE_DISK_BYTES:-268435456}
+      AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS: ${AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS:-60}
       # Env mode (default). In file-secret mode docker-compose.secrets.yml blanks this
       # and points the worker at a mounted key file instead.
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - agentch-data:/data
     cpus: ${AGENTCH_WORKER_CPUS:-1.0}
-    # Sized for the default 7200 s duration cap; the PCM pipeline is in memory
-    # (see "Resource limits" in docs/operations.md before lowering it).
+    # Conservative existing ceiling retained pending target-host measurements.
     mem_limit: ${AGENTCH_WORKER_MEMORY:-4g}
     memswap_limit: ${AGENTCH_WORKER_MEMORY:-4g}
     pids_limit: ${AGENTCH_WORKER_PIDS:-64}

@@ -47,13 +47,16 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `OPENAI_API_KEY` / `OPENAI_API_KEY_FILE` | (unset) | Read by the worker only. |
 | `AGENTCH_AUDIO_RETENTION_DAYS` | `10` | 1-10. |
 | `AGENTCH_MAX_UPLOAD_BYTES` | 512 MiB | App-level bound on the intake request: limit + 64 KiB multipart overhead, enforced on declared `Content-Length` and on bytes actually received (also chunked), after token check and before multipart parsing. Keep a proxy body limit (e.g. nginx `client_max_body_size`) at or above this value plus overhead; the proxy also owns timeouts and rate limits. |
-| `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | `7200` | Longest decoded audio the worker accepts. It bounds decoder memory, and longer recordings fail before any provider call. |
+| `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | `64800` | Longest decoded audio the worker accepts. It bounds CPU time, the frame-level buffer and chunk storage. Longer recordings fail before any chunk is written or sent to the provider. |
 | `AGENTCH_MAX_JOB_ATTEMPTS` | `5` | |
 | `AGENTCH_RETRY_BASE_SECONDS` / `_MAX_SECONDS` | `30` / `3600` | Backoff range for retries. |
 | `AGENTCH_JOB_LEASE_SECONDS` | `1200` | Renewed right before each ffmpeg run and each provider request. It must be at least the larger of `AGENTCH_FFMPEG_TIMEOUT_SECONDS` and `AGENTCH_OPENAI_TIMEOUT_SECONDS` plus 120 seconds, or the worker refuses to start. |
 | `AGENTCH_PURGE_INTERVAL_SECONDS` | `600` | |
 | `AGENTCH_VAD_MIN_SILENCE_MS`, `_PADDING_MS`, `_MARGIN_DB`, `_MAX_CHUNK_MS` | `1500`, `400`, `8`, `600000` | Silence-detection tuning. |
-| `AGENTCH_FFMPEG_PATH`, `AGENTCH_FFMPEG_TIMEOUT_SECONDS` | `ffmpeg`, `900` | |
+| `AGENTCH_FFMPEG_PATH`, `AGENTCH_FFMPEG_TIMEOUT_SECONDS` | `ffmpeg`, `900` | The timeout is the absolute budget of each of the two decode passes. |
+| `AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS` | `60` | ffmpeg is killed when it writes nothing for this long. Must not exceed the ffmpeg timeout. |
+| `AGENTCH_MAX_CHUNKS_PER_RECORDING`, `AGENTCH_MAX_DERIVED_AUDIO_BYTES` | `4096`, 512 MiB | Budgets for speech chunks. They are checked before any chunk is written. If exceeded, the job fails permanently. |
+| `AGENTCH_MIN_FREE_DISK_BYTES` | 256 MiB | Free space that must remain after chunk files are reserved. Otherwise the job is retried. |
 | `AGENTCH_DIARIZER` | `none` | Only `none` is implemented. |
 
 ## Resource limits (Docker Compose)
@@ -75,19 +78,58 @@ Both services also run with `no-new-privileges`. No ports were added; the API is
 
 ### Sizing the worker's memory
 
-The worker still decodes each recording completely into memory as 16 kHz mono int16 PCM (32 kB per second of audio). Silence detection then makes float64 copies. These are estimates from the code, not measurements:
+The worker no longer holds a recording's PCM in memory. It runs ffmpeg twice, one pass after the other (`agentch/streaming_chunks.py`):
 
-| Stage | Approximate peak per second of audio |
-| --- | --- |
-| ffmpeg output buffer + int16 copy (the decode runs `-t max+1`) | about 64-96 kB |
-| Frame levels (float64 temporaries, padded buffer, int16 samples) | about 420 kB |
+1. **Analysis.** 1 s blocks (32 kB) are reduced to one float64 RMS level per 30 ms frame. The existing VAD (a noise-floor percentile over all frames, merging across short silences, padding) then runs on those levels, so regions and chunk plans are the same as before, including for very short inputs and silences that cross block boundaries.
+2. **Writing.** The decode runs again. Only samples inside planned chunks go straight into their WAV files; everything else is dropped. The CRC-32 and sample count of pass 2 must match pass 1, otherwise the files are deleted and the job is retried.
 
-So the worker needs about **0.45 MB × `AGENTCH_MAX_AUDIO_DURATION_SECONDS` + about 0.3 GB** for the interpreter, ffmpeg and the provider client. For the default 7200 s, that is about 3.5 GB, so the default limit is 4g. Ways to lower it:
+The full PCM is never stored in RAM or on disk. Memory per job is about one block plus 8 bytes per 30 ms frame (about 17.3 MB for the default 18 hours, allocated up front from the duration cap), plus the interpreter, ffmpeg and the provider client. The cost is decoding twice (CPU). This is the frame buffer estimate, not total RSS; see the synthetic benchmark below. The Compose default of 4g has not been lowered yet. Measure first. If a diarizer is ever enabled (only `none` exists today), it would decode in memory again.
 
-- Lower `AGENTCH_MAX_AUDIO_DURATION_SECONDS` (Compose passes it to the worker). For example, 3600 s needs about 2 GB, so `AGENTCH_WORKER_MEMORY=2500m` leaves headroom. Longer recordings then fail as "too long" before any provider call.
-- Do not lower `AGENTCH_WORKER_MEMORY` alone. If the worker exceeds the limit, the kernel kills it mid-job. After restart the job is picked up again once its lease expires and is likely to be killed again. The recording is not transcribed, and the logs show only a restart. How the attempt counter treats these kills was not checked in this change.
+Before the first chunk byte is written, the worker checks:
 
-A streaming PCM pipeline, which would make memory independent of duration, is a separate workstream and is not part of this change.
+- **Duration.** Both ffmpeg and the frame accumulator use the same sample cap.
+- **Chunk count and total chunk bytes.** If either budget is exceeded, the job fails permanently.
+- **Free disk space.** The chunks plus `AGENTCH_MIN_FREE_DISK_BYTES` must fit. Where `posix_fallocate` exists (Linux), each chunk file is also preallocated at its exact final size. If space is short, the job is retried.
+
+Each pass is limited by `AGENTCH_FFMPEG_TIMEOUT_SECONDS` (absolute) and `AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS` (no output). The lease is renewed before each pass and at most every quarter lease while blocks arrive. If another worker has taken the job, the stream stops, ffmpeg is killed and nothing is registered.
+
+#### Chunk publishing across claims
+
+Streamed chunks are written to `audio/chunks/<recording_id>/generation-<n>/`, where `n` is the job's lease generation at claim time. Each claim gets a new directory, created fresh (an existing directory or link is refused), so two workers never write to the same files. Chunk rows and their `audio_files` paths are registered only after pass 2 reaches a verified end of stream. Registration happens in one transaction that the worker must own. In that transaction the worker checks again whether the audio has expired or been purged, and if so nothing is committed and the job fails.
+
+Cleanup is scoped as follows:
+
+- **Failed or replaced worker (including a lost lease).** It removes only its own generation directory, and only if no `audio_files` row points into it. It then removes `chunks/<recording_id>` only if that directory is empty, using a single `rmdir`. The streaming path never removes the whole recording directory.
+- **Next claim.** It removes `generation-<m>` directories only when `m` is lower than its own generation and no `audio_files` row references them. Newer generations, other names and old flat-layout files are left alone.
+- **Retention purge.** As before, it removes the whole `chunks/<recording_id>` subtree once the audio has expired.
+
+All of these deletions use the lexical, no-link-following path rules of the storage module.
+
+Limits: a stale worker that is still running can lose its own unregistered files to the next claim's cleanup. Its write then fails and it stops, because its lease is gone. Leftover directories are reclaimed only by a later claim or by the retention purge. No background sweep exists. All of this is verified only by local synthetic tests with the fake provider. It has not been tested under production load, on Linux or on network filesystems.
+
+A previous local benchmark ran on macOS with the fake provider only. The input was a generated 18 h file of about 200 MB with 15 % tones. The run took 14 s, peaked at 77.6 MiB, produced 108 chunks and wrote 314 MB of derived audio. It says nothing about Linux hosts, other inputs or real providers.
+
+### Offline all-day benchmark
+
+Run `python -m scripts.benchmark_all_day --hours 12 --active-seconds 3` or
+`python -m scripts.benchmark_all_day --hours 18 --active-seconds 90` from the
+checkout. The tool generates tones, starts the actual bounded worker with a fake
+provider in a temporary archive, checks offsets and usage, and reports wall time,
+child peak RSS and stored bytes. It does not use the Watch, a real voice, the VPS
+or an API key. The byte and chunk ceilings are per recording, not time or spend
+quotas across days. For dense material exceeding either ceiling, use shorter input
+files or choose a safe per-record limit for the filesystem.
+
+
+Sample macOS run (local FFmpeg and fake provider, not production numbers):
+
+| Source | Synthetic signal in each 10 min | Wall time | Child peak RSS | Stored WAVs | Fake calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12 h | 3 s | 8.34 s | 65.77 MiB | 8,745,568 bytes | 72 |
+| 18 h | 90 s | 14.36 s | 76.12 MiB | 313,796,752 bytes | 108 |
+
+The test covers a long stream and preserved offsets, not actual speech or API
+latency. It measures child peak RSS reported by the OS, not summed memory across processes.
 
 ### Temporary files
 

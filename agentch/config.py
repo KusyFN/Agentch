@@ -87,11 +87,19 @@ class Settings:
     # Zone used to interpret calendar-date filters and relative due dates ("明日").
     timezone: str = "UTC"
     ffmpeg_path: str = "ffmpeg"
+    # Absolute wall-clock budget of one ffmpeg run (each of the two streaming passes).
     ffmpeg_timeout_seconds: float = 900.0
-    # Upper bound on decoded audio length. It caps decoder memory (16 kHz mono int16 is
-    # about 115 MB per hour, and speech detection briefly needs several times that) and
-    # rejects the recording before any chunk is sent to the provider.
-    max_audio_duration_seconds: int = 2 * 60 * 60
+    # The streaming decoder is killed when ffmpeg produces no bytes for this long.
+    ffmpeg_idle_timeout_seconds: float = 60.0
+    # Upper bound on decoded audio length. The worker streams PCM, so memory no longer
+    # grows with it beyond one 30 ms level per frame (~17.3 MB at 18 h); it still bounds
+    # CPU, chunk storage and billing, and is enforced before any chunk is written.
+    max_audio_duration_seconds: int = 18 * 60 * 60
+    # Budgets for derived speech chunks of one recording, checked before any is written.
+    max_chunks_per_recording: int = 4096
+    max_derived_audio_bytes: int = 512 * 1024 * 1024
+    # Chunk files are only written if this much disk space stays free afterwards.
+    min_free_disk_bytes: int = 256 * 1024 * 1024
     vad: VadSettings = field(default_factory=VadSettings)
 
     def __post_init__(self) -> None:
@@ -117,6 +125,10 @@ class Settings:
             )
         if self.max_audio_duration_seconds <= 0:
             raise ConfigError("AGENTCH_MAX_AUDIO_DURATION_SECONDS must be positive")
+        if not 0 < self.ffmpeg_idle_timeout_seconds <= self.ffmpeg_timeout_seconds:
+            raise ConfigError("AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS must be positive and at most the ffmpeg timeout")
+        if self.max_chunks_per_recording <= 0 or self.max_derived_audio_bytes <= 0 or self.min_free_disk_bytes < 0:
+            raise ConfigError("chunk count and derived byte limits must be positive; free-disk headroom not negative")
         if self.retry_base_seconds <= 0 or self.retry_max_seconds < self.retry_base_seconds:
             raise ConfigError("retry delays must be positive and max must be >= base")
         try:
@@ -166,9 +178,15 @@ class Settings:
             timezone=source.get("AGENTCH_TIMEZONE", "UTC"),
             ffmpeg_path=source.get("AGENTCH_FFMPEG_PATH", "ffmpeg"),
             ffmpeg_timeout_seconds=reader.number("AGENTCH_FFMPEG_TIMEOUT_SECONDS", cls.ffmpeg_timeout_seconds),
+            ffmpeg_idle_timeout_seconds=reader.number(
+                "AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS", cls.ffmpeg_idle_timeout_seconds
+            ),
             max_audio_duration_seconds=reader.integer(
                 "AGENTCH_MAX_AUDIO_DURATION_SECONDS", cls.max_audio_duration_seconds
             ),
+            max_chunks_per_recording=reader.integer("AGENTCH_MAX_CHUNKS_PER_RECORDING", cls.max_chunks_per_recording),
+            max_derived_audio_bytes=reader.integer("AGENTCH_MAX_DERIVED_AUDIO_BYTES", cls.max_derived_audio_bytes),
+            min_free_disk_bytes=reader.integer("AGENTCH_MIN_FREE_DISK_BYTES", cls.min_free_disk_bytes),
             vad=vad,
         )
 
