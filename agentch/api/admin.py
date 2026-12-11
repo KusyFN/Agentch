@@ -31,6 +31,7 @@ from agentch.config import Settings
 from agentch.db import transaction
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
+from agentch.task_extraction import speaker_owns_sentence
 from agentch.textutil import clean_text, normalize_for_search
 from agentch.timeutil import Clock, from_ms, iso_from_ms, to_ms
 
@@ -95,6 +96,56 @@ def _update_speaker_name(
         )
     if cursor.rowcount == 0:
         raise api_error(404, "speaker_not_found", "This recording has no speaker with that label.")
+
+
+class SegmentSpeakerUpdate(BaseModel):
+    """label 'A'..'Z' assigns that recording-scoped slot; null clears the segment to unknown."""
+
+    model_config = ConfigDict(extra="forbid")
+    label: str | None = Field(pattern=SPEAKER_LABEL_PATTERN)
+
+
+@router.put("/recordings/{recording_id}/segments/{segment_id}/speaker")
+def assign_segment_speaker(
+    body: SegmentSpeakerUpdate,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Manually sets or clears one segment's speaker slot. Works with or without a diarizer.
+
+    Only speaker_label changes; timing and text stay as transcribed. The slot is
+    created in recording_speakers if missing (unnamed) so a later rename applies.
+    Task candidates from this segment get the new owner only when the owner is
+    derived from the speaker (first-person commitments); other owners stay null.
+    """
+    with transaction(conn):
+        segment = conn.execute(
+            "SELECT id FROM segments WHERE id = ? AND recording_id = ?", (segment_id, recording_id)
+        ).fetchone()
+        if segment is None:
+            raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
+        if body.label is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO recording_speakers (recording_id, label) VALUES (?, ?)",
+                (recording_id, body.label),
+            )
+        conn.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (body.label, segment_id))
+        tasks = conn.execute("SELECT id, text FROM task_candidates WHERE segment_id = ?", (segment_id,)).fetchall()
+        for task in tasks:
+            if speaker_owns_sentence(task["text"]):
+                conn.execute("UPDATE task_candidates SET owner_label = ? WHERE id = ?", (body.label, task["id"]))
+        display_name = None
+        if body.label is not None:
+            display_name = conn.execute(
+                "SELECT display_name FROM recording_speakers WHERE recording_id = ? AND label = ?",
+                (recording_id, body.label),
+            ).fetchone()["display_name"]
+    return {
+        "recording_id": recording_id,
+        "segment_id": segment_id,
+        "speaker": speaker_view(body.label, display_name),
+    }
 
 
 @router.patch("/tasks/{task_id}")

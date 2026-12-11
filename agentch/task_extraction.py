@@ -107,9 +107,22 @@ def extract_task_candidates(segments: Iterable[SegmentText], reference: DueRefer
     return drafts
 
 
-def _classify_sentence(segment: SegmentText, sentence: str, reference: DueReference) -> TaskCandidateDraft | None:
+def speaker_owns_sentence(sentence: str) -> bool:
+    """True when the sentence is a first-person commitment, so its owner is the segment's speaker.
+
+    Used at extraction time and again when an admin reassigns a segment's speaker,
+    so a task owner is only ever derived from the speaker by this one rule.
+    """
     normalized = unicodedata.normalize("NFKC", sentence)
     # Japanese commitments usually omit the subject; the speaker is the implied actor.
+    first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
+    third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
+    question = bool(_QUESTION.search(normalized))
+    return first_person_commitment and not (third_party or question)
+
+
+def _classify_sentence(segment: SegmentText, sentence: str, reference: DueReference) -> TaskCandidateDraft | None:
+    normalized = unicodedata.normalize("NFKC", sentence)
     first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
     group_commitment = bool(_COMMIT_EN_PLURAL.search(normalized))
     if first_person_commitment or group_commitment:
@@ -125,7 +138,7 @@ def _classify_sentence(segment: SegmentText, sentence: str, reference: DueRefere
     hedged = bool(_HEDGE.search(normalized))
     question = bool(_QUESTION.search(normalized))
     is_explicit = kind == "commitment" and not (third_party or hedged or question)
-    speaker_owns_it = kind == "commitment" and first_person_commitment and not (third_party or question)
+    speaker_owns_it = speaker_owns_sentence(sentence)
     return TaskCandidateDraft(
         segment_id=segment.segment_id,
         text=sentence,

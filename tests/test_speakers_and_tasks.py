@@ -104,6 +104,70 @@ def test_without_diarizer_speakers_are_unknown_not_guessed(harness: Harness) -> 
     assert len(harness.search("合成", speaker_label="unknown")["results"]) == 2
 
 
+def _assign(harness: Harness, recording_id: str, segment_id: int, label: str | None, scope: str = "admin"):
+    return harness.client.put(
+        f"/v1/admin/recordings/{recording_id}/segments/{segment_id}/speaker",
+        headers=harness.auth(scope),
+        json={"label": label},
+    )
+
+
+def test_manual_speaker_assignment_without_diarizer_then_rename_and_clear(harness: Harness) -> None:
+    texts: dict[str, list[str]] = {}
+    worker = harness.make_worker(FakeTranscriptionProvider(script=texts_script(texts)))
+    recording_id = harness.upload_ok(standard_wav(seed=53), recorded_at="2026-11-30T10:00:00+09:00")
+    other_id = harness.upload_ok(standard_wav(seed=54), recorded_at="2026-11-30T11:00:00+09:00")
+    texts[recording_id] = ["資料は明日までに私が送ります。", "よろしくお願いします"]
+    texts[other_id] = ["資料は明日までに私が送ります。", "よろしくお願いします"]
+    harness.drain(worker)
+    before = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
+    first_id = before[0]["citation"]["segment_id"]
+
+    for scope in ("read", "ingest"):
+        assert _assign(harness, recording_id, first_id, "A", scope=scope).status_code == 403
+    assert _assign(harness, other_id, first_id, "A").status_code == 404
+    assert _assign(harness, recording_id, first_id, "a").status_code == 422
+
+    response = _assign(harness, recording_id, first_id, "A")
+    assert response.status_code == 200
+    assert response.json() == {
+        "recording_id": recording_id,
+        "segment_id": first_id,
+        "speaker": {"label": "A", "display_name": None, "status": "labeled"},
+    }
+    after = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
+    assert [(s["citation"], s["text"]) for s in after] == [(s["citation"], s["text"]) for s in before]
+    assert after[1]["speaker"]["status"] == "unknown"
+
+    assert _rename(harness, recording_id, "A", "佐藤").status_code == 200
+    (hit,) = harness.search("資料", speaker_name="佐藤")["results"]
+    assert hit["citation"]["recording_id"] == recording_id
+    assert hit["speaker"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    tasks = {t["source"]["recording_id"]: t for t in harness.get("/v1/tasks").json()["tasks"]}
+    assert tasks[recording_id]["owner"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    assert tasks[other_id]["owner"] is None
+    other_speakers = harness.get(f"/v1/recordings/{other_id}").json()["speakers"]
+    assert other_speakers == []
+
+    assert _assign(harness, recording_id, first_id, None).status_code == 200
+    assert harness.search("資料", speaker_name="佐藤")["results"] == []
+    assert len(harness.search("資料", speaker_label="unknown")["results"]) == 2
+    (task, _) = sorted(harness.get("/v1/tasks").json()["tasks"], key=lambda t: t["source"]["recording_id"] != recording_id)
+    assert task["owner"] is None
+
+
+def test_manual_assignment_keeps_non_derived_task_owner_null(harness: Harness, labeled_recording: str) -> None:
+    segments = harness.get(f"/v1/recordings/{labeled_recording}/segments").json()["segments"]
+    second_id = segments[1]["citation"]["segment_id"]
+
+    assert _assign(harness, labeled_recording, second_id, "C").status_code == 200
+
+    assert _speakers(harness, labeled_recording)[1]["label"] == "C"
+    assert [s["label"] for s in harness.get(f"/v1/recordings/{labeled_recording}").json()["speakers"]] == ["A", "B", "C"]
+    (task,) = harness.get("/v1/tasks").json()["tasks"]
+    assert task["owner"]["label"] == "A"
+
+
 def test_failing_diarizer_leaves_speakers_unknown_and_transcript_intact(harness: Harness) -> None:
     class BrokenDiarizer:
         name = "broken"
