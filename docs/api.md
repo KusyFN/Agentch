@@ -101,6 +101,7 @@ A task candidate contains:
 | --- | --- |
 | `PUT /v1/admin/recordings/{id}/speakers/{label}` `{"display_name": "…"}` | Names a speaker. The label never changes. Returns 404 if the label does not exist. |
 | `DELETE /v1/admin/recordings/{id}/speakers/{label}/name` | Resets the name to null. |
+| `PUT /v1/admin/recordings/{id}/segments/{segment_id}/speaker` `{"label": "A"}` or `{"label": null}` | Manually assigns a speaker slot (A–Z, scoped to this recording) to one segment, or clears it to unknown. Works whether or not a diarizer ran. Timing and text are unchanged. A new slot is added to the recording unnamed; name it with the rename endpoint. Task candidates from this segment follow the new label only when their owner is derived from the speaker (first-person commitments). Returns 404 if the segment does not belong to the recording. Never guesses identity. |
 | `PATCH /v1/admin/tasks/{task_id}` `{"review_state": "accepted", "note": "…"}` | Records local review state only, with no external side effects. |
 | `GET /v1/admin/jobs?status` | Lists jobs with attempts, next attempt and last error. |
 | `POST /v1/admin/jobs/{job_id}/retry` | Requeues a failed job. Returns 409 Conflict if the job is not failed, its recording is already transcribed, or its audio expired. |
