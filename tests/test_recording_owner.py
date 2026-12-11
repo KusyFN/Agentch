@@ -17,7 +17,7 @@ from test_task_completion_migration import _VERSION_2_DDL, RECORDING_ID
 
 from agentch.api import create_app
 from agentch.config import Settings
-from agentch.db import init_db
+from agentch.db import SCHEMA_VERSION, init_db
 from agentch.providers import FakeTranscriptionProvider
 
 SPEAKER_ID = re.compile(r"^spk_[0-9a-f]{32}$")
@@ -264,7 +264,7 @@ def test_version_4_speakers_migrate_with_ids_and_no_self(version_4_database: Non
     other_id = RECORDING_ID[:-1] + "2"
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION
         rows = conn.execute("SELECT recording_id, label, display_name, speaker_id, is_self FROM recording_speakers").fetchall()
     finally:
         conn.close()

@@ -137,7 +137,93 @@ def citation_view(recording_id: str, segment_id: int, start_ms: int, end_ms: int
     }
 
 
-def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, Any]:
+TEXT_KIND_MACHINE = "machine_transcript"
+TEXT_KIND_HUMAN = "human_correction"
+
+
+def revision_ref(recording_id: str, segment_id: int, version: int) -> str:
+    return f"agentch:{recording_id}/segments/{segment_id}/revisions/{version}"
+
+
+def correction_in_force(row: sqlite3.Row) -> bool:
+    return row["revision_action"] == "correct"
+
+
+# Kind of a revision event. A clear restores the machine text; it carries no human text.
+REVISION_KIND_CORRECTION = TEXT_KIND_HUMAN
+REVISION_KIND_CLEAR = "correction_cleared"
+
+
+def revision_kind(action: str) -> str:
+    return REVISION_KIND_CORRECTION if action == "correct" else REVISION_KIND_CLEAR
+
+
+HOLD_NEEDS_RECHECK = "needs_recheck"
+HOLD_CORRECTION_IN_FORCE = "correction_in_force"
+
+
+def task_needs_recheck(row: sqlite3.Row) -> bool:
+    """True when the source segment has a revision event the last explicit review did not observe."""
+    latest = row["revision_version"]
+    return latest is not None and row["review_evidence_version"] != latest
+
+
+def follow_up_hold(row: sqlite3.Row) -> str | None:
+    """Why the task is held from follow-ups on evidence grounds; mirrors queries.FOLLOW_UP_EVIDENCE_OK."""
+    if task_needs_recheck(row):
+        return HOLD_NEEDS_RECHECK
+    if correction_in_force(row):
+        return HOLD_CORRECTION_IN_FORCE
+    return None
+
+
+def revision_view(row: sqlite3.Row) -> dict[str, Any]:
+    """One immutable revision event (read scope). No admin note, token or row id.
+
+    A 'correction_cleared' event has text null: it restored the machine transcript and is not
+    human text. superseded is true when a later revision event exists.
+    """
+    is_correction = row["action"] == "correct"
+    return {
+        "version": row["version"],
+        "kind": revision_kind(row["action"]),
+        "text": row["text"] if is_correction else None,
+        "created_at": iso_from_ms(row["created_at_ms"]),
+        "evidence_ref": revision_ref(row["recording_id"], row["segment_id"], row["version"]),
+        "superseded": row["version"] < row["latest_version"],
+        "latest_version": row["latest_version"],
+    }
+
+
+def transcript_view(row: sqlite3.Row, *, original: bool = False) -> dict[str, Any]:
+    """Which text is shown and why. No confidence score is reported; none is known.
+
+    kind is 'human_correction' when an admin correction is in force (and the original was
+    not explicitly requested), else 'machine_transcript'. history_version is the latest
+    revision event (correction or clear) or null when the segment was never revised.
+    """
+    corrected = correction_in_force(row)
+    shows_correction = corrected and not original
+    version = row["revision_version"]
+    return {
+        "kind": TEXT_KIND_HUMAN if shows_correction else TEXT_KIND_MACHINE,
+        "source": "original" if original else "current",
+        "version": version if shows_correction else None,
+        "corrected_at": iso_from_ms(row["revision_created_at_ms"]) if shows_correction else None,
+        "evidence_ref": (
+            revision_ref(row["recording_id"], row["segment_id"], version) if shows_correction else None
+        ),
+        # True when this is original text that a correction currently supersedes.
+        "superseded": original and corrected,
+        "history_version": version,
+    }
+
+
+def segment_view(
+    row: sqlite3.Row, terms: list[str] | None = None, *, original: bool = False, include_original: bool = False
+) -> dict[str, Any]:
+    """original=True shows the immutable machine text (a distinct source); otherwise the current text."""
+    text = row["original_text"] if original else row["text"]
     view: dict[str, Any] = {
         "citation": citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
         **speech_time_view(row),
@@ -145,11 +231,14 @@ def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, 
             row["speaker_label"], row["speaker_display_name"], row["speaker_id"],
             speaker_relation(row["speaker_label"], row["speaker_is_self"], row["self_label"]),
         ),
+        "transcript": transcript_view(row, original=original),
     }
+    if include_original and not original and correction_in_force(row):
+        view["original"] = {"kind": TEXT_KIND_MACHINE, "superseded": True, "text": row["original_text"]}
     if terms is None:
-        view["text"] = row["text"]
+        view["text"] = text
     else:
-        snippet, truncated = build_snippet(row["text"], terms)
+        snippet, truncated = build_snippet(text, terms)
         view["snippet"] = snippet
         view["snippet_truncated"] = truncated
     return view
@@ -226,6 +315,34 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
         "source": {
             **citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
             **speech_time_view(row),
+            # Tasks were extracted from the machine transcript and are never regenerated. When
+            # an admin correction is now in force for the source segment, it is flagged here
+            # (with its evidence ref) instead of silently rewriting the task text.
+            "evidence": {
+                "extracted_from": TEXT_KIND_MACHINE,
+                "segment_corrected": correction_in_force(row),
+                "correction_version": row["revision_version"] if correction_in_force(row) else None,
+                "correction_ref": (
+                    revision_ref(row["recording_id"], row["segment_id"], row["revision_version"])
+                    if correction_in_force(row) else None
+                ),
+                # Latest revision event of the source segment (correction or clear), null when
+                # never revised; its ref resolves via GET .../segments/{id}/revisions/{version}.
+                "latest_revision_version": row["revision_version"],
+                "latest_revision_kind": (
+                    revision_kind(row["revision_action"]) if row["revision_version"] is not None else None
+                ),
+                "latest_revision_ref": (
+                    revision_ref(row["recording_id"], row["segment_id"], row["revision_version"])
+                    if row["revision_version"] is not None else None
+                ),
+                # The latest revision version an admin observed at the last explicit review
+                # (null: none existed then). Never rewritten by corrections.
+                "reviewed_revision_version": row["review_evidence_version"],
+                "needs_recheck": task_needs_recheck(row),
+                # null, 'needs_recheck' or 'correction_in_force'; a held task is not a follow-up.
+                "follow_up_hold": follow_up_hold(row),
+            },
         },
         "review": {
             "state": row["review_state"],

@@ -8,6 +8,7 @@ import pytest
 from conftest import Harness
 
 from agentch.config import Settings
+from agentch.db import SCHEMA_VERSION
 
 RECORDING_ID = "rec_" + "0" * 31 + "1"
 
@@ -126,7 +127,7 @@ def test_version_2_tasks_survive_migration_open_and_can_be_completed(
 ) -> None:
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION
         columns = {row[1] for row in conn.execute("PRAGMA table_info(task_candidates)")}
         assert {"completed_at_ms", "completion_note"} <= columns
     finally:

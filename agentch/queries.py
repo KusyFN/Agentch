@@ -7,8 +7,22 @@ from dataclasses import dataclass
 
 from agentch.textutil import escape_like
 
-_SEGMENT_SELECT = """
-SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label, s.text,
+# The latest revision event of a segment (NULL when it was never corrected). Its action
+# decides the current text: 'correct' -> the human correction, 'clear' -> the original.
+_LATEST_REVISION_JOIN = """
+LEFT JOIN segment_revisions AS rv ON rv.id = (
+    SELECT x.id FROM segment_revisions AS x WHERE x.segment_id = s.id ORDER BY x.version DESC LIMIT 1)
+"""
+CURRENT_TEXT_NORM = "CASE WHEN rv.action = 'correct' THEN rv.text_norm ELSE s.text_norm END"
+_REVISION_COLUMNS = """
+       rv.id AS revision_id, rv.version AS revision_version, rv.action AS revision_action,
+       rv.created_at_ms AS revision_created_at_ms
+"""
+
+_SEGMENT_SELECT = f"""
+SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label,
+       CASE WHEN rv.action = 'correct' THEN rv.text ELSE s.text END AS text,
+       s.text AS original_text, {_REVISION_COLUMNS},
        c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
        r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name,
        sp.speaker_id AS speaker_id, sp.is_self AS speaker_is_self,
@@ -18,6 +32,7 @@ FROM segments AS s
 JOIN recordings AS r ON r.id = s.recording_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
+{_LATEST_REVISION_JOIN}
 """
 
 _RECORDING_SELECT = """
@@ -29,10 +44,10 @@ SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, 
 FROM recordings AS r
 """
 
-_TASK_SELECT = """
-SELECT t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
+_TASK_SELECT = f"""
+SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
-       t.completed_at_ms, t.completion_note, t.due_date_reference,
+       t.completed_at_ms, t.completion_note, t.due_date_reference, t.review_evidence_version,
        s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
        r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name,
        sp.speaker_id AS owner_speaker_id, sp.is_self AS owner_is_self,
@@ -46,11 +61,14 @@ LEFT JOIN chunks AS c ON c.id = s.chunk_id
 JOIN recordings AS r ON r.id = t.recording_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.label = t.owner_label
 LEFT JOIN recording_speakers AS ssp ON ssp.recording_id = s.recording_id AND ssp.label = s.speaker_label
+{_LATEST_REVISION_JOIN}
 """
 
 SPEAKER_UNKNOWN = "unknown"
 COMPLETION_OPEN = "open"
 COMPLETION_COMPLETED = "completed"
+TEXT_SOURCE_CURRENT = "current"
+TEXT_SOURCE_ORIGINAL = "original"
 
 
 @dataclass(frozen=True)
@@ -65,10 +83,13 @@ class SearchFilters:
     speaker_name_norm: str | None = None
     limit: int = 20
     offset: int = 0
+    # 'current': the human correction where one is in force, else the machine transcript.
+    # 'original': the immutable machine transcript only, including text a correction superseded.
+    text_source: str = TEXT_SOURCE_CURRENT
 
 
 def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:
-    """Substring search on NFKC/casefolded text.
+    """Substring search on NFKC/casefolded text (current text by default, see SearchFilters.text_source).
 
     LIKE with escaped wildcards works for one- and two-character Japanese terms,
     which token-based full-text indexes miss. It scans segments linearly; see
@@ -76,8 +97,9 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
     """
     clauses: list[str] = []
     params: list[object] = []
+    norm_column = "s.text_norm" if filters.text_source == TEXT_SOURCE_ORIGINAL else CURRENT_TEXT_NORM
     for term in filters.terms:
-        clauses.append("s.text_norm LIKE ? ESCAPE '\\'")
+        clauses.append(f"({norm_column}) LIKE ? ESCAPE '\\'")
         params.append(f"%{escape_like(term)}%")
     if filters.start_ms is not None or filters.end_ms is not None:
         clauses.append("r.recorded_at_trusted = 1")
@@ -150,6 +172,69 @@ def list_segments(conn: sqlite3.Connection, recording_id: str, *, limit: int, of
     ).fetchall()
 
 
+def get_segment(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        f"{_SEGMENT_SELECT} WHERE s.recording_id = ? AND s.id = ?", (recording_id, segment_id)
+    ).fetchone()
+
+
+def segment_neighbors(
+    conn: sqlite3.Connection, center: sqlite3.Row, *, before: int, after: int
+) -> tuple[list[sqlite3.Row], bool, list[sqlite3.Row], bool]:
+    """Up to `before`/`after` segments of the same recording around `center`, in (start_ms, id) order.
+
+    Returns (earlier, more_earlier_exist, later, more_later_exist); one extra row per side is
+    fetched only to tell whether the window was cut off.
+    """
+    key = (center["start_ms"], center["start_ms"], center["segment_id"])
+    earlier = conn.execute(
+        f"""{_SEGMENT_SELECT} WHERE s.recording_id = ? AND (s.start_ms < ? OR (s.start_ms = ? AND s.id < ?))
+            ORDER BY s.start_ms DESC, s.id DESC LIMIT ?""",
+        (center["recording_id"], *key, before + 1),
+    ).fetchall()
+    later = conn.execute(
+        f"""{_SEGMENT_SELECT} WHERE s.recording_id = ? AND (s.start_ms > ? OR (s.start_ms = ? AND s.id > ?))
+            ORDER BY s.start_ms ASC, s.id ASC LIMIT ?""",
+        (center["recording_id"], *key, after + 1),
+    ).fetchall()
+    return list(reversed(earlier[:before])), len(earlier) > before, later[:after], len(later) > after
+
+
+def list_segment_revisions(conn: sqlite3.Connection, segment_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT id, version, action, text, note, created_at_ms FROM segment_revisions
+           WHERE segment_id = ? ORDER BY version""",
+        (segment_id,),
+    ).fetchall()
+
+
+def get_segment_revision(
+    conn: sqlite3.Connection, recording_id: str, segment_id: int, version: int
+) -> sqlite3.Row | None:
+    """One immutable numbered revision event of a segment of this recording, plus the latest version.
+
+    Deliberately excludes the admin note, token and row id.
+    """
+    return conn.execute(
+        """SELECT rv.recording_id, rv.segment_id, rv.version, rv.action, rv.text, rv.created_at_ms,
+                  s.start_ms, s.end_ms,
+                  (SELECT MAX(x.version) FROM segment_revisions AS x WHERE x.segment_id = rv.segment_id)
+                      AS latest_version
+           FROM segment_revisions AS rv
+           JOIN segments AS s ON s.id = rv.segment_id AND s.recording_id = rv.recording_id
+           WHERE rv.recording_id = ? AND rv.segment_id = ? AND rv.version = ?""",
+        (recording_id, segment_id, version),
+    ).fetchone()
+
+
+def latest_revision_version(conn: sqlite3.Connection, segment_id: int) -> int:
+    """0 when the segment was never revised."""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS v FROM segment_revisions WHERE segment_id = ?", (segment_id,)
+    ).fetchone()
+    return row["v"]
+
+
 def list_tasks(
     conn: sqlite3.Connection,
     *,
@@ -181,6 +266,15 @@ def list_tasks(
 # local date of a trusted chunk. 'month_day_year_inferred' is excluded because its year is a guess.
 TRUSTED_DUE_BASES = ("explicit_date", "relative_to_recording_time")
 
+# Tasks were extracted from the machine transcript. A task's source evidence is usable for a
+# follow-up only when its segment was never revised, or when the latest revision is a clear
+# (machine text back in force) that a human explicitly reviewed this task against. Any
+# unreviewed revision (correction or clear) holds it; an active correction holds it even after
+# review, since the task words still come from the superseded original. Mirrors views.follow_up_hold.
+FOLLOW_UP_EVIDENCE_OK = (
+    "(rv.version IS NULL OR (rv.action = 'clear' AND t.review_evidence_version = rv.version))"
+)
+
 
 def list_follow_ups(
     conn: sqlite3.Connection,
@@ -200,6 +294,8 @@ def list_follow_ups(
         "t.commitment = 'explicit'",
         "t.review_state IN ('pending', 'accepted')",
         "t.completed_at_ms IS NULL",
+        # Fail closed on source revisions (see FOLLOW_UP_EVIDENCE_OK).
+        FOLLOW_UP_EVIDENCE_OK,
         "t.due_date IS NOT NULL",
         f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
         # A relative date counts only when it was anchored on one chunk's local date.
