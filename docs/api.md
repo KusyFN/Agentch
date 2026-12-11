@@ -40,7 +40,7 @@ Transcription is asynchronous. The response is intentionally **not** a transcrip
 | Status | Code | When |
 | --- | --- | --- |
 | 409 Conflict | `idempotency_key_reused` | The key was already used for different bytes. |
-| 413 Content Too Large | `upload_too_large` | The upload exceeds `AGENTCH_MAX_UPLOAD_BYTES`. A declared `Content-Length` above the limit (plus 64 KiB for multipart overhead) is rejected before the body is read and before authentication. Chunked uploads are checked while they are streamed to disk. |
+| 413 Content Too Large | `upload_too_large` | The upload exceeds `AGENTCH_MAX_UPLOAD_BYTES`. The request is authenticated first (401/403 as usual, before any body byte is read). Then a declared `Content-Length` above the limit plus 64 KiB multipart overhead is rejected without reading the body, and the bytes actually received are counted, so chunked or understated requests are cut off at the same cap. |
 | 422 Unprocessable Entity | `recording_already_expired` | The trusted `recorded_at` is older than the retention window. |
 | 422 Unprocessable Entity | `empty_upload`, `invalid_source`, `invalid_idempotency_key`, `unsupported_response_format` | The input is invalid. |
 

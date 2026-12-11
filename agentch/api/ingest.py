@@ -32,9 +32,13 @@ from agentch.timeutil import Clock, to_ms
 
 router = APIRouter()
 _RESPONSE_FORMATS = ("json", "text")
+# Shared with agentch.api.upload_limit so the pre-parse guard cannot drift from the route.
+INTAKE_PATH = "/v1/audio/transcriptions"
+INTAKE_METHOD = "POST"
+INTAKE_SCOPE = "ingest"
 
 
-@router.post("/v1/audio/transcriptions")
+@router.post(INTAKE_PATH)
 def create_transcription(
     file: UploadFile = File(...),
     model: str | None = Form(default=None, max_length=100),
