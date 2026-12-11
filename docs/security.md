@@ -43,6 +43,6 @@ Agents that consume the API must still apply their own guardrails, for example b
 ## Known limitations
 
 - There is no rate limiting. Use a reverse proxy.
-- The multipart body is parsed **before** authentication is checked (this is how FastAPI processes forms), so an unauthenticated client can make the server spool a large upload to a temp file before it receives 401. Limit the request body size at the reverse proxy, for example with nginx `client_max_body_size`.
+- On `POST /v1/audio/transcriptions`, a middleware checks the ingest bearer token (same check as the route dependency) **before** any body bytes are read or multipart parsing starts, then caps the bytes actually received at `AGENTCH_MAX_UPLOAD_BYTES` + 64 KiB, with or without `Content-Length`. A valid ingest token can still make the server spool up to that cap. Multipart part/field counts use Starlette's defaults. These are application limits; still set body-size limits, timeouts and rate limits at the reverse proxy (for example nginx `client_max_body_size`), which bound slow or many concurrent connections the app does not.
 - TLS is not built in. Terminate TLS at a reverse proxy.
 - There is no audit log of read access yet.

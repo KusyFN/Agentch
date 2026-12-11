@@ -46,13 +46,13 @@ def test_manual_polling_reports_queued_then_transcribed(harness: Harness) -> Non
     assert harness.get(status_url).json()["status"] == "transcribed"
 
 
-def test_declared_oversize_body_is_rejected_before_parsing_or_auth(harness: Harness) -> None:
+def test_declared_oversize_body_is_rejected_before_parsing(harness: Harness) -> None:
     harness.client.app.state.settings = replace(harness.settings, max_upload_bytes=1000)
 
-    # No Authorization header: a 413 instead of 401 shows the request was refused
-    # before multipart parsing and dependency resolution.
     response = harness.client.post(
-        "/v1/audio/transcriptions", files={"file": ("a.wav", standard_wav(seed=62), "audio/wav")}
+        "/v1/audio/transcriptions",
+        headers=harness.auth("ingest"),
+        files={"file": ("a.wav", standard_wav(seed=62), "audio/wav")},
     )
 
     assert response.status_code == 413
