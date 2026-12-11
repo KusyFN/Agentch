@@ -36,6 +36,9 @@ def mark_job_failed(conn: sqlite3.Connection, job_id: str, recording_id: str, re
     )
     if updated.rowcount == 0:
         return False
+    # A failed job keeps no streaming pass-1 checkpoint (agentch.analysis_checkpoint); a later admin
+    # retry reruns both passes.
+    conn.execute("DELETE FROM streaming_analysis_checkpoints WHERE recording_id = ?", (recording_id,))
     conn.execute(
         "UPDATE recordings SET status = 'failed', failure_reason = ? WHERE id = ? AND status != 'transcribed'",
         (reason[:_MAX_ERROR_LENGTH], recording_id),

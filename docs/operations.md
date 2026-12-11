@@ -98,6 +98,26 @@ Before the first chunk byte is written, the worker checks:
 
 Each pass is limited by `AGENTCH_FFMPEG_TIMEOUT_SECONDS` (absolute) and `AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS` (no output). The lease is renewed before each pass and at most every quarter lease while blocks arrive. If another worker has taken the job, the stream stops, ffmpeg is killed and nothing is registered.
 
+#### Pass-1 checkpoint (what can be resumed)
+
+Since schema 11 the boundary between the two passes is durable (`agentch/analysis_checkpoint.py`, table `streaming_analysis_checkpoints`). After pass 1 reaches a verified end of stream and the chunk plan fits the budgets, the worker stores one small row for the recording: sample count, sample rate, CRC-32 of the decoded PCM, VAD threshold and noise floor, and the speech regions (at most `AGENTCH_MAX_CHUNKS_PER_RECORDING` of them). No PCM, frame levels or text is stored.
+
+If pass 2 then fails (retryable error, disk-space retry, worker crash or lost lease), the next attempt skips pass 1 when **all** of these match: format version; the row was written by an older claim; the original's `audio_files` row id, path and byte size and the recording's SHA-256; the on-disk original's size and SHA-256 (re-hashed, not decoded); the decoder fingerprint (exact ffmpeg argv incl. binary path, and the sample cap; timeouts excluded); and the analysis fingerprint (algorithm version, sample rate, sample cap, every VAD setting). Every value is also type- and range-checked. Anything else (malformed, stale, other settings) deletes the row and pass 1 runs again. Chunk budgets and free space are always re-checked against current settings.
+
+What is **not** resumed:
+
+- Pass 1 itself. An interrupted pass 1 stores nothing and restarts from the beginning.
+- Pass 2. It always decodes from the first sample into a new `generation-<n>` directory. Partial or unregistered WAVs are never adopted, and the compressed original is never seeked.
+- Provider calls. They start only after chunk registration, as before; the checkpoint does not change in-flight or uncertain-call handling.
+
+Pass 2 still compares its decode with the stored sample count and CRC-32. On a mismatch (for example ffmpeg upgraded in place at the same path) the row is deleted, nothing is registered and the retry reruns both passes. CRC-32 is an accidental-change check, not a cryptographic proof: a changed decoder output with the same CRC-32 would not be detected. The encoded input is checked separately against the recorded SHA-256.
+
+No checkpoint is stored when pass 1 finds no speech (an empty chunk plan), because such a result would register no chunks and so never run the pass-2 comparison. A stored row with an empty region list is rejected as malformed.
+
+Lifetime: every write and delete by the worker runs in a lease-fenced transaction, so a replaced worker cannot write one. The row is deleted in the same transaction that registers the chunks, whenever the job fails (including attempt-limit, uncertain-call and erasure holds; an admin requeue reruns both passes), and by triggers when the recording's audio is purged or its expiry shortened, its original is marked deleted, or a transcript or segment erasure is recorded. A trigger refuses new rows for purged, erased or already chunked recordings. The retention purge also deletes the row of each expired recording it processes, even if a file deletion failed. Only the production ffmpeg source declares a fingerprint, so custom block sources never use checkpoints.
+
+Upgrading from schema 10 adds the empty table and its triggers in one transaction; no existing row changes. Jobs that were mid-pass at upgrade time simply run both passes. Verified only by local synthetic tests (`tests/test_streaming_checkpoint.py`); not measured under production load.
+
 #### Chunk publishing across claims
 
 Streamed chunks are written to `audio/chunks/<recording_id>/generation-<n>/`, where `n` is the job's lease generation at claim time. Each claim gets a new directory, created fresh (an existing directory or link is refused), so two workers never write to the same files. Chunk rows and their `audio_files` paths are registered only after pass 2 reaches a verified end of stream. Registration happens in one transaction that the worker must own. In that transaction the worker checks again whether the audio has expired or been purged, and if so nothing is committed and the job fails.

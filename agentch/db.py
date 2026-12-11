@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -506,6 +506,57 @@ def _transcript_mutation_triggers() -> str:
 
 SCHEMA += _transcript_mutation_triggers()
 
+# Schema 11: durable boundary between streaming pass 1 and pass 2 (Issue #18, see
+# agentch.analysis_checkpoint). At most one small row per recording, written only by the lease owner
+# after a verified pass 1, deleted in the same transaction that registers the chunks, by any job
+# failure, and whenever the recording's audio expires, is purged or its original is deleted. It
+# holds no PCM, levels or text. Triggers make the cleanup atomic with those events and refuse rows
+# for purged or erased recordings or ones that already have chunks.
+CHECKPOINT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS streaming_analysis_checkpoints (
+    recording_id TEXT PRIMARY KEY REFERENCES recordings(id),
+    format_version INTEGER NOT NULL,
+    -- Claim that wrote the row; a reader must hold a strictly newer claim.
+    lease_generation INTEGER NOT NULL,
+    original_audio_file_id INTEGER NOT NULL,
+    original_relative_path TEXT NOT NULL,
+    original_byte_size INTEGER NOT NULL,
+    original_sha256 TEXT NOT NULL,
+    decoder_fingerprint TEXT NOT NULL,
+    analysis_fingerprint TEXT NOT NULL,
+    sample_rate INTEGER NOT NULL,
+    total_samples INTEGER NOT NULL,
+    pcm_crc32 INTEGER NOT NULL,
+    threshold_dbfs REAL NOT NULL,
+    noise_floor_dbfs REAL NOT NULL,
+    -- [[start_ms, end_ms], ...] on the original timeline; bounded by max_chunks_per_recording.
+    regions_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_guard BEFORE INSERT ON streaming_analysis_checkpoints
+WHEN EXISTS (SELECT 1 FROM recordings WHERE id = NEW.recording_id AND audio_purged_at_ms IS NOT NULL)
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM chunks WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'no analysis checkpoint for a purged, erased or already chunked recording'); END;
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_on_purge
+AFTER UPDATE OF audio_purged_at_ms, audio_expires_at_ms ON recordings
+WHEN NEW.audio_purged_at_ms IS NOT NULL OR NEW.audio_expires_at_ms < OLD.audio_expires_at_ms
+BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_on_original_delete
+AFTER UPDATE OF deleted_at_ms ON audio_files
+WHEN NEW.kind = 'original' AND NEW.deleted_at_ms IS NOT NULL
+BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.recording_id; END;
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_on_chunks AFTER INSERT ON chunks
+BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.recording_id; END;
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_on_transcript_erasure AFTER INSERT ON transcript_erasures
+BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.recording_id; END;
+CREATE TRIGGER IF NOT EXISTS streaming_analysis_checkpoints_on_segment_erasure AFTER INSERT ON segment_erasures
+BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.recording_id; END;
+"""
+
+SCHEMA += CHECKPOINT_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -557,7 +608,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -9 database to 10 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -10 database to 11 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -660,19 +711,30 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
                 raise RuntimeError("schema 10 upgrade could not restore every trigger, view and index")
             # Unlike executescript(), execute each complete definition without implicitly
             # committing. New schema and protections become visible with the version update.
-            statement = ""
-            for line in SCHEMA.splitlines(keepends=True):
-                statement += line
-                if sqlite3.complete_statement(statement):
-                    conn.execute(statement)
-                    statement = ""
-            if statement.strip():
-                raise RuntimeError("incomplete schema 10 definition")
+            _execute_statements(conn, SCHEMA, "schema 10")
             if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("schema 10 upgrade found foreign key violations; database left unchanged")
             version = 10
+        if version == 10:
+            # 10 -> 11 adds the empty streaming_analysis_checkpoints table and its cleanup triggers in
+            # this transaction. No existing row changes; every job without a checkpoint simply runs
+            # both streaming passes as before.
+            _execute_statements(conn, CHECKPOINT_SCHEMA, "schema 11")
+            version = 11
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
+
+
+def _execute_statements(conn: sqlite3.Connection, script: str, label: str) -> None:
+    """Executes each complete statement of `script` inside the caller's transaction (no implicit commit)."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise RuntimeError(f"incomplete {label} definition")
 
 
 def _rebuild_with_autoincrement(conn: sqlite3.Connection, table: str) -> None:

@@ -17,6 +17,11 @@ Transcript text, speakers, tasks and provenance are never deleted.
   never a path) and the loop continues with the next recording and the incoming sweep.
 - **Jobs.** Queued/running jobs of an expired recording are failed even if deletion failed;
   the worker also refuses expired recordings on its own.
+- **Pass-1 checkpoints (schema 11).** The small streaming analysis row of an expired recording
+  (`streaming_analysis_checkpoints`, no audio or text) is deleted in the same transaction that
+  fails its jobs, even if a file deletion failed; triggers also delete it when the recording is
+  marked purged or its original deleted, and refuse new rows for purged recordings. Every run
+  also deletes any left over for purged or expired recordings. See `docs/operations.md`.
 - **Late derivatives.** If chunks (or `audio_files` rows) appear for an already purged
   recording, later runs delete them. Only `chunks/` child directories whose name equals a
   purged recording id are touched; unknown names and active recordings are left alone.
