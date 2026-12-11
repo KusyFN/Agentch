@@ -13,6 +13,7 @@ PROTECTED = [
     ("GET", "/v1/search?q=abc", "read"),
     ("GET", "/v1/recordings", "read"),
     ("GET", "/v1/tasks", "read"),
+    ("GET", "/v1/follow-ups", "read"),
     ("GET", "/v1/admin/jobs", "admin"),
     ("GET", "/v1/admin/usage", "admin"),
     ("POST", "/v1/admin/retention/purge", "admin"),

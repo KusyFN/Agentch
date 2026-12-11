@@ -5,7 +5,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`. E
 | Scope | Allowed |
 | --- | --- |
 | `ingest` | `POST /v1/audio/transcriptions` only. It cannot read anything back. |
-| `read` | `GET /v1/search`, `/v1/recordings…` and `/v1/tasks`. It cannot write. |
+| `read` | `GET /v1/search`, `/v1/recordings…`, `/v1/tasks` and `/v1/follow-ups`. It cannot write. |
 | `admin` | `/v1/admin/*`. It cannot read transcripts through the agent endpoints. |
 
 Errors use `{"detail": {"code": "...", "message": "..."}}`. 401 Unauthorized means the token is missing, unknown or revoked. 403 Forbidden (`insufficient_scope`) means the token is valid but has the wrong scope. 422 Unprocessable Entity means the input is invalid.
@@ -94,6 +94,17 @@ A task candidate contains:
 - `commitment`: `explicit` only for an unhedged, non-question commitment whose subject is not a third party. Every other candidate is `uncertain`.
 - `owner`: the speaker label of a first-person commitment. It is null for requests, third-party subjects, questions, group commitments ("we'll") and unknown speakers.
 - `due.basis`: `explicit_date` (ISO date), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved only when that time is trusted; otherwise `date` is null and only `text` is kept.
+
+### Follow-up queue
+
+`GET /v1/follow-ups?due_within_days&overdue_days&cursor&limit` (MCP tool `list_follow_ups`) returns the urgent subset of task candidates. It is read-only: it does not record what a client has already seen, does not send notifications and does not need a scheduler.
+
+- A task is included only when all of these hold: `commitment` is `explicit`, `review.state` is `pending` or `accepted` (never `dismissed`), and `due.date` is set with `due.basis` of `explicit_date` or `relative_to_recording_time`. `month_day_year_inferred` is excluded because its year is a guess.
+- "Today" is the current time from the server clock, converted to `AGENTCH_TIMEZONE`. The window is `today - overdue_days` to `today + due_within_days`, both inclusive. Both default to 7 and are capped at 30, so an old overdue task leaves the queue instead of repeating forever.
+- Items are ordered by `due.date`, then `task_id`. `next_cursor` is an opaque value for the next page and is null on the last page. `limit` defaults to 20 (max 100).
+- Each item is a task candidate (with `owner` and the exact `source` segment citation) plus `urgency` (`overdue`, `due_today` or `upcoming`), `days_until_due` and `change_key`.
+
+A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<review_state>`). It stays the same across polls and changes only when the due date or review state changes. The adapter must store the keys it has delivered itself, because Agentch keeps no delivery state. Agentch does not choose a notification channel; the user must select one (for example chat, mail or a desktop notification) and configure it in the adapter.
 
 ## Admin API (admin)
 

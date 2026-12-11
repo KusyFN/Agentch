@@ -137,5 +137,41 @@ def list_tasks(
     ).fetchall()
 
 
+# Due-date bases that come from an explicit calendar date or a relative phrase anchored on a
+# trusted recording time. 'month_day_year_inferred' is excluded because its year is a guess.
+TRUSTED_DUE_BASES = ("explicit_date", "relative_to_recording_time")
+
+
+def list_follow_ups(
+    conn: sqlite3.Connection,
+    *,
+    earliest_due: str,
+    latest_due: str,
+    after: tuple[str, int] | None,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """Explicit, non-dismissed commitments with a trusted due date in [earliest_due, latest_due].
+
+    Dates are ISO YYYY-MM-DD strings, so text comparison is calendar order. Ordered by
+    (due_date, id) with keyset pagination so the order stays stable while rows are added.
+    """
+    clauses = [
+        "t.commitment = 'explicit'",
+        "t.review_state IN ('pending', 'accepted')",
+        "t.due_date IS NOT NULL",
+        f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
+        "t.due_date >= ?",
+        "t.due_date <= ?",
+    ]
+    params: list[object] = [*TRUSTED_DUE_BASES, earliest_due, latest_due]
+    if after is not None:
+        clauses.append("(t.due_date > ? OR (t.due_date = ? AND t.id > ?))")
+        params.extend([after[0], after[0], after[1]])
+    return conn.execute(
+        f"{_TASK_SELECT} WHERE {' AND '.join(clauses)} ORDER BY t.due_date, t.id LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+
+
 def get_task(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:
     return conn.execute(f"{_TASK_SELECT} WHERE t.id = ?", (task_id,)).fetchone()
