@@ -115,6 +115,23 @@ class FfmpegDecoder:
         return pcm
 
 
+def ms_to_sample(ms: int, sample_rate: int) -> int:
+    """Integer sample index of a millisecond offset (floor), as used for every chunk boundary."""
+    return ms * sample_rate // 1000
+
+
+def samples_to_ms(sample_count: int, sample_rate: int) -> int:
+    return sample_count * 1000 // sample_rate
+
+
+def max_samples_for_duration(max_duration_seconds: int, sample_rate: int = TARGET_SAMPLE_RATE) -> int:
+    """Largest sample count whose duration_ms (floor) is still within the limit.
+
+    samples_to_ms(n) <= limit_ms  <=>  n * 1000 < (limit_ms + 1) * sample_rate.
+    """
+    return ((max_duration_seconds * 1000 + 1) * sample_rate - 1) // 1000
+
+
 def ensure_duration_within_limit(pcm: PcmAudio, max_duration_seconds: int) -> None:
     if pcm.duration_ms > max_duration_seconds * 1000:
         raise AudioTooLongError(f"decoded audio is longer than the {max_duration_seconds}s limit")
@@ -139,26 +156,43 @@ class VadResult:
 
 def frame_levels_dbfs(pcm: PcmAudio, frame_ms: int) -> np.ndarray:
     """RMS level of each frame in dBFS. The last partial frame is zero-padded."""
-    frame_length = max(1, pcm.sample_rate * frame_ms // 1000)
+    frame_length = frame_length_samples(pcm.sample_rate, frame_ms)
     frame_count = math.ceil(len(pcm.samples) / frame_length)
     if frame_count == 0:
         return np.empty(0)
-    padded = np.zeros(frame_count * frame_length, dtype=np.float64)
-    padded[: len(pcm.samples)] = pcm.samples.astype(np.float64) / 32768.0
-    frames = padded.reshape(frame_count, frame_length)
+    padded = np.zeros(frame_count * frame_length, dtype=np.int16)
+    padded[: len(pcm.samples)] = pcm.samples
+    return frame_rows_dbfs(padded.reshape(frame_count, frame_length))
+
+
+def frame_length_samples(sample_rate: int, frame_ms: int) -> int:
+    return max(1, sample_rate * frame_ms // 1000)
+
+
+def frame_rows_dbfs(rows: np.ndarray) -> np.ndarray:
+    """RMS level in dBFS of each row of int16 samples (one row per frame, zero-padded if partial).
+
+    Shared by the in-memory and the streaming detector so both compute bit-identical levels.
+    """
+    frames = rows.astype(np.float64) / 32768.0
     rms = np.sqrt(np.mean(frames * frames, axis=1))
     return 20.0 * np.log10(np.maximum(rms, 1e-10))
 
 
 def detect_speech_regions(pcm: PcmAudio, settings: VadSettings) -> VadResult:
-    """Finds speech regions on the original timeline, biased toward keeping soft speech.
+    """Finds speech regions on the original timeline, biased toward keeping soft speech."""
+    return detect_speech_regions_from_levels(frame_levels_dbfs(pcm, settings.frame_ms), pcm.duration_ms, settings)
+
+
+def detect_speech_regions_from_levels(levels: np.ndarray, duration_ms: int, settings: VadSettings) -> VadResult:
+    """VAD over precomputed frame levels covering the whole recording.
 
     Steps: threshold frames, merge regions separated by short silences, drop
     isolated blips, pad both sides, then merge any regions the padding made overlap.
     Merging happens before dropping so soft, fragmented speech (many short
-    syllables) survives as one region.
+    syllables) survives as one region. The noise floor is a percentile over *all*
+    frames, so callers must pass levels for the entire recording, not a window.
     """
-    levels = frame_levels_dbfs(pcm, settings.frame_ms)
     if levels.size == 0:
         return VadResult((), settings.threshold_floor_dbfs, _SILENT_FRAME_DBFS)
     noise_floor = float(np.percentile(levels, settings.noise_percentile))
@@ -166,7 +200,6 @@ def detect_speech_regions(pcm: PcmAudio, settings: VadSettings) -> VadResult:
         max(noise_floor + settings.margin_db, settings.threshold_floor_dbfs),
         settings.threshold_ceiling_dbfs,
     )
-    duration_ms = pcm.duration_ms
     raw = _active_runs(levels >= threshold, settings.frame_ms, duration_ms)
     merged = _merge_regions(raw, merge_if_gap_below_ms=settings.min_silence_ms)
     kept = [region for region in merged if region.end_ms - region.start_ms >= settings.min_speech_ms]

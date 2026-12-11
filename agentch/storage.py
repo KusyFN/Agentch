@@ -2,7 +2,8 @@
 
 Layout under the audio root:
     originals/<recording_id><ext>      uploaded bytes, unchanged
-    chunks/<recording_id>/<index>.wav  speech-only derivatives sent to the provider
+    chunks/<recording_id>/<index>.wav  speech-only derivatives (in-memory test path)
+    chunks/<recording_id>/generation-<n>/<index>.wav  streamed derivatives, one dir per lease generation
     incoming/<random>.part             uploads being received (never referenced by the DB)
 """
 
@@ -104,6 +105,99 @@ class AudioStore:
             raise StoragePathError("chunk directory is a link or not a directory")
         # rmtree does not follow links inside the tree; raises OSError on the first undeletable entry.
         shutil.rmtree(directory)
+
+    # --- generation-isolated chunk directories (streaming path) -------------------------------
+    #
+    # chunks/<recording_id>/generation-<lease_generation>/<index>.wav. A lease generation is claimed by
+    # exactly one worker, so each such directory has exactly one writer. Streamed chunk files are
+    # only ever written, and (unless registered) deleted, inside the writer's own generation directory;
+    # the recording directory as a whole is removed only by the retention purge.
+
+    @staticmethod
+    def generation_dir_relpath(recording_id: str, generation: int) -> str:
+        if not isinstance(generation, int) or isinstance(generation, bool) or generation < 0:
+            raise StoragePathError("generation must be a non-negative int")
+        return f"chunks/{recording_id}/generation-{generation}"
+
+    @classmethod
+    def generation_chunk_relpath(cls, recording_id: str, generation: int, chunk_index: int) -> str:
+        return f"{cls.generation_dir_relpath(recording_id, generation)}/{chunk_index:04d}.wav"
+
+    def create_generation_dir(self, recording_id: str, generation: int) -> Path:
+        """Creates a fresh private directory for one lease generation; refuses links and existing dirs.
+
+        Fails with FileExistsError if the directory already exists, so a writer never adopts files it
+        did not create. Retries a few times if a concurrent empty-directory removal of the recording
+        directory (rmdir_recording_dir_if_empty) races with the creation.
+        """
+        relative = self.generation_dir_relpath(recording_id, generation)
+        for _ in range(5):
+            recording_dir = self._deletion_path(f"chunks/{recording_id}")  # validates chunks/ is a real dir
+            if recording_dir is None:
+                raise FileNotFoundError("chunks directory is missing")
+            try:
+                os.mkdir(recording_dir, 0o700)
+            except FileExistsError:
+                pass
+            directory = self._deletion_path(relative)  # raises if the recording dir is a link
+            if directory is None:
+                continue  # recording dir vanished between mkdir and check; retry
+            try:
+                os.mkdir(directory, 0o700)
+            except FileNotFoundError:
+                continue
+            os.chmod(directory, 0o700)
+            return directory
+        raise OSError("could not create the generation chunk directory")
+
+    def delete_generation_dir(self, recording_id: str, generation: int) -> None:
+        """Removes exactly one generation directory (lexical path, no links followed). Missing is fine."""
+        path = self._deletion_path(self.generation_dir_relpath(recording_id, generation))
+        if path is None:
+            return
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(mode):
+            raise StoragePathError("generation directory is a link or not a directory")
+        shutil.rmtree(path)
+
+    def rmdir_recording_dir_if_empty(self, recording_id: str) -> None:
+        """Removes chunks/<recording_id> only if it is an empty real directory (atomic rmdir)."""
+        path = self._deletion_path(f"chunks/{recording_id}")
+        if path is None:
+            return
+        try:
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                os.rmdir(path)
+        except OSError:  # not empty, gone, or not removable: leave it
+            pass
+
+    def generation_numbers(self, recording_id: str) -> list[int]:
+        """Generations with a real directory chunks/<recording_id>/generation-<int>. Other entries are ignored."""
+        directory = self._deletion_path(f"chunks/{recording_id}/x")
+        if directory is None:
+            return []
+        numbers: list[int] = []
+        try:
+            with os.scandir(directory.parent) as iterator:
+                entries = list(iterator)
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("generation-"):
+                continue
+            digits = name[len("generation-"):]
+            if not digits.isascii() or not digits.isdigit() or str(int(digits)) != digits:
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    numbers.append(int(digits))
+            except OSError:
+                continue
+        return sorted(numbers)
 
     def chunk_dir_names(self) -> list[str]:
         """Names of the direct children of chunks/ (one directory listing, no recursion).

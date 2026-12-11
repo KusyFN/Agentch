@@ -6,11 +6,12 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 
-from agentch.audio import FfmpegDecoder
+from agentch.audio import FfmpegDecoder, max_samples_for_duration
 from agentch.config import DEFAULT_OPENAI_MODEL, ConfigError, Settings
 from agentch.db import init_db
 from agentch.providers import FakeTranscriptionProvider, OpenAITranscriptionProvider, TranscriptionProvider
 from agentch.storage import AudioStore
+from agentch.streaming_chunks import FfmpegBlockSource
 from agentch.worker import Worker
 
 logger = logging.getLogger(__name__)
@@ -43,12 +44,18 @@ def build_worker(settings: Settings, env: Mapping[str, str]) -> Worker:
     init_db(settings.db_path)
     store = AudioStore(settings.audio_dir)
     store.ensure_layout()
-    # settings.diarizer is validated to 'none' (the only implemented option), so no diarizer is attached.
+    decoder = FfmpegDecoder(settings.ffmpeg_path, settings.ffmpeg_timeout_seconds, settings.max_audio_duration_seconds)
+    # settings.diarizer is validated to 'none' (the only implemented option), so no diarizer is attached
+    # and the in-memory decoder.decode() is never used in production; chunking streams PCM instead.
     return Worker(
         settings=settings,
         store=store,
-        decoder=FfmpegDecoder(
-            settings.ffmpeg_path, settings.ffmpeg_timeout_seconds, settings.max_audio_duration_seconds
+        decoder=decoder,
+        block_source=FfmpegBlockSource(
+            decoder,
+            max_samples=max_samples_for_duration(settings.max_audio_duration_seconds),
+            idle_timeout_seconds=settings.ffmpeg_idle_timeout_seconds,
+            absolute_timeout_seconds=settings.ffmpeg_timeout_seconds,
         ),
         provider=build_provider(settings, env),
         diarizer=None,
