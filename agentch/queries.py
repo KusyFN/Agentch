@@ -45,8 +45,11 @@ SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, 
        r.duration_ms, r.speech_ms, r.diarization_status, r.transcription_provider, r.transcription_model,
        r.transcribed_at_ms, r.client_recorded_end_at, r.recorded_end_basis, r.source_end_at_ms, r.retention_basis,
        r.audio_expiry_clock_revision,
-       (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count
+       (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count,
+       te.erasure_id AS transcript_erasure_id, te.erased_at_ms AS transcript_erased_at_ms,
+       te.segments_erased AS transcript_segments_erased, te.tasks_erased AS transcript_tasks_erased
 FROM recordings AS r
+LEFT JOIN transcript_erasures AS te ON te.recording_id = r.id
 """
 
 _TASK_SELECT = f"""

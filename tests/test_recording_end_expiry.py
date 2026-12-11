@@ -208,7 +208,7 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 8
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 9
         assert _snapshot(conn) == before
         new_values = conn.execute(f"SELECT {', '.join(_SCHEMA_7_COLUMNS)} FROM recordings").fetchall()
         assert new_values == [(None, None, None, None)] * 2

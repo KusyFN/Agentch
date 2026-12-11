@@ -193,4 +193,4 @@ Each provider call records the audio milliseconds and bytes sent, the outcome an
 
 ## Backups
 
-Back up the SQLite database with `sqlite3 agentch.sqlite3 ".backup ..."`. If backups include `audio/`, they must also expire within 10 days to keep the retention promise.
+Back up the SQLite database with `sqlite3 agentch.sqlite3 ".backup ..."`. If backups include `audio/`, they must also expire within 10 days to keep the retention promise. Agentch does not create backups. A database backup taken before a transcript erasure still holds the erased text; restore it only with the procedure in [security.md](security.md#physical-data-and-backups).

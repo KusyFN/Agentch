@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -374,7 +374,81 @@ BEFORE UPDATE OF text, text_norm, start_ms, end_ms, recording_id, chunk_id ON se
 WHEN NEW.text IS NOT OLD.text OR NEW.text_norm IS NOT OLD.text_norm OR NEW.start_ms IS NOT OLD.start_ms
      OR NEW.end_ms IS NOT OLD.end_ms OR NEW.recording_id IS NOT OLD.recording_id OR NEW.chunk_id IS NOT OLD.chunk_id
 BEGIN SELECT RAISE(ABORT, 'segment source text and offsets are immutable; append a revision instead'); END;
+
+-- Schema 9: one marker per recording whose transcript an admin erased (FR-07, see
+-- agentch.transcript_erasure). Holds counts and provenance only, never erased text. No restore:
+-- the marker cannot be updated or deleted, and while it exists no transcript-derived row can be
+-- inserted again for the recording.
+CREATE TABLE IF NOT EXISTS transcript_erasures (
+    recording_id TEXT PRIMARY KEY REFERENCES recordings(id),
+    erasure_id TEXT NOT NULL UNIQUE,
+    erased_at_ms INTEGER NOT NULL,
+    segments_erased INTEGER NOT NULL,
+    revisions_erased INTEGER NOT NULL,
+    tasks_erased INTEGER NOT NULL,
+    due_revalidations_erased INTEGER NOT NULL,
+    speakers_erased INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id)
+);
+CREATE TRIGGER IF NOT EXISTS transcript_erasures_no_update BEFORE UPDATE ON transcript_erasures
+BEGIN SELECT RAISE(ABORT, 'transcript_erasures is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_erasures_no_delete BEFORE DELETE ON transcript_erasures
+BEGIN SELECT RAISE(ABORT, 'transcript erasure cannot be undone'); END;
+CREATE TRIGGER IF NOT EXISTS segments_erased_recording BEFORE INSERT ON segments
+WHEN EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'the transcript of this recording was erased'); END;
+CREATE TRIGGER IF NOT EXISTS segment_revisions_erased_recording BEFORE INSERT ON segment_revisions
+WHEN EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'the transcript of this recording was erased'); END;
+CREATE TRIGGER IF NOT EXISTS task_candidates_erased_recording BEFORE INSERT ON task_candidates
+WHEN EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'the transcript of this recording was erased'); END;
+CREATE TRIGGER IF NOT EXISTS recording_speakers_erased_recording BEFORE INSERT ON recording_speakers
+WHEN EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'the transcript of this recording was erased'); END;
+-- An erased recording never goes back to the transcription pipeline.
+CREATE TRIGGER IF NOT EXISTS recordings_erased_status_fixed BEFORE UPDATE OF status ON recordings
+WHEN NEW.status IS NOT OLD.status AND EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = OLD.id)
+BEGIN SELECT RAISE(ABORT, 'the transcript of this recording was erased'); END;
+
+-- Schema 9: per-recording counter bumped (by the triggers below) on every insert, update or delete
+-- of a deletable transcript row. It is part of the erasure preview_token so a note-only change
+-- within the same millisecond still makes a preview stale. Never decreases, never deleted, holds
+-- no text. A recording without any such row has no counter row (read as 0).
+CREATE TABLE IF NOT EXISTS transcript_mutations (
+    recording_id TEXT NOT NULL PRIMARY KEY REFERENCES recordings(id),
+    counter INTEGER NOT NULL CHECK (counter >= 1)
+);
+CREATE TRIGGER IF NOT EXISTS transcript_mutations_monotonic BEFORE UPDATE ON transcript_mutations
+WHEN NEW.counter <= OLD.counter OR NEW.recording_id IS NOT OLD.recording_id
+BEGIN SELECT RAISE(ABORT, 'transcript_mutations counters only increase'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_mutations_no_delete BEFORE DELETE ON transcript_mutations
+BEGIN SELECT RAISE(ABORT, 'transcript_mutations counters are never deleted'); END;
 """
+
+
+def _transcript_mutation_triggers() -> str:
+    bump = ("INSERT INTO transcript_mutations (recording_id, counter) VALUES ({ref}.recording_id, 1) "
+            "ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1;")
+    out = []
+    for table in ("segments", "segment_revisions", "task_candidates", "recording_speakers"):
+        for event, refs in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            body = " ".join(bump.format(ref=ref) for ref in refs)  # UPDATE bumps twice: harmless, still monotonic
+            out.append(f"CREATE TRIGGER IF NOT EXISTS {table}_mutation_{event.lower()} AFTER {event} ON {table}\n"
+                       f"BEGIN {body} END;")
+    # task_due_revalidations has no recording_id; it is reached through its task (which erasure
+    # deletes after its revalidations, so the lookup still resolves on delete).
+    for event, ref in (("INSERT", "NEW"), ("DELETE", "OLD")):
+        out.append(
+            f"CREATE TRIGGER IF NOT EXISTS task_due_revalidations_mutation_{event.lower()} "
+            f"AFTER {event} ON task_due_revalidations\nBEGIN INSERT INTO transcript_mutations (recording_id, counter) "
+            f"SELECT recording_id, 1 FROM task_candidates WHERE id = {ref}.task_id "
+            "ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;"
+        )
+    return "\n".join(out) + "\n"
+
+
+SCHEMA += _transcript_mutation_triggers()
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
@@ -412,7 +486,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -7 database to 8 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -8 database to 9 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -467,6 +541,11 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                         if statement.split()[5] not in present:  # "ALTER TABLE <t> ADD COLUMN <name> ..."
                             conn.execute(statement)
             version = 8  # recording_clock_revisions and the clock triggers are created by SCHEMA
+        if version == 8:
+            # 8 -> 9 adds transcript_erasures and its guard triggers (created by SCHEMA). No
+            # existing row is changed and no recording is marked erased. transcript_mutations starts
+            # empty (counter 0) and only counts changes made after the upgrade.
+            version = 9
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

@@ -13,9 +13,9 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from agentch import queries, recording_clock
+from agentch import queries, recording_clock, transcript_erasure
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -536,6 +536,82 @@ def revalidate_task_due(
     except recording_clock.ClockCorrectionError as exc:
         raise api_error(exc.status, exc.code, exc.message) from None
     return {**task_view(queries.get_task(conn, task_id)), "changed": outcome.changed}
+
+
+class TranscriptErasurePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Must repeat the path id exactly, so a mistyped or copied URL alone cannot select a recording.
+    recording_id: str = Field(pattern=RECORDING_ID_PATTERN)
+
+
+class TranscriptErasureConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recording_id: str = Field(pattern=RECORDING_ID_PATTERN)
+    preview_token: str = Field(pattern=r"^tep_[0-9a-f]{64}$")
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def require_json_true(cls, value: object) -> object:
+        if value is not True:
+            raise ValueError("confirm must be the JSON boolean true")
+        return value
+
+
+def _require_same_recording(path_id: str, body_id: str) -> None:
+    if path_id != body_id:
+        raise api_error(422, "recording_id_mismatch", "recording_id in the body must equal the recording in the path.")
+
+
+@router.post("/recordings/{recording_id}/transcript-erasure/preview")
+def preview_transcript_erasure(
+    body: TranscriptErasurePreview,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Read-only: counts what an erasure would delete and returns an opaque preview_token (no text)."""
+    _require_same_recording(recording_id, body.recording_id)
+    try:
+        with transaction(conn):  # one consistent snapshot; nothing is written
+            existing = transcript_erasure.erasure_marker(conn, recording_id)
+            if existing is not None:
+                return {"recording_id": recording_id, "already_erased": True,
+                        "erasure": transcript_erasure.marker_view(existing)}
+            plan = transcript_erasure.build_plan(conn, recording_id)
+    except transcript_erasure.ErasureError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {
+        "recording_id": recording_id,
+        "already_erased": False,
+        "preview_token": plan.preview_token,
+        "would_erase": plan.counts(),
+        "kept": ["recording", "audio_files", "audio_retention_deadline", "chunks", "jobs", "usage_events",
+                 "recording_clock_revisions"],
+    }
+
+
+@router.post("/recordings/{recording_id}/transcript-erasure")
+def confirm_transcript_erasure(
+    body: TranscriptErasureConfirm,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Erases the recording's transcript text atomically (see agentch.transcript_erasure).
+
+    409 stale_preview when anything changed since the preview. Repeating after success returns the
+    same marker with changed: false. Audio, retention and other recordings are untouched.
+    """
+    _require_same_recording(recording_id, body.recording_id)
+    try:
+        with transaction(conn):
+            marker, changed = transcript_erasure.confirm(
+                conn, recording_id, body.preview_token, now_ms=to_ms(clock()), token_id=principal.token_id
+            )
+    except transcript_erasure.ErasureError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {"recording_id": recording_id, "changed": changed, "erasure": transcript_erasure.marker_view(marker)}
 
 
 @router.get("/jobs")
