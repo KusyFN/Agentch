@@ -164,6 +164,9 @@ CREATE TABLE recordings_v6 (
 );
 """
 _SCHEMA_7_COLUMNS = ("client_recorded_end_at", "recorded_end_basis", "source_end_at_ms", "retention_basis")
+_NEW_RECORDING_COLUMNS = _SCHEMA_7_COLUMNS + (
+    "clock_revision", "clock_start_at_ms", "clock_end_at_ms", "clock_start_input", "audio_expiry_clock_revision",
+)
 _AUDITED_TABLES = ("recordings", "audio_files", "chunks", "jobs", "segments", "task_candidates",
                    "recording_speakers", "segment_revisions", "usage_events")
 
@@ -171,7 +174,7 @@ _AUDITED_TABLES = ("recordings", "audio_files", "chunks", "jobs", "segments", "t
 def _snapshot(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
     snapshot = {}
     for table in _AUDITED_TABLES:
-        columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] not in _SCHEMA_7_COLUMNS]
+        columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if table != "recordings" or r[1] not in _NEW_RECORDING_COLUMNS]
         snapshot[table] = conn.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid").fetchall()
     return snapshot
 
@@ -205,10 +208,18 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 7
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 8
         assert _snapshot(conn) == before
         new_values = conn.execute(f"SELECT {', '.join(_SCHEMA_7_COLUMNS)} FROM recordings").fetchall()
         assert new_values == [(None, None, None, None)] * 2
+        # Chained v7 -> v8: no clock correction in force, revision 0, expiry untouched by v8.
+        v8_values = conn.execute(
+            "SELECT clock_revision, clock_start_at_ms, clock_end_at_ms, clock_start_input,"
+            " audio_expiry_clock_revision FROM recordings"
+        ).fetchall()
+        assert v8_values == [(0, None, None, None, None)] * 2
+        assert conn.execute("SELECT COUNT(*) FROM recording_clock_revisions").fetchone()[0] == 0
+        assert {r[0] for r in conn.execute("SELECT due_clock_revision FROM task_candidates")} <= {0}
     finally:
         conn.close()
     for recording_id, view in views_before.items():

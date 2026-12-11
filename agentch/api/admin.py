@@ -15,7 +15,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentch import queries
+from agentch import queries, recording_clock
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -27,7 +27,17 @@ from agentch.api.deps import (
     require_admin,
 )
 from agentch.api.read import date_window
-from agentch.api.views import revision_kind, revision_ref, segment_view, speaker_row_view, speaker_view, task_view
+from agentch.api.views import (
+    recording_clock_view,
+    recording_time_view,
+    recording_view,
+    revision_kind,
+    revision_ref,
+    segment_view,
+    speaker_row_view,
+    speaker_view,
+    task_view,
+)
 from agentch.auth import Principal
 from agentch.config import Settings
 from agentch.db import transaction
@@ -413,6 +423,119 @@ def _task_completion_row(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
     if row is None:
         raise api_error(404, "task_not_found", "No task candidate with this id.")
     return row
+
+
+class RecordingClockCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # ISO 8601 with an explicit UTC offset; validated by recording_clock.validate_clock.
+    start: str = Field(min_length=1, max_length=64)
+    end: str | None = Field(default=None, min_length=1, max_length=64)
+    # Private admin text: returned only by admin endpoints, never in read-scope views.
+    reason: str = Field(min_length=1, max_length=recording_clock.MAX_REASON_CHARS)
+    # Required optimistic check: the recording_clock.revision the admin saw (0 = never corrected).
+    expected_revision: int = Field(ge=0)
+
+
+def _clock_response(conn: sqlite3.Connection, recording_id: str, changed: bool | None = None) -> dict[str, Any]:
+    row = queries.get_recording(conn, recording_id)
+    if row is None:
+        raise api_error(404, "recording_not_found", "No recording with this id.")
+    response: dict[str, Any] = {
+        "recording_id": recording_id,
+        "revision": row["clock_revision"],
+        "recording_time": recording_time_view(row),
+        "recording_clock": recording_clock_view(row),
+        "audio_retention": recording_view(row)["audio_retention"],
+        "history": [
+            {
+                "revision": h["revision"],
+                "start": iso_from_ms(h["start_at_ms"]),
+                "start_input": h["start_input"],
+                "end": iso_from_ms(h["end_at_ms"]),
+                "end_input": h["end_input"],
+                "reason": h["reason"],
+                "previous_start": iso_from_ms(h["previous_start_at_ms"]),
+                "previous_end": iso_from_ms(h["previous_end_at_ms"]),
+                "previous_audio_expires_at": iso_from_ms(h["previous_audio_expires_at_ms"]),
+                "audio_expires_at": iso_from_ms(h["audio_expires_at_ms"]),
+                "created_at": iso_from_ms(h["created_at_ms"]),
+            }
+            for h in recording_clock.list_clock_revisions(conn, recording_id)
+        ],
+    }
+    if changed is not None:
+        response["changed"] = changed
+    return response
+
+
+@router.get("/recordings/{recording_id}/clock")
+def get_recording_clock(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Current clock revision, effective and ingest clocks, receipt and the full correction history."""
+    return _clock_response(conn, recording_id)
+
+
+@router.post("/recordings/{recording_id}/clock-corrections")
+def correct_recording_clock(
+    body: RecordingClockCorrection,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    settings: Settings = Depends(get_settings),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Corrects the clock of an existing recording in one write transaction (see agentch.recording_clock).
+
+    expected_revision must match (409 otherwise). Invalid input is rejected before any write. A
+    request equal to the clock in force appends nothing (changed: false). Audio expiry can only
+    move earlier; nothing is deleted here, and transcripts, citations, jobs and due dates are not
+    rewritten. Recording-date-dependent tasks are held until POST /v1/admin/tasks/{id}/due-revalidation.
+    """
+    try:
+        with transaction(conn):
+            outcome = recording_clock.apply_correction(
+                conn, recording_id, start=body.start, end=body.end, reason=body.reason,
+                expected_revision=body.expected_revision, retention_days=settings.audio_retention_days,
+                max_future_skew_ms=settings.recorded_at_max_future_skew_seconds * 1000,
+                now_ms=to_ms(clock()), token_id=principal.token_id,
+            )
+            response = _clock_response(conn, recording_id, outcome.changed)
+    except recording_clock.ClockCorrectionError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return response
+
+
+class TaskDueRevalidation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Required: the recording clock revision the admin reviewed (task due_revalidation.current_clock_revision).
+    expected_clock_revision: int = Field(ge=0)
+
+
+@router.post("/tasks/{task_id}/due-revalidation")
+def revalidate_task_due(
+    body: TaskDueRevalidation,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    settings: Settings = Depends(get_settings),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Explicitly re-derives a clock-held due date under the current effective clock (audited).
+
+    Review state, completion, task text and the transcript revision guard are unchanged, so a task
+    held for a source correction stays held. No-op (changed: false) when nothing is held.
+    """
+    try:
+        with transaction(conn):
+            outcome = recording_clock.revalidate_task_due(
+                conn, task_id, expected_clock_revision=body.expected_clock_revision, tz=settings.tz,
+                now_ms=to_ms(clock()), token_id=principal.token_id,
+            )
+    except recording_clock.ClockCorrectionError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {**task_view(queries.get_task(conn, task_id)), "changed": outcome.changed}
 
 
 @router.get("/jobs")
