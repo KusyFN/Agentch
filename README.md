@@ -4,7 +4,7 @@ A self-hosted, AI-agent-first conversation archive for wearable audio.
 
 Agentch receives audio from a wearable (or a manual upload), drops long silences while keeping soft speech, transcribes the speech, and keeps searchable text after the audio itself expires. It has **no web UI and no playback**. Agents use a read-only HTTP API or an MCP server.
 
-> **Status: v0.1, early development.** Hardware compatibility (Apple Watch / Auday), live transcription API behaviour, real diarization and agent-client integration have **not** been validated. See [docs/validation-gaps.md](docs/validation-gaps.md) before you rely on it.
+> **Status: v0.1, early development.** Apple Watch / Auday compatibility, live transcription API behavior and automatic speaker separation have **not** been validated. A synthetic Claude Code MCP lookup has passed. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
 
 ## What v0.1 does
 

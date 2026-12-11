@@ -62,15 +62,27 @@ class SegmentText:
     segment_id: int
     text: str
     speaker_label: str | None
+    # Window of the containing chunk on the original recording timeline. Speech time is
+    # known only to this precision; segment offsets inside a chunk are not individual
+    # utterance timestamps.
+    chunk_start_ms: int
+    chunk_end_ms: int
 
 
 @dataclass(frozen=True)
 class DueReference:
-    """The recording time used to resolve "明日" or "12月15日". Untrusted times never resolve dates."""
+    """The recording start used to resolve "明日" or "12月15日". Untrusted times never resolve dates."""
 
     occurred_at_ms: int
     trusted: bool
     tz: ZoneInfo
+
+
+# How the calendar date used to resolve a recording-time-dependent due date was obtained.
+# Stored in task_candidates.due_date_reference; NULL there means the row predates schema 4.
+REFERENCE_CHUNK_LOCAL_DATE = "chunk_local_date"
+REFERENCE_UNKNOWN_RECORDING_TIME = "unknown_recording_time"
+REFERENCE_CHUNK_SPANS_LOCAL_MIDNIGHT = "chunk_spans_local_midnight"
 
 
 @dataclass(frozen=True)
@@ -78,6 +90,31 @@ class DueInfo:
     text: str | None
     date: date | None
     basis: str | None  # explicit_date | month_day_year_inferred | relative_to_recording_time
+    # Set only for expressions that depend on the recording date (relative or month/day);
+    # one of the REFERENCE_* values. None for explicit dates, vague phrases and no due.
+    reference: str | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceDate:
+    date: date | None
+    reference: str
+
+
+def chunk_reference_date(reference: DueReference, chunk_start_ms: int, chunk_end_ms: int) -> ReferenceDate:
+    """Local calendar date on which the chunk was spoken, or None when it is not known for one day.
+
+    A chunk is only known to have been spoken somewhere in [start, end). If that window
+    crosses local midnight, "明日" could mean either of two dates, so no date is derived.
+    """
+    if not reference.trusted:
+        return ReferenceDate(None, REFERENCE_UNKNOWN_RECORDING_TIME)
+    first_day = from_ms(reference.occurred_at_ms + chunk_start_ms).astimezone(reference.tz).date()
+    last_instant_ms = reference.occurred_at_ms + max(chunk_start_ms, chunk_end_ms - 1)  # end is exclusive
+    last_day = from_ms(last_instant_ms).astimezone(reference.tz).date()
+    if first_day != last_day:
+        return ReferenceDate(None, REFERENCE_CHUNK_SPANS_LOCAL_MIDNIGHT)
+    return ReferenceDate(first_day, REFERENCE_CHUNK_LOCAL_DATE)
 
 
 @dataclass(frozen=True)
@@ -100,8 +137,9 @@ def split_sentences(text: str) -> list[str]:
 def extract_task_candidates(segments: Iterable[SegmentText], reference: DueReference) -> list[TaskCandidateDraft]:
     drafts: list[TaskCandidateDraft] = []
     for segment in segments:
+        reference_date = chunk_reference_date(reference, segment.chunk_start_ms, segment.chunk_end_ms)
         for sentence in split_sentences(segment.text):
-            draft = _classify_sentence(segment, sentence, reference)
+            draft = _classify_sentence(segment, sentence, reference_date)
             if draft is not None:
                 drafts.append(draft)
     return drafts
@@ -121,7 +159,7 @@ def speaker_owns_sentence(sentence: str) -> bool:
     return first_person_commitment and not (third_party or question)
 
 
-def _classify_sentence(segment: SegmentText, sentence: str, reference: DueReference) -> TaskCandidateDraft | None:
+def _classify_sentence(segment: SegmentText, sentence: str, reference: ReferenceDate) -> TaskCandidateDraft | None:
     normalized = unicodedata.normalize("NFKC", sentence)
     first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
     group_commitment = bool(_COMMIT_EN_PLURAL.search(normalized))
@@ -149,25 +187,33 @@ def _classify_sentence(segment: SegmentText, sentence: str, reference: DueRefere
     )
 
 
-def find_due(normalized_text: str, reference: DueReference) -> DueInfo:
-    """Finds the first due expression. Dates that depend on the recording time need a trusted time."""
-    reference_date = from_ms(reference.occurred_at_ms).astimezone(reference.tz).date()
+def find_due(normalized_text: str, reference: ReferenceDate) -> DueInfo:
+    """Finds the first due expression.
+
+    Dates that depend on the recording time are resolved only from a trusted chunk that
+    lies within one local day; otherwise date and basis stay None and only text is kept.
+    """
+    reference_date = reference.date
 
     if match := _ISO_DATE.search(normalized_text):
         return DueInfo(match.group(0), _safe_date(*map(int, match.groups())), "explicit_date")
 
     if match := (_MONTH_DAY.search(normalized_text) or _SLASH_DATE.search(normalized_text)):
-        if not reference.trusted:
-            return DueInfo(match.group(0), None, None)
+        if reference_date is None:
+            return DueInfo(match.group(0), None, None, reference.reference)
         month, day = int(match.group(1)), int(match.group(2))
         inferred = _infer_year(month, day, reference_date)
-        return DueInfo(match.group(0), inferred, "month_day_year_inferred" if inferred else None)
+        return DueInfo(
+            match.group(0), inferred, "month_day_year_inferred" if inferred else None, reference.reference
+        )
 
     if match := _RELATIVE_DAY.search(normalized_text):
-        if not reference.trusted:
-            return DueInfo(match.group(0), None, None)
+        if reference_date is None:
+            return DueInfo(match.group(0), None, None, reference.reference)
         offset = _RELATIVE_DAY_OFFSETS[match.group(0).lower()]
-        return DueInfo(match.group(0), reference_date + timedelta(days=offset), "relative_to_recording_time")
+        return DueInfo(
+            match.group(0), reference_date + timedelta(days=offset), "relative_to_recording_time", reference.reference
+        )
 
     if match := _VAGUE_DUE.search(normalized_text):
         return DueInfo(match.group(0), None, None)

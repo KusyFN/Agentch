@@ -1,12 +1,12 @@
-# Validation gaps (v0.1)
+# Validation gaps
 
-This page lists what has **not** been verified. All automated tests use synthetic audio, a fake transcription provider, a mocked HTTP transport for the OpenAI adapter, and fake diarizers. No hardware, live API or real agent client was used.
+This page lists what has **not** been verified. All automated tests use synthetic audio, a fake transcription provider, a mocked HTTP transport for the OpenAI adapter, and fake diarizers. Automated tests do not use hardware or a live OpenAI API. A separate synthetic test did exercise Claude Code via stdio MCP. See the [v0.2 acceptance matrix](requirements-v0.2.md).
 
 ## Apple Watch / Auday
 
 - **The device and app were not tested.** The intake endpoint is a *candidate* adapter based on the general shape of OpenAI-compatible transcription clients (multipart `file` + `model`). Auday's actual field names, headers, authentication handling, retry behaviour, file formats, sample rates and timestamps are unverified.
 - Auday may expect a **synchronous transcript** in `text`. Agentch returns `202 Accepted` with job metadata and no `text`, because it transcribes asynchronously. Whether Auday accepts a 202 response, retries it, or reports it as an error is unknown. If the app needs the transcript in the upload response, a synchronous mode or a different adapter is needed.
-- No timestamp field from the device is known. `recorded_at` is an Agentch extension, and without it the receive time is used for time and retention.
+- No timestamp field from the device is known. `recorded_at` is an Agentch extension, and without it source time remains unknown; the receive time is used only as a retention fallback.
 - Whether the app sends a stable idempotency key is unknown. Byte-identical retries are still deduplicated by content hash.
 - Upload size, chunk length and background-upload behaviour on watchOS/iOS are unknown.
 
@@ -27,11 +27,11 @@ This page lists what has **not** been verified. All automated tests use syntheti
 
 - **No real diarizer is included.** With the default configuration, every speaker is `unknown` and `diarization_status` is `not_attempted`. The `Diarizer` interface, stable A/B labelling, renaming and resetting were tested only with deterministic fake diarizers.
 - Accuracy, overlapping speech and cross-recording identity are out of scope. Labels are per recording, and `A` in one recording is unrelated to `A` in another.
-- Planned next pass (not implemented): while the diarizer is disabled, an admin can manually assign named speaker slots to existing segments within one recording, without guessing across recordings. Actual automatic diarization and device compatibility remain separate pending items.
+- Manual assignment and later naming work without a diarizer. This does not identify the recording owner or prove automatic separation. Actual speaker separation and device compatibility are still pending.
 
 ## Agents and MCP
 
-- The MCP server is a small hand-written JSON-RPC implementation, tested in-process. It has **not** been tested with real MCP clients, and it implements tools only (no resources, prompts or streamable HTTP transport).
+- The MCP server is a small hand-written JSON-RPC implementation, tested in-process. One synthetic search with a real Claude Code client has been verified. Other clients, a full question-and-answer suite and production usage are unverified. It implements tools only (no resources, prompts or streamable HTTP transport).
 - No end-to-end evaluation shows that LLM agents respect the untrusted-content notice. Prompt-injection resistance depends on the consuming agent.
 
 ## Japanese text processing

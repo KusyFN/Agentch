@@ -30,6 +30,7 @@ from agentch.auday_import import (
 from agentch.auth import SCOPES, create_token, list_tokens, revoke_token
 from agentch.config import ConfigError, Settings
 from agentch.db import connect, init_db
+from agentch.due_recheck import recheck_legacy_due_dates
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
 from agentch.timeutil import iso_from_ms, to_ms, utc_now
@@ -76,6 +77,18 @@ def _build_parser() -> argparse.ArgumentParser:
     purge = commands.add_parser("purge", help="delete expired audio now")
     purge.set_defaults(handler=_purge)
 
+    recheck = commands.add_parser(
+        "recheck-due-dates",
+        help="re-derive recording-date-dependent due dates of tasks created before schema 4",
+        description=(
+            "Re-derives '明日'/'12月15日'-style due dates of task candidates created before schema version 4 "
+            "from the local date (AGENTCH_TIMEZONE) of their source chunk. A chunk spanning local midnight or a "
+            "recording with unknown time gets no date. Review state, completion, text and citations are not "
+            "changed. Already rechecked rows are skipped, so it is safe to run again. Prints a JSON report."
+        ),
+    )
+    recheck.set_defaults(handler=_recheck_due_dates)
+
     ingest = commands.add_parser("ingest", help="upload a local audio file through the ingest API (manual intake)")
     ingest.add_argument("path", type=Path)
     ingest.add_argument("--recorded-at", help="ISO 8601 timestamp with UTC offset, e.g. 2026-12-01T10:00:00+09:00")
@@ -89,7 +102,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Uploads each .m4a member of an Auday batch-export ZIP through the ingest API (source=auday), "
             "using AGENTCH_INGEST_TOKEN and AGENTCH_API_URL. Members are streamed into a private temporary "
             "directory under generated names; archive paths are never used on disk. Non-M4A, symlink and "
-            "encrypted members are skipped. Recording times are UNKNOWN (server receive time is used) unless "
+            "encrypted members are skipped. Recording times are UNKNOWN (only the receive time is recorded) unless "
             "--timestamps supplies an authoritative mapping; dates are never inferred from filenames. "
             "Duplicates are detected by SHA-256 (Idempotency-Key). Prints a JSON receipt; exit 1 if any "
             "member failed or was rejected. Manual fallback only: not proof of unattended or device compatibility."
@@ -177,6 +190,13 @@ def _token_revoke(args: argparse.Namespace) -> int:
 def _purge(args: argparse.Namespace) -> int:
     settings, conn = _open_db()
     report = purge_expired_audio(conn, AudioStore(settings.audio_dir), to_ms(utc_now()))
+    print(json.dumps(report.__dict__))
+    return 0
+
+
+def _recheck_due_dates(args: argparse.Namespace) -> int:
+    settings, conn = _open_db()
+    report = recheck_legacy_due_dates(conn, settings.tz)
     print(json.dumps(report.__dict__))
     return 0
 

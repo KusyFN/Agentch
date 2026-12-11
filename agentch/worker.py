@@ -443,12 +443,17 @@ class Worker:
             "SELECT occurred_at_ms, recorded_at_trusted FROM recordings WHERE id = ?", (job.recording_id,)
         ).fetchone()
         segments = self._conn.execute(
-            "SELECT id, start_ms, end_ms, text FROM segments WHERE recording_id = ? ORDER BY start_ms, id",
+            """SELECT s.id, s.start_ms, s.end_ms, s.text, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms
+               FROM segments AS s JOIN chunks AS c ON c.id = s.chunk_id
+               WHERE s.recording_id = ? ORDER BY s.start_ms, s.id""",
             (job.recording_id,),
         ).fetchall()
         labels, used_labels, diarization_status = self._diarize(job.recording_id, segments, pcm)
         drafts = extract_task_candidates(
-            [SegmentText(row["id"], row["text"], label) for row, label in zip(segments, labels)],
+            [
+                SegmentText(row["id"], row["text"], label, row["chunk_start_ms"], row["chunk_end_ms"])
+                for row, label in zip(segments, labels)
+            ],
             DueReference(recording["occurred_at_ms"], bool(recording["recorded_at_trusted"]), self._settings.tz),
         )
         now_ms = self._now_ms()
@@ -475,11 +480,12 @@ class Worker:
             for draft in drafts:
                 self._conn.execute(
                     """INSERT INTO task_candidates (recording_id, segment_id, text, kind, commitment, owner_label,
-                           due_text, due_date, due_date_basis, created_at_ms)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           due_text, due_date, due_date_basis, due_date_reference, created_at_ms)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         job.recording_id, draft.segment_id, draft.text, draft.kind, draft.commitment, draft.owner_label,
-                        draft.due.text, draft.due.date.isoformat() if draft.due.date else None, draft.due.basis, now_ms,
+                        draft.due.text, draft.due.date.isoformat() if draft.due.date else None, draft.due.basis,
+                        draft.due.reference, now_ms,
                     ),
                 )
             self._conn.execute(

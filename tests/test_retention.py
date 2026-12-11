@@ -51,14 +51,20 @@ def test_purge_removes_all_audio_at_expiry_but_search_and_provenance_remain(harn
     assert _purge(harness)["recordings_purged"] == 0  # idempotent
 
 
-def test_untrusted_timestamp_falls_back_to_receive_time(harness: Harness) -> None:
+def test_untrusted_timestamp_leaves_recording_time_unknown_and_retention_falls_back_to_receipt(
+    harness: Harness,
+) -> None:
     recording_id = harness.upload_ok(standard_wav(seed=21), recorded_at="2026-11-25T10:00:00")  # no UTC offset
 
     recording = harness.get(f"/v1/recordings/{recording_id}").json()
 
-    assert recording["time_basis"] == "server_received_at"
+    assert recording["time_basis"] == "unknown"
+    assert recording["occurred_at"] is None
+    assert recording["recording_time"]["trust"] == "unknown"
+    assert recording["recording_time"]["source_utc_offset"] is None
     assert recording["provenance"]["recorded_at_basis"] == "unparseable_or_missing_utc_offset"
     assert recording["audio_retention"]["expires_at"] == "2026-12-11T03:00:00.000Z"
+    assert recording["audio_retention"]["basis"] == "server_received_at_fallback"
 
 
 def test_future_device_timestamp_is_not_trusted(harness: Harness) -> None:

@@ -9,15 +9,17 @@ from agentch.textutil import escape_like
 
 _SEGMENT_SELECT = """
 SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label, s.text,
+       c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
        r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name
 FROM segments AS s
 JOIN recordings AS r ON r.id = s.recording_id
+LEFT JOIN chunks AS c ON c.id = s.chunk_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
 """
 
 _RECORDING_SELECT = """
 SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, r.recorded_at_trusted,
-       r.recorded_at_basis, r.occurred_at_ms, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
+       r.recorded_at_basis, r.client_recorded_at, r.occurred_at_ms, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
        r.duration_ms, r.speech_ms, r.diarization_status, r.transcription_provider, r.transcription_model,
        r.transcribed_at_ms,
        (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count
@@ -27,10 +29,12 @@ FROM recordings AS r
 _TASK_SELECT = """
 SELECT t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
-       t.completed_at_ms, t.completion_note,
-       s.start_ms, s.end_ms, r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name
+       t.completed_at_ms, t.completion_note, t.due_date_reference,
+       s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
+       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name
 FROM task_candidates AS t
 JOIN segments AS s ON s.id = t.segment_id
+LEFT JOIN chunks AS c ON c.id = s.chunk_id
 JOIN recordings AS r ON r.id = t.recording_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.label = t.owner_label
 """
@@ -43,7 +47,10 @@ COMPLETION_COMPLETED = "completed"
 @dataclass(frozen=True)
 class SearchFilters:
     terms: list[str]  # normalized; every term must appear (AND)
-    start_ms: int | None = None  # inclusive, absolute time of the segment start
+    # Recorded-time window on the absolute start of the segment's chunk. When either bound is
+    # set, recordings with unknown recording time are excluded: their stored occurred_at_ms
+    # is the server receive time, which is not evidence of when anything was said.
+    start_ms: int | None = None  # inclusive
     end_ms: int | None = None  # exclusive
     speaker_label: str | None = None  # 'A'..'Z' or 'unknown'
     speaker_name_norm: str | None = None
@@ -63,11 +70,13 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
     for term in filters.terms:
         clauses.append("s.text_norm LIKE ? ESCAPE '\\'")
         params.append(f"%{escape_like(term)}%")
+    if filters.start_ms is not None or filters.end_ms is not None:
+        clauses.append("r.recorded_at_trusted = 1")
     if filters.start_ms is not None:
-        clauses.append("r.occurred_at_ms + s.start_ms >= ?")
+        clauses.append("r.occurred_at_ms + c.start_ms >= ?")
         params.append(filters.start_ms)
     if filters.end_ms is not None:
-        clauses.append("r.occurred_at_ms + s.start_ms < ?")
+        clauses.append("r.occurred_at_ms + c.start_ms < ?")
         params.append(filters.end_ms)
     if filters.speaker_label == SPEAKER_UNKNOWN:
         clauses.append("s.speaker_label IS NULL")
@@ -86,8 +95,11 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
 def list_recordings(
     conn: sqlite3.Connection, *, start_ms: int | None, end_ms: int | None, limit: int, offset: int
 ) -> list[sqlite3.Row]:
+    """A date window filters on the trusted recording start and excludes unknown-time recordings."""
     clauses: list[str] = []
     params: list[object] = []
+    if start_ms is not None or end_ms is not None:
+        clauses.append("r.recorded_at_trusted = 1")
     if start_ms is not None:
         clauses.append("r.occurred_at_ms >= ?")
         params.append(start_ms)
@@ -145,8 +157,8 @@ def list_tasks(
     ).fetchall()
 
 
-# Due-date bases that come from an explicit calendar date or a relative phrase anchored on a
-# trusted recording time. 'month_day_year_inferred' is excluded because its year is a guess.
+# Due-date bases that come from an explicit calendar date or a relative phrase anchored on the
+# local date of a trusted chunk. 'month_day_year_inferred' is excluded because its year is a guess.
 TRUSTED_DUE_BASES = ("explicit_date", "relative_to_recording_time")
 
 
@@ -170,6 +182,10 @@ def list_follow_ups(
         "t.completed_at_ms IS NULL",
         "t.due_date IS NOT NULL",
         f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
+        # A relative date counts only when it was anchored on one chunk's local date.
+        # Pre-schema-4 rows (reference NULL) were anchored on the recording start date and
+        # wait for `agentch recheck-due-dates`.
+        "(t.due_date_basis <> 'relative_to_recording_time' OR t.due_date_reference = 'chunk_local_date')",
         "t.due_date >= ?",
         "t.due_date <= ?",
     ]

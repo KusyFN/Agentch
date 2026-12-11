@@ -126,7 +126,7 @@ def test_version_2_tasks_survive_migration_open_and_can_be_completed(
 ) -> None:
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 3
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 4
         columns = {row[1] for row in conn.execute("PRAGMA table_info(task_candidates)")}
         assert {"completed_at_ms", "completion_note"} <= columns
     finally:

@@ -7,11 +7,73 @@ from datetime import date
 from typing import Any
 
 from agentch.textutil import build_snippet
-from agentch.timeutil import iso_from_ms
+from agentch.timeutil import iso_from_ms, utc_offset_of
+
+# recordings.occurred_at_ms holds the server receive time when the source time was not
+# trusted. Views must therefore read recording/speech instants only through the helpers
+# below, which return None for an unknown time instead of the receive time.
+TIME_BASIS_SOURCE = "device_recorded_at"
+TIME_BASIS_UNKNOWN = "unknown"
+# Absolute speech times are known only to the window of the transcription chunk.
+SPEECH_TIME_PRECISION = "chunk"
 
 
 def time_basis(recorded_at_trusted: int) -> str:
-    return "device_recorded_at" if recorded_at_trusted else "server_received_at"
+    return TIME_BASIS_SOURCE if recorded_at_trusted else TIME_BASIS_UNKNOWN
+
+
+def trusted_start_ms(row: sqlite3.Row) -> int | None:
+    return row["occurred_at_ms"] if row["recorded_at_trusted"] else None
+
+
+def speech_time_view(row: sqlite3.Row) -> dict[str, Any]:
+    """spoken_at plus the chunk window it stands for. All instants are null for unknown time.
+
+    spoken_at is the absolute start of the containing chunk, not an individual utterance
+    timestamp. Citation offsets (start_ms/end_ms) are unaffected and stay stable. A segment
+    whose chunk row is missing (chunk columns NULL from the LEFT JOIN) also gets null times.
+    """
+    start_ms = trusted_start_ms(row)
+    chunk_known = start_ms is not None and row["chunk_start_ms"] is not None
+    chunk_start = start_ms + row["chunk_start_ms"] if chunk_known else None
+    chunk_end = start_ms + row["chunk_end_ms"] if chunk_known else None
+    return {
+        "spoken_at": iso_from_ms(chunk_start),
+        "time_basis": time_basis(row["recorded_at_trusted"]),
+        "time_precision": SPEECH_TIME_PRECISION,
+        "spoken_within": {"start": iso_from_ms(chunk_start), "end": iso_from_ms(chunk_end)},
+    }
+
+
+def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
+    """Independent source start/end, receipt time and their basis. Receipt never stands in for start/end."""
+    start_ms = trusted_start_ms(row)
+    duration_ms = row["duration_ms"]
+    # End is derived only from a trusted start plus the duration measured from the decoded
+    # audio. No source supplies an explicit end today; filenames and receipt are never used.
+    end_ms = start_ms + duration_ms if start_ms is not None and duration_ms is not None else None
+    return {
+        "source_start": iso_from_ms(start_ms),
+        "source_end": iso_from_ms(end_ms),
+        "source_end_basis": "source_start_plus_measured_duration" if end_ms is not None else None,
+        # Only the UTC offset written in the trusted source timestamp; no IANA zone is known.
+        "source_utc_offset": utc_offset_of(row["client_recorded_at"]) if start_ms is not None else None,
+        "trust": "trusted" if start_ms is not None else "unknown",
+        "basis": row["recorded_at_basis"],
+        "received_at": iso_from_ms(row["received_at_ms"]),
+        "measured_duration_ms": duration_ms,
+    }
+
+
+def retention_basis(row: sqlite3.Row) -> str:
+    """Mirrors intake: the deadline is anchored on min(trusted source start, receipt).
+
+    Deadlines are stored at intake and never moved later, so audio is not kept longer
+    than before, and a later-measured duration cannot shorten or extend them.
+    """
+    if row["recorded_at_trusted"] and row["occurred_at_ms"] <= row["received_at_ms"]:
+        return "source_start"
+    return "server_received_at_fallback"
 
 
 def speaker_view(label: str | None, display_name: str | None) -> dict[str, Any]:
@@ -34,8 +96,7 @@ def citation_view(recording_id: str, segment_id: int, start_ms: int, end_ms: int
 def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, Any]:
     view: dict[str, Any] = {
         "citation": citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
-        "spoken_at": iso_from_ms(row["occurred_at_ms"] + row["start_ms"]),
-        "time_basis": time_basis(row["recorded_at_trusted"]),
+        **speech_time_view(row),
         "speaker": speaker_view(row["speaker_label"], row["speaker_display_name"]),
     }
     if terms is None:
@@ -52,9 +113,11 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
         "recording_id": row["id"],
         "source": row["source"],
         "status": row["status"],
-        "occurred_at": iso_from_ms(row["occurred_at_ms"]),
+        # Kept for compatibility: equals recording_time.source_start (null when unknown).
+        "occurred_at": iso_from_ms(trusted_start_ms(row)),
         "time_basis": time_basis(row["recorded_at_trusted"]),
         "received_at": iso_from_ms(row["received_at_ms"]),
+        "recording_time": recording_time_view(row),
         "duration_ms": row["duration_ms"],
         "speech_ms": row["speech_ms"],
         "segment_count": row["segment_count"],
@@ -66,6 +129,7 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
         },
         "audio_retention": {
             "expires_at": iso_from_ms(row["audio_expires_at_ms"]),
+            "basis": retention_basis(row),
             "purged_at": iso_from_ms(row["audio_purged_at_ms"]),
             "purged": row["audio_purged_at_ms"] is not None,
         },
@@ -91,11 +155,15 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
         "kind": row["kind"],
         "commitment": row["commitment"],
         "owner": owner,
-        "due": {"text": row["due_text"], "date": row["due_date"], "basis": row["due_date_basis"]},
+        "due": {
+            "text": row["due_text"],
+            "date": row["due_date"],
+            "basis": row["due_date_basis"],
+            "reference": _due_reference(row),
+        },
         "source": {
             **citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
-            "spoken_at": iso_from_ms(row["occurred_at_ms"] + row["start_ms"]),
-            "time_basis": time_basis(row["recorded_at_trusted"]),
+            **speech_time_view(row),
         },
         "review": {
             "state": row["review_state"],
@@ -109,6 +177,16 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
             "note": row["completion_note"],
         },
     }
+
+
+def _due_reference(row: sqlite3.Row) -> str | None:
+    """How a recording-date-dependent due date was anchored; see task_extraction.REFERENCE_*."""
+    if row["due_date_reference"] is not None:
+        return row["due_date_reference"]
+    if row["due_date_basis"] in ("relative_to_recording_time", "month_day_year_inferred"):
+        # Extracted before schema 4 from the recording start date; not yet rechecked.
+        return "legacy_recording_start_date"
+    return None
 
 
 def follow_up_view(row: sqlite3.Row, today: date) -> dict[str, Any]:

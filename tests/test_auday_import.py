@@ -189,7 +189,12 @@ def test_against_real_ingest_api_dedups_and_records_source(harness: Harness, tmp
     assert second.summary() == {"duplicate": 2}
     rec = harness.get(f"/v1/recordings/{first.entries[0]['recording_id']}").json()
     assert rec["source"] == "auday"
-    assert rec["time_basis"] == "server_received_at"
+    assert rec["time_basis"] == "unknown"
+    # Receipt is reported only as received_at, never as the recording time.
+    assert rec["occurred_at"] is None
+    assert rec["recording_time"]["source_start"] is None and rec["recording_time"]["source_end"] is None
+    assert rec["recording_time"]["received_at"] == rec["received_at"] is not None
+    assert rec["audio_retention"]["basis"] == "server_received_at_fallback"
 
     refused = import_auday_zip(zip_path, harness.client, harness.tokens["read"])
     assert refused.aborted and not refused.ok

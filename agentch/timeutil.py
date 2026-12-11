@@ -53,6 +53,28 @@ def parse_aware_timestamp(value: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def utc_offset_of(value: str | None) -> str | None:
+    """The explicit UTC offset of an ISO 8601 timestamp as '+09:00', or None if it has none.
+
+    This is only the offset the source wrote; it is not an IANA zone and says nothing
+    about daylight-saving rules.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        offset = datetime.fromisoformat(text).utcoffset()
+    except ValueError:
+        return None
+    if offset is None:
+        return None
+    sign = "-" if offset < timedelta(0) else "+"
+    minutes = abs(offset) // timedelta(minutes=1)
+    return f"{sign}{minutes // 60:02d}:{minutes % 60:02d}"
+
+
 def local_day_bounds_ms(day: date, tz: ZoneInfo) -> tuple[int, int]:
     """Returns [start, end) of a calendar day in the given zone as epoch milliseconds."""
     start = datetime.combine(day, time.min, tzinfo=tz)

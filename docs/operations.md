@@ -8,6 +8,7 @@
 | `agentch worker` | Runs transcription jobs and the periodic retention purge. Stops on SIGTERM or SIGINT. |
 | `agentch worker --once` | Processes the jobs that are ready, then exits. |
 | `agentch purge` | Deletes expired audio immediately. |
+| `agentch recheck-due-dates` | Recomputes legacy derived relative dates without changing text, citations, review or completion. |
 | `agentch token create --scope {ingest,read,admin} --name NAME` | Prints a new token once. |
 | `agentch token list` / `agentch token revoke ID` | Lists tokens or revokes one. |
 | `agentch ingest FILE [--recorded-at TS] [--idempotency-key K]` | Manual intake through the ingest API (reads `AGENTCH_INGEST_TOKEN`). |
@@ -18,7 +19,7 @@ The API and the worker share the SQLite file (WAL mode) and the audio directory,
 
 ## Auday batch-export import (fallback)
 
-Auday documents a batch export as a ZIP with one M4A file per hour. It documents no filename or metadata contract, so `agentch import-auday` treats every recording time as **unknown**: it never parses dates or times from member names, and the server falls back to its receive time (`time_basis: server_received_at`). To attach authoritative times, pass `--timestamps MAP.json`, a JSON object mapping exact member names to ISO 8601 timestamps with a UTC offset (`{"<member>": "2026-12-01T10:00:00+09:00"}`). Entries without an offset are refused; mapping keys that match no member are listed in `unused_mapping_keys`.
+Auday documents a batch export as a ZIP with one M4A file per hour. It documents no filename or metadata contract, so `agentch import-auday` treats every recording time as **unknown**: it never parses dates or times from member names, and no source start/end or spoken date is inferred. Server receipt is separate and is only a fallback for retention, not recording-date search. To attach authoritative times, pass `--timestamps MAP.json`, a JSON object mapping exact member names to ISO 8601 timestamps with a UTC offset (`{"<member>": "2026-12-01T10:00:00+09:00"}`). Entries without an offset are refused; mapping keys that match no member are listed in `unused_mapping_keys`.
 
 - Each `.m4a` member is uploaded through `POST /v1/audio/transcriptions` with `source=auday`, the ingest token and `Idempotency-Key: auday-zip:sha256:<hex>`. Re-importing the same export reports `duplicate`; identical bytes inside one archive report `duplicate_in_archive`.
 - On `duplicate`, the server keeps the existing recording's metadata unchanged. A `recorded_at` supplied for that member now is **not** applied: the receipt shows `time_basis: existing_recording_unchanged`, `recorded_at: null`, `supplied_recorded_at` and `mapping_applied: false`. Fresh uploads with a mapping show `mapping_applied: true`.
