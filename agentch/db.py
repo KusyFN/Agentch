@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -62,6 +62,18 @@ _MIGRATION_5_TO_6 = (
     "ALTER TABLE task_candidates ADD COLUMN review_evidence_version INTEGER",
 )
 
+# Version 6 -> 7 adds an explicit, separately validated source recording end and the stored
+# retention basis decided at intake. Existing rows get NULL for all four columns: no source end
+# ("derived from start + measured duration" as before) and a legacy retention basis that views
+# still derive from start/receipt exactly as schema 6 did. No existing value, expiry or audio file
+# deadline is changed.
+_MIGRATION_6_TO_7 = (
+    "ALTER TABLE recordings ADD COLUMN client_recorded_end_at TEXT",
+    "ALTER TABLE recordings ADD COLUMN recorded_end_basis TEXT",
+    "ALTER TABLE recordings ADD COLUMN source_end_at_ms INTEGER",
+    "ALTER TABLE recordings ADD COLUMN retention_basis TEXT",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER NOT NULL
@@ -103,7 +115,17 @@ CREATE TABLE IF NOT EXISTS recordings (
         CHECK (diarization_status IN ('not_attempted', 'completed', 'failed')),
     transcription_provider TEXT,
     transcription_model TEXT,
-    transcribed_at_ms INTEGER
+    transcribed_at_ms INTEGER,
+    -- Schema 7. Raw recorded_end_at as sent (provenance, even when untrusted); NULL when none.
+    client_recorded_end_at TEXT,
+    -- Intake decision on recorded_end_at; NULL when none was sent (or row predates schema 7).
+    recorded_end_basis TEXT,
+    -- Trusted explicit source end; set only when recorded_end_basis = 'client_recorded_end_at'.
+    -- Never the receipt time.
+    source_end_at_ms INTEGER,
+    -- How audio_expires_at_ms was anchored at intake: 'source_end', 'source_end_capped_at_receipt',
+    -- 'source_start' or 'server_received_at_fallback'. NULL for rows created before schema 7.
+    retention_basis TEXT
 );
 CREATE INDEX IF NOT EXISTS recordings_content ON recordings(content_sha256);
 CREATE INDEX IF NOT EXISTS recordings_occurred ON recordings(occurred_at_ms);
@@ -303,7 +325,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -5 database to 6 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -6 database to 7 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -341,6 +363,13 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                 for statement in _MIGRATION_5_TO_6:
                     conn.execute(statement)
             version = 6  # segment_revisions and its triggers are created by SCHEMA
+        if version == 6:
+            if _table_exists(conn, "recordings"):
+                present = {r["name"] for r in conn.execute("PRAGMA table_info(recordings)")}
+                for statement in _MIGRATION_6_TO_7:
+                    if statement.split()[5] not in present:  # "ALTER TABLE recordings ADD COLUMN <name> ..."
+                        conn.execute(statement)
+            version = 7
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

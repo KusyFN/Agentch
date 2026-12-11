@@ -82,6 +82,7 @@ def test_trusted_recording_exposes_source_start_end_offset_receipt_and_retention
         "source_start": "2026-11-30T01:00:00.000Z",
         "source_end": "2026-11-30T01:00:09.000Z",  # start + 9 s measured from the decoded audio
         "source_end_basis": "source_start_plus_measured_duration",
+        "end_input_basis": None,
         "source_utc_offset": "+09:00",
         "trust": "trusted",
         "basis": "client_recorded_at",

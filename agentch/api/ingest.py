@@ -44,6 +44,7 @@ def create_transcription(
     model: str | None = Form(default=None, max_length=100),
     response_format: str = Form(default="json"),
     recorded_at: str | None = Form(default=None, max_length=64),
+    recorded_end_at: str | None = Form(default=None, max_length=64),
     source: str = Form(default="auday"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     principal: Principal = Depends(require_ingest),
@@ -74,6 +75,7 @@ def create_transcription(
         client_recorded_at=recorded_at,
         original_filename=file.filename,
         client_model=model,
+        client_recorded_end_at=recorded_end_at,
     )
     try:
         result = register_upload(conn, store, settings, staged, request, to_ms(clock()))

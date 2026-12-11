@@ -70,6 +70,7 @@ class IntakeRequest:
     client_recorded_at: str | None
     original_filename: str | None
     client_model: str | None
+    client_recorded_end_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,62 @@ def decide_recorded_at(client_value: str | None, received_at_ms: int, max_future
     return RecordedAtDecision(recorded_ms, True, "client_recorded_at")
 
 
+# A source span longer than this is not a plausible single recording (all-day is 12-18 h).
+MAX_SOURCE_SPAN_MS = 48 * 60 * 60 * 1000
+# Sources whose explicit end is accepted. The Auday payload schema is unverified, so an Auday
+# end is kept as raw provenance only and never drives time or retention.
+END_TRUSTED_SOURCES = frozenset({"manual"})
+
+
+@dataclass(frozen=True)
+class RecordedEndDecision:
+    end_ms: int | None  # set only when trusted
+    basis: str | None  # None when no end was supplied
+
+
+def decide_recorded_end(
+    client_value: str | None, source: str, start: RecordedAtDecision, received_at_ms: int, max_future_skew_ms: int
+) -> RecordedEndDecision:
+    """Trusts an explicit source end only for a supported source, with a UTC offset, after a
+    trusted start, within MAX_SOURCE_SPAN_MS and not later than receipt plus clock skew.
+
+    The skew allowance only tolerates a device clock slightly ahead of the server; retention
+    never anchors later than receipt (see retention_anchor). Receipt never stands in for the end.
+    """
+    if not client_value:
+        return RecordedEndDecision(None, None)
+    if source not in END_TRUSTED_SOURCES:
+        return RecordedEndDecision(None, "not_supported_for_source")
+    parsed = parse_aware_timestamp(client_value)
+    if parsed is None:
+        return RecordedEndDecision(None, "unparseable_or_missing_utc_offset")
+    if not start.trusted:
+        return RecordedEndDecision(None, "start_not_trusted")
+    end_ms = to_ms(parsed)
+    if end_ms > received_at_ms + max_future_skew_ms:
+        return RecordedEndDecision(None, "in_future")
+    if end_ms < _EARLIEST_PLAUSIBLE_RECORDING_MS:
+        return RecordedEndDecision(None, "implausibly_old")
+    if end_ms <= start.occurred_at_ms:
+        return RecordedEndDecision(None, "not_after_start")
+    if end_ms - start.occurred_at_ms > MAX_SOURCE_SPAN_MS:
+        return RecordedEndDecision(None, "span_too_long")
+    return RecordedEndDecision(end_ms, "client_recorded_end_at")
+
+
+def retention_anchor(start: RecordedAtDecision, end: RecordedEndDecision, received_at_ms: int) -> tuple[int, str]:
+    """(anchor instant, basis) for audio expiry. Never later than receipt, so the deadline is
+    never later than receipt + retention days. A trusted end wins; without one the safe
+    fallback is the trusted start, or receipt when the start is unknown or after receipt."""
+    if end.end_ms is not None:
+        if end.end_ms <= received_at_ms:
+            return end.end_ms, "source_end"
+        return received_at_ms, "source_end_capped_at_receipt"
+    if start.trusted and start.occurred_at_ms <= received_at_ms:
+        return start.occurred_at_ms, "source_start"
+    return received_at_ms, "server_received_at_fallback"
+
+
 def safe_extension(filename: str | None) -> str:
     if not filename:
         return ".bin"
@@ -151,11 +208,11 @@ def register_upload(
     The staged file is always consumed: moved into storage or deleted.
     """
     try:
-        decision = decide_recorded_at(
-            request.client_recorded_at, now_ms, settings.recorded_at_max_future_skew_seconds * 1000
-        )
-        # Retention runs from the earliest trustworthy instant, never later than receipt.
-        retention_anchor_ms = min(decision.occurred_at_ms, now_ms)
+        skew_ms = settings.recorded_at_max_future_skew_seconds * 1000
+        decision = decide_recorded_at(request.client_recorded_at, now_ms, skew_ms)
+        end_decision = decide_recorded_end(request.client_recorded_end_at, request.source, decision, now_ms, skew_ms)
+        # Retention runs from the trusted end (else start), never later than receipt.
+        retention_anchor_ms, retention_basis = retention_anchor(decision, end_decision, now_ms)
         audio_expires_at_ms = retention_anchor_ms + settings.audio_retention_days * DAY_MS
 
         with transaction(conn):
@@ -173,7 +230,7 @@ def register_upload(
             try:
                 _insert_recording(
                     conn, settings, staged, request, decision, recording_id, job_id,
-                    relative_path, now_ms, audio_expires_at_ms,
+                    relative_path, now_ms, audio_expires_at_ms, end_decision, retention_basis,
                 )
             except BaseException:
                 store.delete_file(relative_path)
@@ -218,19 +275,24 @@ def _insert_recording(
     relative_path: str,
     now_ms: int,
     audio_expires_at_ms: int,
+    end_decision: RecordedEndDecision,
+    retention_basis: str,
 ) -> None:
     conn.execute(
         """INSERT INTO recordings (
                id, source, ingest_token_id, idempotency_key, content_sha256, byte_size, original_filename,
                client_model, client_recorded_at, recorded_at_trusted, recorded_at_basis, occurred_at_ms,
-               received_at_ms, audio_expires_at_ms, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')""",
+               received_at_ms, audio_expires_at_ms, status,
+               client_recorded_end_at, recorded_end_basis, source_end_at_ms, retention_basis)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
         (
             recording_id, request.source, request.ingest_token_id, request.idempotency_key, staged.sha256,
             staged.byte_size, safe_display_filename(request.original_filename),
             clean_text(request.client_model)[:100] if request.client_model else None,
             clean_text(request.client_recorded_at)[:64] if request.client_recorded_at else None,
             int(decision.trusted), decision.basis, decision.occurred_at_ms, now_ms, audio_expires_at_ms,
+            clean_text(request.client_recorded_end_at)[:64] if request.client_recorded_end_at else None,
+            end_decision.basis, end_decision.end_ms, retention_basis,
         ),
     )
     conn.execute(
