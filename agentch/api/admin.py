@@ -26,9 +26,10 @@ from agentch.api.deps import (
     require_admin,
 )
 from agentch.api.read import date_window
-from agentch.api.views import speaker_view, task_view
+from agentch.api.views import speaker_row_view, speaker_view, task_view
 from agentch.config import Settings
 from agentch.db import transaction
+from agentch.diarization import new_speaker_id
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
 from agentch.task_extraction import speaker_owns_sentence
@@ -67,7 +68,7 @@ def rename_speaker(
     if not display_name:
         raise api_error(422, "invalid_display_name", "display_name must contain visible characters")
     _update_speaker_name(conn, recording_id, label, display_name, to_ms(clock()))
-    return {"recording_id": recording_id, "speaker": speaker_view(label, display_name)}
+    return {"recording_id": recording_id, "speaker": _speaker_response(conn, recording_id, label)}
 
 
 @router.delete("/recordings/{recording_id}/speakers/{label}/name")
@@ -78,7 +79,65 @@ def reset_speaker_name(
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
     _update_speaker_name(conn, recording_id, label, None, to_ms(clock()))
-    return {"recording_id": recording_id, "speaker": speaker_view(label, None)}
+    return {"recording_id": recording_id, "speaker": _speaker_response(conn, recording_id, label)}
+
+
+def _speaker_response(conn: sqlite3.Connection, recording_id: str, label: str) -> dict[str, Any]:
+    row = queries.get_speaker(conn, recording_id, label)
+    if row is None:
+        raise api_error(404, "speaker_not_found", "This recording has no speaker with that label.")
+    return speaker_row_view(row, row["self_label"])
+
+
+class SelfSpeakerUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(pattern=SPEAKER_LABEL_PATTERN)
+
+
+@router.put("/recordings/{recording_id}/self-speaker")
+def set_self_speaker(
+    body: SelfSpeakerUpdate,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Explicitly marks one existing speaker slot of this recording as the recording owner (self).
+
+    Any previous self slot of the same recording is unmarked first, so at most one is self.
+    Other recordings, labels, names, segment assignments and task owner labels are unchanged;
+    the self/other relation is derived from this marker when read.
+    """
+    with transaction(conn):
+        _require_recording(conn, recording_id)
+        if conn.execute(
+            "SELECT 1 FROM recording_speakers WHERE recording_id = ? AND label = ?", (recording_id, body.label)
+        ).fetchone() is None:
+            raise api_error(404, "speaker_not_found", "This recording has no speaker with that label.")
+        conn.execute(
+            "UPDATE recording_speakers SET is_self = 0 WHERE recording_id = ? AND is_self = 1 AND label <> ?",
+            (recording_id, body.label),
+        )
+        conn.execute(
+            "UPDATE recording_speakers SET is_self = 1 WHERE recording_id = ? AND label = ?",
+            (recording_id, body.label),
+        )
+    return {"recording_id": recording_id, "self_speaker": _speaker_response(conn, recording_id, body.label)}
+
+
+@router.delete("/recordings/{recording_id}/self-speaker")
+def clear_self_speaker(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Removes the owner marker; every speaker of this recording becomes 'unknown' relation. Idempotent."""
+    with transaction(conn):
+        _require_recording(conn, recording_id)
+        conn.execute("UPDATE recording_speakers SET is_self = 0 WHERE recording_id = ? AND is_self = 1", (recording_id,))
+    return {"recording_id": recording_id, "self_speaker": None}
+
+
+def _require_recording(conn: sqlite3.Connection, recording_id: str) -> None:
+    if conn.execute("SELECT 1 FROM recordings WHERE id = ?", (recording_id,)).fetchone() is None:
+        raise api_error(404, "recording_not_found", "No recording with this id.")
 
 
 def _update_speaker_name(
@@ -127,24 +186,21 @@ def assign_segment_speaker(
             raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
         if body.label is not None:
             conn.execute(
-                "INSERT OR IGNORE INTO recording_speakers (recording_id, label) VALUES (?, ?)",
-                (recording_id, body.label),
+                "INSERT OR IGNORE INTO recording_speakers (recording_id, label, speaker_id) VALUES (?, ?, ?)",
+                (recording_id, body.label, new_speaker_id()),
             )
         conn.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (body.label, segment_id))
         tasks = conn.execute("SELECT id, text FROM task_candidates WHERE segment_id = ?", (segment_id,)).fetchall()
         for task in tasks:
             if speaker_owns_sentence(task["text"]):
                 conn.execute("UPDATE task_candidates SET owner_label = ? WHERE id = ?", (body.label, task["id"]))
-        display_name = None
+        speaker = speaker_view(None, None)
         if body.label is not None:
-            display_name = conn.execute(
-                "SELECT display_name FROM recording_speakers WHERE recording_id = ? AND label = ?",
-                (recording_id, body.label),
-            ).fetchone()["display_name"]
+            speaker = _speaker_response(conn, recording_id, body.label)
     return {
         "recording_id": recording_id,
         "segment_id": segment_id,
-        "speaker": speaker_view(body.label, display_name),
+        "speaker": speaker,
     }
 
 

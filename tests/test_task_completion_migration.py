@@ -126,7 +126,7 @@ def test_version_2_tasks_survive_migration_open_and_can_be_completed(
 ) -> None:
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 4
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
         columns = {row[1] for row in conn.execute("PRAGMA table_info(task_candidates)")}
         assert {"completed_at_ms", "completion_note"} <= columns
     finally:
@@ -138,7 +138,13 @@ def test_version_2_tasks_survive_migration_open_and_can_be_completed(
     assert tasks[11]["review"]["state"] == "accepted" and tasks[11]["review"]["note"] == "確認済み"
     assert tasks[13]["review"]["state"] == "dismissed"
     assert tasks[11]["source"]["ref"] == f"agentch:{RECORDING_ID}/segments/7@1600-3400ms"
-    assert tasks[11]["owner"] == {"label": "A", "display_name": "話者甲", "status": "labeled"}
+    owner = tasks[11]["owner"]
+    assert {k: owner[k] for k in ("label", "display_name", "status")} == {
+        "label": "A", "display_name": "話者甲", "status": "labeled",
+    }
+    # Migrated speakers get an opaque id but are never assumed to be the recording owner.
+    assert owner["speaker_id"].startswith("spk_") and owner["relation_to_owner"] == "unknown"
+    assert tasks[11]["owner_relation"] == "unknown"
 
     follow_ups = harness.get("/v1/follow-ups").json()["follow_ups"]
     assert [i["task_id"] for i in follow_ups] == [11, 12]

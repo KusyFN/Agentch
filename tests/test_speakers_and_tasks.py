@@ -41,9 +41,16 @@ def labeled_recording(harness: Harness) -> str:
     return recording_id
 
 
+def _core(speaker: dict | None) -> dict | None:
+    """The pre-FR-04.2 speaker fields; speaker_id and relation_to_owner are tested separately."""
+    if speaker is None:
+        return None
+    return {key: speaker[key] for key in ("label", "display_name", "status")}
+
+
 def _speakers(harness: Harness, recording_id: str) -> list[dict]:
     segments = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
-    return [segment["speaker"] for segment in segments]
+    return [_core(segment["speaker"]) for segment in segments]
 
 
 def _rename(harness: Harness, recording_id: str, label: str, name: str, scope: str = "admin"):
@@ -71,9 +78,9 @@ def test_later_rename_is_reflected_everywhere_and_reset_keeps_the_label(
 
     assert _rename(harness, labeled_recording, "A", "佐藤").status_code == 200
     (hit,) = harness.search("資料", speaker_name="佐藤")["results"]
-    assert hit["speaker"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    assert _core(hit["speaker"]) == {"label": "A", "display_name": "佐藤", "status": "labeled"}
     (task,) = harness.get("/v1/tasks").json()["tasks"]
-    assert task["owner"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    assert _core(task["owner"]) == {"label": "A", "display_name": "佐藤", "status": "labeled"}
 
     assert _rename(harness, labeled_recording, "A", "佐藤 花子").status_code == 200
     assert harness.search("資料", speaker_name="佐藤")["results"] == []
@@ -130,11 +137,10 @@ def test_manual_speaker_assignment_without_diarizer_then_rename_and_clear(harnes
 
     response = _assign(harness, recording_id, first_id, "A")
     assert response.status_code == 200
-    assert response.json() == {
-        "recording_id": recording_id,
-        "segment_id": first_id,
-        "speaker": {"label": "A", "display_name": None, "status": "labeled"},
-    }
+    body = response.json()
+    assert (body["recording_id"], body["segment_id"]) == (recording_id, first_id)
+    assert _core(body["speaker"]) == {"label": "A", "display_name": None, "status": "labeled"}
+    assert body["speaker"]["relation_to_owner"] == "unknown"
     after = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
     assert [(s["citation"], s["text"]) for s in after] == [(s["citation"], s["text"]) for s in before]
     assert after[1]["speaker"]["status"] == "unknown"
@@ -142,9 +148,9 @@ def test_manual_speaker_assignment_without_diarizer_then_rename_and_clear(harnes
     assert _rename(harness, recording_id, "A", "佐藤").status_code == 200
     (hit,) = harness.search("資料", speaker_name="佐藤")["results"]
     assert hit["citation"]["recording_id"] == recording_id
-    assert hit["speaker"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    assert _core(hit["speaker"]) == {"label": "A", "display_name": "佐藤", "status": "labeled"}
     tasks = {t["source"]["recording_id"]: t for t in harness.get("/v1/tasks").json()["tasks"]}
-    assert tasks[recording_id]["owner"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    assert _core(tasks[recording_id]["owner"]) == {"label": "A", "display_name": "佐藤", "status": "labeled"}
     assert tasks[other_id]["owner"] is None
     other_speakers = harness.get(f"/v1/recordings/{other_id}").json()["speakers"]
     assert other_speakers == []
