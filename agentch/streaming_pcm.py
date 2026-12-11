@@ -1,8 +1,8 @@
 """Bounded-memory streaming of decoded PCM from an ffmpeg subprocess (v0.2, Issue #18).
 
-This is decoder *transport* only. It is not wired into the worker: the production
-pipeline still uses ``FfmpegDecoder.decode`` (whole recording in memory). It exists so
-that later work can consume speech detection / chunk planning block by block.
+This is decoder *transport* only. The production worker consumes it through
+:mod:`agentch.streaming_chunks` (two sequential passes: analysis, then chunk writing);
+``FfmpegDecoder.decode`` (whole recording in memory) remains only for an optional diarizer.
 
 Guarantees of :class:`PcmBlockStream`:
 

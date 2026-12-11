@@ -44,5 +44,5 @@ This page lists what has **not** been verified. All automated tests use syntheti
 - The Docker image build and the compose deployment.
 - Concurrent multi-worker operation, beyond the lease and duplicate-chunk guards in the code.
 - ffmpeg decoding of compressed formats (m4a/AAC, Opus). The single ffmpeg test uses WAV and is skipped when ffmpeg is absent.
-- Large uploads and multi-hour recordings (memory and time). The duration limit is tested only with a low configured value and a stand-in decoder. Peak memory at the default 2-hour limit has not been measured.
+- Real-world Watch input quality, production concurrency and resource use are still unverified. The bounded worker was separately measured on generated 12- and 18-hour files using a fake provider; this does not establish actual Auday recording length or quality.
 - The ffmpeg `-protocol_whitelist` / `-format_whitelist` options with real ffmpeg on every accepted container. This is input restriction, not a verified hardening of ffmpeg itself.

@@ -33,20 +33,32 @@ import logging
 import random
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from agentch.audio import (
+    TARGET_SAMPLE_RATE,
     AudioDecodeError,
     AudioTooLongError,
     PcmAudio,
     chunk_offset_to_original_ms,
     detect_speech_regions,
     ensure_duration_within_limit,
+    max_samples_for_duration,
     plan_chunks,
     write_wav_slice,
+)
+from agentch.streaming_chunks import (
+    ChunkBudgetExceededError,
+    InsufficientStorageError,
+    PcmBlockSource,
+    analyze_pcm_stream,
+    plan_files,
+    reserve_chunk_files,
+    write_planned_chunks,
 )
 from agentch.config import Settings
 from agentch.db import connect, transaction
@@ -109,10 +121,16 @@ class Worker:
         diarizer: Diarizer | None = None,
         clock: Clock = utc_now,
         random_fraction: Callable[[], float] = random.random,
+        block_source: PcmBlockSource | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._store = store
         self._decoder = decoder
+        # When set (production), chunks are made by two bounded streaming passes; decoder.decode()
+        # remains only for an optional diarizer. Without it, the in-memory path is used.
+        self._block_source = block_source
+        self._monotonic = monotonic
         self._provider = provider
         self._diarizer = diarizer
         self._clock = clock
@@ -137,8 +155,10 @@ class Worker:
                 self._retry_or_fail(job, str(exc))
             else:
                 self._fail(job, str(exc))
-        except (PermanentJobError, AudioDecodeError, AudioTooLongError) as exc:
+        except (PermanentJobError, AudioDecodeError, AudioTooLongError, ChunkBudgetExceededError) as exc:
             self._fail(job, str(exc))
+        except InsufficientStorageError as exc:
+            self._retry_or_fail(job, str(exc))
         except Exception as exc:  # noqa: BLE001 - bounded retry for unexpected failures
             logger.exception("job %s failed unexpectedly", job.id)
             self._retry_or_fail(job, f"unexpected error ({type(exc).__name__})")
@@ -292,7 +312,9 @@ class Worker:
         self._ensure_audio_retained(job.recording_id)
         chunks = self._load_chunks(job.recording_id)
         pcm: PcmAudio | None = None
-        if not chunks:
+        if not chunks and self._block_source is not None:
+            chunks = self._create_chunks_streaming(job, self._original_path(job.recording_id))
+        elif not chunks:
             self._renew_lease(job)  # the decode may run up to ffmpeg_timeout_seconds
             pcm = self._decoder.decode(self._original_path(job.recording_id))
             # Checked here as well as in FfmpegDecoder so every decoder is bounded,
@@ -353,41 +375,186 @@ class Worker:
                 relative_path = self._store.chunk_relpath(recording_id, plan.index)
                 size = write_wav_slice(self._store.prepare_file(relative_path), pcm, plan.start_ms, plan.end_ms)
                 written.append((plan.index, plan.start_ms, plan.end_ms, relative_path, size))
-            now_ms = self._now_ms()
-            with transaction(self._conn):
-                self._update_owned_job(job, "updated_at_ms = :now", now=now_ms)
-                if self._conn.execute("SELECT 1 FROM chunks WHERE recording_id = ?", (recording_id,)).fetchone():
-                    # Another worker registered identical (deterministic) chunks meanwhile.
-                    return self._load_chunks(recording_id)
-                expires_at_ms = self._conn.execute(
-                    "SELECT audio_expires_at_ms FROM recordings WHERE id = ?", (recording_id,)
-                ).fetchone()["audio_expires_at_ms"]
-                self._conn.execute(
-                    "UPDATE recordings SET duration_ms = ?, speech_ms = ? WHERE id = ?",
-                    (pcm.duration_ms, vad.speech_ms, recording_id),
-                )
-                for index, start_ms, end_ms, relative_path, size in written:
-                    cursor = self._conn.execute(
-                        """INSERT INTO audio_files (recording_id, kind, relative_path, byte_size, created_at_ms, expires_at_ms)
-                           VALUES (?, 'chunk', ?, ?, ?, ?)""",
-                        (recording_id, relative_path, size, now_ms, expires_at_ms),
-                    )
-                    self._conn.execute(
-                        """INSERT INTO chunks (recording_id, chunk_index, start_ms, end_ms, audio_file_id, status)
-                           VALUES (?, ?, ?, ?, ?, 'pending')""",
-                        (recording_id, index, start_ms, end_ms, cursor.lastrowid),
-                    )
+            registered = self._register_chunks(job, written, pcm.duration_ms, vad.speech_ms)
         except LeaseLostError:
             # The directory may already hold the new owner's files; leave it to that owner.
             raise
         except BaseException:
             self._store.delete_chunk_dir(recording_id)
             raise
-        logger.info(
-            "recording %s: %d speech chunks, %d of %d ms kept (threshold %.1f dBFS)",
-            recording_id, len(plans), vad.speech_ms, pcm.duration_ms, vad.threshold_dbfs,
-        )
+        if registered:
+            logger.info(
+                "recording %s: %d speech chunks, %d of %d ms kept (threshold %.1f dBFS)",
+                recording_id, len(plans), vad.speech_ms, pcm.duration_ms, vad.threshold_dbfs,
+            )
         return self._load_chunks(recording_id)
+
+    def _create_chunks_streaming(self, job: ClaimedJob, path: Path) -> list[ChunkRow]:
+        """Two bounded decode passes: analyse (frame levels -> VAD -> plan), then write planned chunks only.
+
+        Memory is one decoder block plus one level per VAD frame; the full PCM is never
+        held in RAM or written to disk. Every limit is checked before the first chunk byte:
+        duration (sample cap in both the decoder and the accumulator), chunk count,
+        derived bytes, and free disk space (reserved per file). The lease is renewed
+        before each pass and, throttled, while blocks arrive; each pass is also bounded
+        by the decoder's idle and absolute timeouts.
+        """
+        recording_id = job.recording_id
+        assert self._block_source is not None
+        max_samples = max_samples_for_duration(self._settings.max_audio_duration_seconds)
+        heartbeat = self._lease_heartbeat(job)
+
+        self._renew_lease(job)
+        analysis = analyze_pcm_stream(
+            self._block_source.open(path), self._settings.vad,
+            max_samples=max_samples, sample_rate=TARGET_SAMPLE_RATE, progress=heartbeat,
+        )
+        vad = analysis.vad
+        plans = plan_chunks(vad.regions, self._settings.vad.max_chunk_ms)
+        files = plan_files(
+            plans, sample_rate=analysis.sample_rate, total_samples=analysis.total_samples,
+            max_chunks=self._settings.max_chunks_per_recording,
+            max_derived_bytes=self._settings.max_derived_audio_bytes,
+        )
+        self._ensure_audio_retained(recording_id)  # pass 1 may have taken a while
+        # Confirm ownership before touching storage. Files go only into this claim's own
+        # generation directory, so a stale or newer worker can never delete or clobber them.
+        self._renew_lease(job)
+        generation = job.lease_generation
+        self._cleanup_older_generations(job)
+        written: list[tuple[int, int, int, str, int]] = []
+        registered = False
+        created_dir = False
+        try:
+            directory = self._store.create_generation_dir(recording_id, generation)
+            created_dir = True
+            relative_paths = [
+                self._store.generation_chunk_relpath(recording_id, generation, item.plan.index) for item in files
+            ]
+            paths = [directory / relative_path.rsplit("/", 1)[1] for relative_path in relative_paths]
+            reserve_chunk_files(paths, files, min_free_bytes=self._settings.min_free_disk_bytes)
+            if files:
+                sizes = write_planned_chunks(self._block_source.open(path), files, paths, analysis, progress=heartbeat)
+                written = [
+                    (item.plan.index, item.plan.start_ms, item.plan.end_ms, relative_path, size)
+                    for item, relative_path, size in zip(files, relative_paths, sizes, strict=True)
+                ]
+            # Registered only after pass 2 reached a verified EOF (write_planned_chunks raises otherwise).
+            registered = self._register_chunks(
+                job, written, analysis.duration_ms, vad.speech_ms, recheck_retention=True
+            )
+        finally:
+            if created_dir and (not registered or not written):
+                # Includes LeaseLostError: only this generation's unreferenced files are removed.
+                self._discard_generation(recording_id, generation)
+        if registered:
+            logger.info(
+                "recording %s: %d speech chunks (%d bytes), %d of %d ms kept (threshold %.1f dBFS), streamed",
+                recording_id, len(files), sum(item[4] for item in written), vad.speech_ms, analysis.duration_ms,
+                vad.threshold_dbfs,
+            )
+        return self._load_chunks(recording_id)
+
+    def _generation_referenced(self, recording_id: str, generation: int) -> bool:
+        """True if any audio_files row (deleted or not) points into this generation directory."""
+        prefix = self._store.generation_dir_relpath(recording_id, generation) + "/"
+        row = self._conn.execute(
+            "SELECT 1 FROM audio_files WHERE recording_id = ? AND substr(relative_path, 1, ?) = ? LIMIT 1",
+            (recording_id, len(prefix), prefix),
+        ).fetchone()
+        return row is not None
+
+    def _discard_generation(self, recording_id: str, generation: int) -> None:
+        """Best-effort removal of one unregistered generation; never raises over the original error."""
+        try:
+            if self._generation_referenced(recording_id, generation):
+                return  # adopted by a committed registration; owned by the DB now
+            self._store.delete_generation_dir(recording_id, generation)
+            self._store.rmdir_recording_dir_if_empty(recording_id)
+        except Exception:  # noqa: BLE001 - leftovers are reclaimed by a later claim or the purge
+            logger.warning("recording %s: could not remove chunk generation %d", recording_id, generation)
+
+    def _cleanup_older_generations(self, job: ClaimedJob) -> None:
+        """Removes directories of strictly older generations that no DB row references.
+
+        Called while this worker holds the newest claim: an older generation's writer is fenced
+        out and can never register, so its unreferenced files are garbage. Newer generations and
+        anything that is not a generation-<int> directory are left alone.
+        """
+        try:
+            generations = self._store.generation_numbers(job.recording_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("recording %s: could not list chunk generations", job.recording_id)
+            return
+        for generation in generations:
+            if generation >= job.lease_generation:
+                continue
+            try:
+                if not self._generation_referenced(job.recording_id, generation):
+                    self._store.delete_generation_dir(job.recording_id, generation)
+            except Exception:  # noqa: BLE001
+                logger.warning("recording %s: could not remove chunk generation %d", job.recording_id, generation)
+
+    def _lease_heartbeat(self, job: ClaimedJob) -> Callable[[], None]:
+        """Returns a progress callback that renews the lease at most every quarter lease (monotonic time).
+
+        Renewal is a short fenced transaction; no transaction is held while decoding.
+        LeaseLostError propagates out of the block loop, which kills and reaps ffmpeg.
+        """
+        interval = max(1.0, self._settings.job_lease_seconds / 4)
+        last = self._monotonic()
+
+        def beat() -> None:
+            nonlocal last
+            now = self._monotonic()
+            if now - last >= interval:
+                self._renew_lease(job)
+                last = now
+
+        return beat
+
+    def _register_chunks(
+        self, job: ClaimedJob, written: list[tuple[int, int, int, str, int]], duration_ms: int, speech_ms: int,
+        *, recheck_retention: bool = False,
+    ) -> bool:
+        """Registers written chunk files in one fenced transaction. False if another worker already had.
+
+        With recheck_retention, expiry/purge is re-read inside the same owned transaction, so
+        nothing is committed for a recording whose audio expired or was purged meanwhile
+        (PermanentJobError, transaction rolled back).
+        """
+        recording_id = job.recording_id
+        now_ms = self._now_ms()
+        with transaction(self._conn):
+            self._update_owned_job(job, "updated_at_ms = :now", now=now_ms)
+            if self._conn.execute("SELECT 1 FROM chunks WHERE recording_id = ?", (recording_id,)).fetchone():
+                # Another worker registered identical (deterministic) chunks meanwhile.
+                return False
+            recording = self._conn.execute(
+                "SELECT audio_expires_at_ms, audio_purged_at_ms FROM recordings WHERE id = ?", (recording_id,)
+            ).fetchone()
+            if recheck_retention:
+                if recording is None:
+                    raise PermanentJobError("recording no longer exists")
+                if recording["audio_purged_at_ms"] is not None or recording["audio_expires_at_ms"] <= now_ms:
+                    raise PermanentJobError(AUDIO_EXPIRED_REASON)
+            expires_at_ms = recording["audio_expires_at_ms"]
+            self._conn.execute(
+                "UPDATE recordings SET duration_ms = ?, speech_ms = ? WHERE id = ?",
+                (duration_ms, speech_ms, recording_id),
+            )
+            for index, start_ms, end_ms, relative_path, size in written:
+                cursor = self._conn.execute(
+                    """INSERT INTO audio_files (recording_id, kind, relative_path, byte_size, created_at_ms, expires_at_ms)
+                       VALUES (?, 'chunk', ?, ?, ?, ?)""",
+                    (recording_id, relative_path, size, now_ms, expires_at_ms),
+                )
+                self._conn.execute(
+                    """INSERT INTO chunks (recording_id, chunk_index, start_ms, end_ms, audio_file_id, status)
+                       VALUES (?, ?, ?, ?, ?, 'pending')""",
+                    (recording_id, index, start_ms, end_ms, cursor.lastrowid),
+                )
+        return True
 
     def _transcribe_chunk(self, job: ClaimedJob, chunk: ChunkRow) -> None:
         path = self._store.resolve(chunk.relative_path)
