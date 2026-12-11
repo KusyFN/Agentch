@@ -50,6 +50,32 @@ CREATE TABLE recordings (
     transcription_model TEXT,
     transcribed_at_ms INTEGER
 );
+CREATE TABLE IF NOT EXISTS audio_files (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    kind TEXT NOT NULL CHECK (kind IN ('original', 'chunk')),
+    relative_path TEXT NOT NULL UNIQUE,
+    byte_size INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    -- Always equal to the owning recording's audio_expires_at_ms.
+    expires_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS audio_files_recording ON audio_files(recording_id);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    chunk_index INTEGER NOT NULL,
+    -- Offsets in the ORIGINAL recording timeline, not the chunk timeline.
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+    audio_file_id INTEGER NOT NULL REFERENCES audio_files(id),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'transcribed')),
+    transcribed_at_ms INTEGER,
+    UNIQUE (recording_id, chunk_index)
+);
+
 CREATE TABLE segments (
     id INTEGER PRIMARY KEY,
     recording_id TEXT NOT NULL REFERENCES recordings(id),
@@ -106,6 +132,9 @@ def version_2_database(settings: Settings) -> None:
                 recorded_at_basis, occurred_at_ms, received_at_ms, audio_expires_at_ms, status)
                 VALUES ('{RECORDING_ID}', 'manual', 1, '{"b" * 64}', 1000, 1, 'client_recorded_at',
                         {_OCCURRED_AT_MS}, {_OCCURRED_AT_MS}, {_OCCURRED_AT_MS + _THIRTY_DAYS_MS}, 'transcribed');
+            INSERT INTO audio_files VALUES (1, '{RECORDING_ID}', 'chunk', 'synthetic-a.wav',
+                1000, 1795999200000, 1798591200000, NULL);
+            INSERT INTO chunks VALUES (1, '{RECORDING_ID}', 0, 0, 6000, 1, 'transcribed', 1795999200000);
             INSERT INTO segments VALUES (7, '{RECORDING_ID}', 1, 1600, 3400, 'A', '見積書を送ります', '見積書を送ります');
             INSERT INTO recording_speakers VALUES ('{RECORDING_ID}', 'A', '話者甲', '話者甲', 0);
             INSERT INTO task_candidates (id, recording_id, segment_id, text, kind, commitment, owner_label,

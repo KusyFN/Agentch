@@ -63,7 +63,12 @@ from agentch.streaming_chunks import (
 from agentch.config import Settings
 from agentch.db import connect, transaction
 from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels, new_speaker_id
-from agentch.jobs import AUDIO_EXPIRED_REASON, INFLIGHT_UNCERTAIN_REASON, mark_job_failed
+from agentch.jobs import (
+    AUDIO_EXPIRED_REASON,
+    INFLIGHT_UNCERTAIN_REASON,
+    SEGMENT_ERASURE_HOLD_REASON,
+    mark_job_failed,
+)
 from agentch.providers import ChunkContext, TranscriptionError, TranscriptionProvider, TranscriptionResult
 from agentch.recording_clock import CLOCK_COLUMNS
 from agentch.retention import purge_expired_audio
@@ -201,6 +206,14 @@ class Worker:
                 if row["attempts"] >= row["max_attempts"]:
                     # The last allowed attempt was interrupted (lease expired); do not exceed the bound.
                     mark_job_failed(self._conn, row["id"], row["recording_id"], "attempt limit reached", now_ms)
+                    continue
+                if self._conn.execute(
+                    "SELECT 1 FROM segment_erasures WHERE recording_id = ? LIMIT 1", (row["recording_id"],)
+                ).fetchone() is not None:
+                    # A segment of this recording was erased (e.g. a restored pre-transcription backup with
+                    # an applied erasure manifest): transcribing it again could republish the erased text.
+                    mark_job_failed(self._conn, row["id"], row["recording_id"], SEGMENT_ERASURE_HOLD_REASON, now_ms)
+                    logger.warning("job %s held: %s", row["id"], SEGMENT_ERASURE_HOLD_REASON)
                     continue
                 lease_generation = row["lease_generation"] + 1
                 # Incrementing the generation fences out any previous owner that is still running.

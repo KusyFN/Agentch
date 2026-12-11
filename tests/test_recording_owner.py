@@ -243,8 +243,14 @@ def version_4_database(settings: Settings) -> None:
                         1795999200000, 1795999200000, 1798591200000, 'transcribed'),
                        ('{other_id}', 'manual', 1, '{"c" * 64}', 1000, 1, 'client_recorded_at',
                         1795999200000, 1795999200000, 1798591200000, 'transcribed');
+            INSERT INTO audio_files VALUES (1, '{RECORDING_ID}', 'chunk', 'synthetic-a.wav',
+                1000, 1795999200000, 1798591200000, NULL);
+            INSERT INTO chunks VALUES (1, '{RECORDING_ID}', 0, 0, 6000, 1, 'transcribed', 1795999200000);
             INSERT INTO segments VALUES (7, '{RECORDING_ID}', 1, 1600, 3400, 'A', '見積書を送ります', '見積書を送ります');
-            INSERT INTO segments VALUES (8, '{other_id}', 1, 1600, 3400, 'A', '見積書を送ります', '見積書を送ります');
+            INSERT INTO audio_files VALUES (2, '{other_id}', 'chunk', 'synthetic-b.wav',
+                1000, 1795999200000, 1798591200000, NULL);
+            INSERT INTO chunks VALUES (2, '{other_id}', 0, 0, 6000, 2, 'transcribed', 1795999200000);
+            INSERT INTO segments VALUES (8, '{other_id}', 2, 1600, 3400, 'A', '見積書を送ります', '見積書を送ります');
             INSERT INTO recording_speakers VALUES ('{RECORDING_ID}', 'A', '話者甲', '話者甲', 0);
             INSERT INTO recording_speakers VALUES ('{other_id}', 'A', NULL, NULL, NULL);
             INSERT INTO task_candidates (id, recording_id, segment_id, text, kind, commitment, owner_label,

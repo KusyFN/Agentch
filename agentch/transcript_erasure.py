@@ -28,7 +28,8 @@ Deleted per recording: task_due_revalidations of its tasks, task_candidates (inc
 completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
 and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
 their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
-(its private reason is clock metadata, not transcript text) and api_tokens.
+(its private reason is clock metadata, not transcript text), api_tokens and segment_erasures
+tombstones of earlier per-segment erasures (agentch.segment_erasure; identity only, no text).
 """
 
 from __future__ import annotations
@@ -121,8 +122,12 @@ def marker_view(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
-    """Raises ErasureError when the recording is missing, already erased or not in a safe state."""
+def require_erasable_recording(conn: sqlite3.Connection, recording_id: str) -> tuple[str, str]:
+    """Shared eligibility of recording-wide and per-segment erasure.
+
+    Returns (recording status, job status or '-'). Raises ErasureError when the recording is missing,
+    its whole transcript is already erased, or its job may still publish or be retried.
+    """
     recording = conn.execute("SELECT status FROM recordings WHERE id = ?", (recording_id,)).fetchone()
     if recording is None:
         raise ErasureError(404, "recording_not_found", "No recording with this id.")
@@ -139,6 +144,17 @@ def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
             "Only successfully transcribed recordings whose job has finished can be erased; queued, processing "
             "and failed recordings (whose jobs may still publish or be retried) are refused.",
         )
+    return recording["status"], job["status"] if job else "-"
+
+
+def mutation_counter(conn: sqlite3.Connection, recording_id: str) -> int:
+    row = conn.execute("SELECT counter FROM transcript_mutations WHERE recording_id = ?", (recording_id,)).fetchone()
+    return row["counter"] if row else 0
+
+
+def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
+    """Raises ErasureError when the recording is missing, already erased or not in a safe state."""
+    recording_status, job_status = require_erasable_recording(conn, recording_id)
     for sql in _CROSS_LINK_QUERIES:
         if conn.execute(sql, (recording_id,)).fetchone() is not None:
             raise ErasureError(
@@ -146,13 +162,9 @@ def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
                 "Some transcript rows of this recording are linked to a segment of another recording; nothing was "
                 "erased. Repair the inconsistent rows first.",
             )
-    mutation = conn.execute(
-        "SELECT counter FROM transcript_mutations WHERE recording_id = ?", (recording_id,)
-    ).fetchone()
     digest = hashlib.sha256()
     digest.update(FINGERPRINT_VERSION)
-    for part in (recording_id, recording["status"], job["status"] if job else "-",
-                 str(mutation["counter"] if mutation else 0)):
+    for part in (recording_id, recording_status, job_status, str(mutation_counter(conn, recording_id))):
         digest.update(b"\x1f" + part.encode())
     counts: dict[str, int] = {}
     for name, sql in _FINGERPRINT_QUERIES:

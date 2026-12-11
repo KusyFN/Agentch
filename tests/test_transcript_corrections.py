@@ -266,6 +266,9 @@ def version_5_database(settings: Settings) -> None:
                 recorded_at_basis, occurred_at_ms, received_at_ms, audio_expires_at_ms, status)
                 VALUES ('{RECORDING_ID}', 'manual', 1, '{"b" * 64}', 1000, 1, 'client_recorded_at',
                         1795999200000, 1795999300000, 1798591200000, 'transcribed');
+            INSERT INTO audio_files VALUES (1, '{RECORDING_ID}', 'chunk', 'synthetic-a.wav',
+                1000, 1795999200000, 1798591200000, NULL);
+            INSERT INTO chunks VALUES (1, '{RECORDING_ID}', 0, 0, 6000, 1, 'transcribed', 1795999200000);
             INSERT INTO segments VALUES (7, '{RECORDING_ID}', 1, 1600, 3400, 'A', '見積書を送ります', '見積書を送ります');
             INSERT INTO segments VALUES (8, '{RECORDING_ID}', 1, 3400, 5000, 'B', 'ﾃｽﾄです', 'テストです');
             INSERT INTO recording_speakers VALUES ('{RECORDING_ID}', 'A', '話者甲', '話者甲', 0,

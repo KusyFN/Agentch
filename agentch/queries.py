@@ -47,7 +47,9 @@ SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, 
        r.audio_expiry_clock_revision,
        (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count,
        te.erasure_id AS transcript_erasure_id, te.erased_at_ms AS transcript_erased_at_ms,
-       te.segments_erased AS transcript_segments_erased, te.tasks_erased AS transcript_tasks_erased
+       te.segments_erased AS transcript_segments_erased, te.tasks_erased AS transcript_tasks_erased,
+       (SELECT COUNT(*) FROM segment_erasures AS se WHERE se.recording_id = r.id AND se.origin = 'admin_api')
+           AS segments_erased_individually
 FROM recordings AS r
 LEFT JOIN transcript_erasures AS te ON te.recording_id = r.id
 """
