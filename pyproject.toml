@@ -12,6 +12,9 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110,<1",
+    # >=0.40: MultiPartParser closes already-spooled files when parsing is interrupted
+    # (relied on by agentch.api.upload_limit._BodyTooLarge).
+    "starlette>=0.40",
     "uvicorn>=0.27",
     "python-multipart>=0.0.9",
     "httpx>=0.27,<1",

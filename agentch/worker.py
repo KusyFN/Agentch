@@ -62,7 +62,7 @@ from agentch.streaming_chunks import (
 )
 from agentch.config import Settings
 from agentch.db import connect, transaction
-from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels
+from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels, new_speaker_id
 from agentch.jobs import AUDIO_EXPIRED_REASON, INFLIGHT_UNCERTAIN_REASON, mark_job_failed
 from agentch.providers import ChunkContext, TranscriptionError, TranscriptionProvider, TranscriptionResult
 from agentch.retention import purge_expired_audio
@@ -641,8 +641,8 @@ class Worker:
                     self._conn.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (label, row["id"]))
             for label in used_labels:
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO recording_speakers (recording_id, label) VALUES (?, ?)",
-                    (job.recording_id, label),
+                    "INSERT OR IGNORE INTO recording_speakers (recording_id, label, speaker_id) VALUES (?, ?, ?)",
+                    (job.recording_id, label, new_speaker_id()),
                 )
             for draft in drafts:
                 self._conn.execute(

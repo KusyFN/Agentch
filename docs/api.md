@@ -40,7 +40,7 @@ Transcription is asynchronous. The response is intentionally **not** a transcrip
 | Status | Code | When |
 | --- | --- | --- |
 | 409 Conflict | `idempotency_key_reused` | The key was already used for different bytes. |
-| 413 Content Too Large | `upload_too_large` | The upload exceeds `AGENTCH_MAX_UPLOAD_BYTES`. A declared `Content-Length` above the limit (plus 64 KiB for multipart overhead) is rejected before the body is read and before authentication. Chunked uploads are checked while they are streamed to disk. |
+| 413 Content Too Large | `upload_too_large` | The upload exceeds `AGENTCH_MAX_UPLOAD_BYTES`. The request is authenticated first (401/403 as usual, before any body byte is read). Then a declared `Content-Length` above the limit plus 64 KiB multipart overhead is rejected without reading the body, and the bytes actually received are counted, so chunked or understated requests are cut off at the same cap. |
 | 422 Unprocessable Entity | `recording_already_expired` | The trusted `recorded_at` is older than the retention window. |
 | 422 Unprocessable Entity | `empty_upload`, `invalid_source`, `invalid_idempotency_key`, `unsupported_response_format` | The input is invalid. |
 
@@ -65,12 +65,18 @@ Each result contains:
               "ref": "agentch:rec_…/segments/12@1600-3400ms"},
  "spoken_at": "2026-11-30T01:00:01.400Z", "time_basis": "device_recorded_at", "time_precision": "chunk",
  "spoken_within": {"start": "2026-11-30T01:00:01.400Z", "end": "2026-11-30T01:00:03.600Z"},
- "speaker": {"label": "A", "display_name": null, "status": "labeled"},
+ "speaker": {"label": "A", "display_name": null, "status": "labeled",
+             "speaker_id": "spk_3f…", "relation_to_owner": "unknown"},
  "snippet": "明日までに見積書を送ります。", "snippet_truncated": false}
 ```
 
 - Citation offsets (`start_ms`, `end_ms`, `ref`) are milliseconds on the original recording timeline, before silence was removed. They do not depend on the recording time and do not change.
 - `time_basis` is `device_recorded_at` when the source timestamp was trusted and `unknown` otherwise. Before schema 4 the second value was `server_received_at` and `spoken_at` then held a receive-time-based value; that is no longer reported.
+- `speaker` (also used for task `owner` and `source_speaker`, and in a recording's `speakers`):
+  - `label` is the recording-local slot (`A`–`Z`), or null when the speaker is unknown (`status: "unknown"`). The same label in two recordings is not the same person.
+  - `speaker_id` (`spk_` + 32 hex) is a stable opaque id of that one recording-local slot. It is random, carries no audio or name data, survives renames and name resets, and is never shared between recordings. It is not a cross-recording identity and no voiceprint exists. It is null for unknown speakers.
+  - `display_name` is set only by an admin; it is a label for humans, not an identity.
+  - `relation_to_owner` is `self`, `other` or `unknown`. `self` means an admin explicitly marked this slot as the recording owner (see the admin `self-speaker` endpoints). `other` means an admin marked a *different* slot of the same recording as self. Everything else is `unknown`: no slot of this recording is marked, or the segment has no speaker label. First-person wording ("私が送ります", "I'll"), names and labels never make a speaker `self`.
 - Absolute speech time is known only to the precision of the transcription chunk (`time_precision: "chunk"`). `spoken_within` is that chunk's window, and `spoken_at` equals its start. Neither is a timestamp of the individual utterance. With unknown recording time, `spoken_at` and both `spoken_within` values are null.
 
 ### Other read endpoints
@@ -78,7 +84,7 @@ Each result contains:
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /v1/recordings?from_date&to_date&limit&offset` | Lists recording metadata, including recording time, retention state and provenance. A date filter applies to the trusted source start and excludes recordings with unknown recording time. Without a date filter, unknown-time items follow source-dated items; their order uses receipt time only within the unknown group. |
-| `GET /v1/recordings/{recording_id}` | Returns metadata plus `speakers` (labels and admin names). |
+| `GET /v1/recordings/{recording_id}` | Returns metadata plus `speakers` (labels, `speaker_id`, admin names and `relation_to_owner`) and `self_speaker` (the admin-marked owner slot, or null when none is marked). |
 | `GET /v1/recordings/{recording_id}/segments?limit&offset` | Returns the full transcript in time order. |
 | `GET /v1/tasks?review_state&commitment&recording_id&completion&limit&offset` | Lists task candidates. `completion` is `open` or `completed`; when it is omitted, both are listed. |
 
@@ -106,7 +112,11 @@ A task candidate contains:
 
 ```json
 {"task_id": 3, "text": "明日までに見積書を送ります。", "kind": "commitment", "commitment": "explicit",
- "owner": {"label": "A", "display_name": null, "status": "labeled"},
+ "owner": {"label": "A", "display_name": null, "status": "labeled", "speaker_id": "spk_3f…",
+           "relation_to_owner": "unknown"},
+ "owner_relation": "unknown",
+ "source_speaker": {"label": "A", "display_name": null, "status": "labeled", "speaker_id": "spk_3f…",
+                    "relation_to_owner": "unknown"},
  "due": {"text": "明日", "date": "2026-12-01", "basis": "relative_to_recording_time", "reference": "chunk_local_date"},
  "source": {"recording_id": "rec_…", "segment_id": 12, "start_ms": 1600, "end_ms": 3400, "ref": "…",
             "spoken_at": "…", "time_basis": "device_recorded_at", "time_precision": "chunk",
@@ -118,6 +128,8 @@ A task candidate contains:
 - `kind`: `commitment`, `request` or `deadline`.
 - `commitment`: `explicit` only for an unhedged, non-question commitment whose subject is not a third party. Every other candidate is `uncertain`.
 - `owner`: the speaker label of a first-person commitment. It is null for requests, third-party subjects, questions, group commitments ("we'll") and unknown speakers.
+- `owner_relation`: `self` only when the owner slot is admin-marked as the recording owner, `other` when a different slot of the recording is marked, and otherwise `unknown`. A null `owner` is always `unknown`, so requests, third-party and unlabeled tasks are never reported as the user's own. A first-person commitment without a self marker has an owner label but `owner_relation: "unknown"`: it says who spoke, not that the recorded user spoke. The relation is read from the current marker, so changing or clearing the marker updates it without touching the stored owner label, review, completion or citation.
+- `source_speaker`: the speaker of the cited segment, which can differ from `owner` (for example the person making a request). Multiple owners and third-party assignees are not tracked yet.
 - `due.basis`: `explicit_date` (ISO date), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved from the local date (`AGENTCH_TIMEZONE`) of the chunk that contains the source segment. They are resolved only when the recording time is trusted and the whole chunk lies within one local day; otherwise `date` and `basis` are null and only `text` is kept.
 - `due.reference` explains how such a date was anchored. `chunk_local_date` means it was resolved from the chunk's local date. `unknown_recording_time` and `chunk_spans_local_midnight` mean it was not resolved. `legacy_recording_start_date` marks a date extracted before schema 4 from the recording start date and not yet rechecked (see `agentch recheck-due-dates` in [operations.md](operations.md)). The value is null for explicit ISO dates and when there is no date-dependent expression.
 - `completion.status`: `open` or `completed`. Only an admin can set it, and only for accepted tasks (see the admin API). A completed task keeps its review state, due date and `source` citation.
@@ -139,7 +151,9 @@ A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<rev
 | Endpoint | Purpose |
 | --- | --- |
 | `PUT /v1/admin/recordings/{id}/speakers/{label}` `{"display_name": "…"}` | Names a speaker. The label never changes. Returns 404 if the label does not exist. |
-| `DELETE /v1/admin/recordings/{id}/speakers/{label}/name` | Resets the name to null. |
+| `DELETE /v1/admin/recordings/{id}/speakers/{label}/name` | Resets the name to null. Rename and reset return the speaker with its unchanged `speaker_id` and self marker. |
+| `PUT /v1/admin/recordings/{id}/self-speaker` `{"label": "A"}` | Explicitly marks one existing speaker slot of this recording as the recording owner (`relation_to_owner: "self"`). Any previous self slot of the same recording is unmarked, so a recording has at most one. Other recordings are unaffected, even with the same label or name. Labels, names, segment assignments and stored task owners are not changed. Returns `{"recording_id", "self_speaker"}`; 404 if the recording or label does not exist. Repeating the call is harmless. |
+| `DELETE /v1/admin/recordings/{id}/self-speaker` | Clears the marker; every speaker of the recording becomes `unknown` again. Idempotent; 404 only if the recording does not exist. |
 | `PUT /v1/admin/recordings/{id}/segments/{segment_id}/speaker` `{"label": "A"}` or `{"label": null}` | Manually assigns a speaker slot (A–Z, scoped to this recording) to one segment, or clears it to unknown. Works whether or not a diarizer ran. Timing and text are unchanged. A new slot is added to the recording unnamed; name it with the rename endpoint. Task candidates from this segment follow the new label only when their owner is derived from the speaker (first-person commitments). Returns 404 if the segment does not belong to the recording. Never guesses identity. |
 | `PATCH /v1/admin/tasks/{task_id}` `{"review_state": "accepted", "note": "…"}` | Records local review state only, with no external side effects. Returns 409 Conflict (`task_completed`: the task is completed) when a completed task would leave `accepted`; reopen it first. |
 | `PUT /v1/admin/tasks/{task_id}/completion` `{"note": "…"}` (note optional) | Marks an accepted task as completed, which removes it from the follow-up queue. Returns 409 Conflict (`task_not_accepted`: the task is not accepted) for pending or dismissed tasks. Repeating the call keeps the first `completed_at` and replaces only the note. The row and its citation are never deleted. |
@@ -154,3 +168,5 @@ Tokens are created and revoked only with the `agentch token` CLI, never over HTT
 ## MCP (`agentch mcp`)
 
 `agentch mcp` runs a stdio JSON-RPC server that implements `initialize`, `ping`, `tools/list` and `tools/call`. It advertises protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Its tools are `search_transcripts`, `list_recordings`, `get_transcript` and `list_task_candidates`. All of them are read-only and call the HTTP read API with `AGENTCH_READ_TOKEN`.
+
+Display-name search can match the same name in different recordings; it is not an identity lookup. Reassigning a source segment can also reassign a first-person candidate derived from that segment.

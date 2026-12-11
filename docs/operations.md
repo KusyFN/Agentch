@@ -46,7 +46,7 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `AGENTCH_TRANSCRIPTION_LANGUAGE` | `ja` | Language hint sent as the legacy `language` field. Empty means automatic detection. It is ignored for `gpt-transcribe`. |
 | `OPENAI_API_KEY` / `OPENAI_API_KEY_FILE` | (unset) | Read by the worker only. |
 | `AGENTCH_AUDIO_RETENTION_DAYS` | `10` | 1-10. |
-| `AGENTCH_MAX_UPLOAD_BYTES` | 512 MiB | A larger declared `Content-Length` is rejected before parsing. |
+| `AGENTCH_MAX_UPLOAD_BYTES` | 512 MiB | App-level bound on the intake request: limit + 64 KiB multipart overhead, enforced on declared `Content-Length` and on bytes actually received (also chunked), after token check and before multipart parsing. Keep a proxy body limit (e.g. nginx `client_max_body_size`) at or above this value plus overhead; the proxy also owns timeouts and rate limits. |
 | `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | `64800` | Longest decoded audio the worker accepts. It bounds CPU time, the frame-level buffer and chunk storage. Longer recordings fail before any chunk is written or sent to the provider. |
 | `AGENTCH_MAX_JOB_ATTEMPTS` | `5` | |
 | `AGENTCH_RETRY_BASE_SECONDS` / `_MAX_SECONDS` | `30` / `3600` | Backoff range for retries. |

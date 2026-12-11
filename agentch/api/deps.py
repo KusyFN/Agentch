@@ -41,18 +41,26 @@ def get_clock(request: Request) -> Clock:
     return request.app.state.clock
 
 
+def check_bearer(conn: sqlite3.Connection, authorization: str | None, scope: str) -> Principal:
+    """Single source of truth for bearer checks; used by dependencies and by the intake pre-parse middleware.
+
+    Raises the same HTTPException (status, code, headers) in both places.
+    """
+    scheme, _, credentials = (authorization or "").partition(" ")
+    credentials = credentials.strip()
+    if scheme.lower() != "bearer" or not credentials:
+        raise api_error(401, "missing_token", "Send 'Authorization: Bearer <token>'.", {"WWW-Authenticate": "Bearer"})
+    principal = authenticate(conn, credentials)
+    if principal is None:
+        raise api_error(401, "invalid_token", "The token is unknown or revoked.", {"WWW-Authenticate": "Bearer"})
+    if principal.scope != scope:
+        raise api_error(403, "insufficient_scope", f"This endpoint requires a token with the '{scope}' scope.")
+    return principal
+
+
 def _require_scope(scope: str) -> Callable[..., Principal]:
     def dependency(request: Request, conn: sqlite3.Connection = Depends(get_connection)) -> Principal:
-        scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
-        credentials = credentials.strip()
-        if scheme.lower() != "bearer" or not credentials:
-            raise api_error(401, "missing_token", "Send 'Authorization: Bearer <token>'.", {"WWW-Authenticate": "Bearer"})
-        principal = authenticate(conn, credentials)
-        if principal is None:
-            raise api_error(401, "invalid_token", "The token is unknown or revoked.", {"WWW-Authenticate": "Bearer"})
-        if principal.scope != scope:
-            raise api_error(403, "insufficient_scope", f"This endpoint requires a token with the '{scope}' scope.")
-        return principal
+        return check_bearer(conn, request.headers.get("authorization"), scope)
 
     dependency.__name__ = f"require_{scope}_scope"
     return dependency

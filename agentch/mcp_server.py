@@ -109,7 +109,7 @@ TOOLS = (
     ToolSpec(
         name="list_task_candidates",
         description=(
-            "List task candidates extracted from conversations, with source citation, owner speaker label, "
+            "List task candidates extracted from conversations, with source citation, source speaker, and explicit self/other/unknown owner relation, "
             "due date and whether the commitment was explicit or uncertain. Read-only."
         ),
         input_schema={

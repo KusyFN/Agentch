@@ -49,6 +49,19 @@ CREATE TABLE task_candidates_v3 (
 """
 
 
+# Speaker slots have their v3 layout before applying versioned upgrades.
+_V3_SPEAKER_DDL = """
+CREATE TABLE recording_speakers_v3 (
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    label TEXT NOT NULL CHECK (label GLOB '[A-Z]'),
+    -- Set only by an admin. NULL means unnamed; names are never inferred.
+    display_name TEXT,
+    display_name_norm TEXT,
+    name_updated_at_ms INTEGER,
+    PRIMARY KEY (recording_id, label)
+);
+"""
+
 def _transcribed(harness: Harness, texts_for: list[str], *, seed: int, recorded_at: str | None = None) -> str:
     texts: dict[str, list[str]] = {}
     worker = harness.make_worker(FakeTranscriptionProvider(script=texts_script(texts)))
@@ -194,6 +207,7 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
     )
     assert accepted.status_code == 200, accepted.text
 
+    segments_before = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
     conn = sqlite3.connect(harness.settings.db_path)
     try:
         # Before schema 4 both "明日" were resolved from the recording start date (2026-11-30).
@@ -207,6 +221,13 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
         conn.execute(f"INSERT INTO task_candidates_v3 ({columns}) SELECT {columns} FROM task_candidates")
         conn.execute("DROP TABLE task_candidates")
         conn.execute("ALTER TABLE task_candidates_v3 RENAME TO task_candidates")
+        conn.execute(_V3_SPEAKER_DDL)
+        speaker_columns = ", ".join(row[1] for row in conn.execute("PRAGMA table_info(recording_speakers_v3)"))
+        conn.execute(
+            f"INSERT INTO recording_speakers_v3 ({speaker_columns}) SELECT {speaker_columns} FROM recording_speakers"
+        )
+        conn.execute("DROP TABLE recording_speakers")
+        conn.execute("ALTER TABLE recording_speakers_v3 RENAME TO recording_speakers")
         conn.execute("UPDATE schema_meta SET version = 3")
         conn.commit()
         recording_before = _row_dict(conn, recording_id)
@@ -214,7 +235,7 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
         conn.close()
     return {
         "recording_id": recording_id, "spanning_id": spanning_id, "after_id": after_id,
-        "recording_before": recording_before,
+        "recording_before": recording_before, "segments_before": segments_before,
     }
 
 
@@ -228,13 +249,13 @@ def test_version_3_archive_upgrades_without_changing_data_and_gates_legacy_relat
     harness: Harness, version_3_archive: dict[str, object]
 ) -> None:
     recording_id = version_3_archive["recording_id"]
-    segments_before = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
+    segments_before = version_3_archive["segments_before"]
 
     init_db(harness.settings.db_path)  # what the next start of the API or worker does
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 4
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
         assert _row_dict(conn, recording_id) == version_3_archive["recording_before"]  # nothing rewritten
         assert conn.execute(
             "SELECT COUNT(*) FROM task_candidates WHERE due_date_reference IS NOT NULL"
