@@ -103,7 +103,7 @@ A task candidate contains:
 | `DELETE /v1/admin/recordings/{id}/speakers/{label}/name` | Resets the name to null. |
 | `PATCH /v1/admin/tasks/{task_id}` `{"review_state": "accepted", "note": "…"}` | Records local review state only, with no external side effects. |
 | `GET /v1/admin/jobs?status` | Lists jobs with attempts, next attempt and last error. |
-| `POST /v1/admin/jobs/{job_id}/retry` | Requeues a failed job. Returns 409 Conflict if the job is not failed or its audio expired. |
+| `POST /v1/admin/jobs/{job_id}/retry` | Requeues a failed job. Returns 409 Conflict if the job is not failed, its recording is already transcribed, or its audio expired. |
 | `GET /v1/admin/usage?from_date&to_date` | Returns per-day provider usage. `budget_cap_enforced` is always `false`. |
 | `POST /v1/admin/retention/purge` | Runs the audio purge now. The worker also runs it periodically. |
 
