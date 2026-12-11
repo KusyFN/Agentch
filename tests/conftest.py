@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import wave
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -163,6 +164,27 @@ class Harness:
     def job_for(self, recording_id: str) -> dict[str, Any]:
         jobs = self.get("/v1/admin/jobs", scope="admin").json()["jobs"]
         return next(job for job in jobs if job["recording_id"] == recording_id)
+
+
+SCHEMA_12_TRIGGERS = (
+    "task_cancellation_events_guard", "task_cancellation_events_mutation_delete",
+    "task_cancellation_events_mutation_insert", "task_cancellation_events_no_update",
+    "task_cancellation_freezes_task",
+)
+
+
+def drop_schema_12_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 12: archives older than 12 have no task cancellation
+    log and none of its triggers (two of which reference task_candidates, which some fixtures rebuild).
+    Fails loudly if schema 12 changes or the fixture canceled anything."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'task\\_cancellation\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_12_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM task_cancellation_events").fetchone()[0] == 0
+    conn.execute("DROP TABLE task_cancellation_events")
 
 
 @pytest.fixture

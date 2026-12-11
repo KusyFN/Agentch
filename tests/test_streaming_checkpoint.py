@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from conftest import STANDARD_PARTS, Harness, synth_samples, wav_bytes
+from conftest import STANDARD_PARTS, Harness, drop_schema_12_objects, synth_samples, wav_bytes
 from test_streaming_worker import ArrayStream, CountingProvider, WaveBlockSource, _chunks, _streaming_worker
 
 from agentch.analysis_checkpoint import (
@@ -487,6 +487,7 @@ def test_version_10_archive_upgrades_to_11_with_an_empty_checkpoint_table(harnes
     db = harness.settings.db_path
     raw = sqlite3.connect(db)
     try:
+        drop_schema_12_objects(raw)
         for name in CHECKPOINT_TRIGGERS:
             raw.execute(f"DROP TRIGGER {name}")
         raw.execute(f"DROP TABLE {TABLE}")
@@ -500,7 +501,7 @@ def test_version_10_archive_upgrades_to_11_with_an_empty_checkpoint_table(harnes
     conn = connect(db)
     try:
         _migrate_existing(conn)  # the table and triggers exist before SCHEMA runs
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 11
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 12
         names = sorted(r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'streaming_analysis_checkpoints%'"))
         assert names == CHECKPOINT_TRIGGERS

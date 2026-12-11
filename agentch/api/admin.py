@@ -13,9 +13,9 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from agentch import queries, recording_clock, segment_erasure, transcript_erasure
+from agentch import queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -349,6 +349,7 @@ def review_task(
     note = clean_text(body.note) if body.note else None
     with transaction(conn):
         task = _task_completion_row(conn, task_id)
+        _refuse_canceled(conn, task_id, "review")
         if task["completed_at_ms"] is not None and body.review_state != "accepted":
             raise api_error(
                 409, "task_completed", "The task is completed; reopen it (DELETE .../completion) before changing review."
@@ -391,6 +392,7 @@ def complete_task(
     note = clean_text(body.note) if body.note else None
     with transaction(conn):
         task = _task_completion_row(conn, task_id)
+        _refuse_canceled(conn, task_id, "completion")
         if task["review_state"] != "accepted":
             raise api_error(409, "task_not_accepted", "Only accepted tasks can be completed; accept the task first.")
         conn.execute(
@@ -423,6 +425,91 @@ def _task_completion_row(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
     if row is None:
         raise api_error(404, "task_not_found", "No task candidate with this id.")
     return row
+
+
+def _refuse_canceled(conn: sqlite3.Connection, task_id: int, what: str) -> None:
+    if task_cancellation.state(conn, task_id).canceled:
+        raise api_error(
+            409, "task_canceled",
+            f"The task is canceled; restore it (POST .../restore) before changing its {what}.",
+        )
+
+
+class TaskCancellationChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Required optimistic check: the task's cancellation.revision the admin saw (0 = never changed).
+    # Strict: true/false, "1" or 1.0 are 422, never coerced to a revision.
+    expected_revision: StrictInt = Field(ge=0)
+    # Private admin text: returned only by admin endpoints, never in read-scope views or MCP.
+    reason: str | None = Field(default=None, max_length=task_cancellation.MAX_REASON_CHARS)
+
+
+def _cancellation_response(conn: sqlite3.Connection, task_id: int, changed: bool | None = None) -> dict[str, Any]:
+    row = queries.get_task(conn, task_id)
+    if row is None:
+        raise api_error(404, "task_not_found", "No task candidate with this id.")
+    response = {**task_view(row), "cancellation_history": task_cancellation.history(conn, task_id)}
+    if changed is not None:
+        response["changed"] = changed
+    return response
+
+
+def _change_cancellation(
+    conn: sqlite3.Connection, task_id: int, action: str, body: TaskCancellationChange, now_ms: int,
+    token_id: int | None,
+) -> dict[str, Any]:
+    try:
+        with transaction(conn):
+            outcome = task_cancellation.apply(
+                conn, task_id, action, expected_revision=body.expected_revision, reason=body.reason,
+                now_ms=now_ms, token_id=token_id,
+            )
+            response = _cancellation_response(conn, task_id, outcome.changed)
+    except task_cancellation.TaskCancellationError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return response
+
+
+@router.post("/tasks/{task_id}/cancel")
+def cancel_task(
+    body: TaskCancellationChange,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Explicitly cancels an open pending/accepted task (see agentch.task_cancellation).
+
+    Not a review dismissal and not completion: the task text, citation, review, due date and
+    evidence links stay unchanged; the task leaves follow-ups and the default task list. 409 on a
+    stale expected_revision, a completed task or a dismissed one. Already canceled: changed false.
+    """
+    return _change_cancellation(conn, task_id, task_cancellation.ACTION_CANCEL, body, to_ms(clock()),
+                                principal.token_id)
+
+
+@router.post("/tasks/{task_id}/restore")
+def restore_task(
+    body: TaskCancellationChange,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Explicitly clears a cancellation. Nothing else changes, so every other follow-up guard
+    (review, completion, transcript recheck, due revalidation) still applies. Not canceled: changed false.
+    """
+    return _change_cancellation(conn, task_id, task_cancellation.ACTION_RESTORE, body, to_ms(clock()),
+                                principal.token_id)
+
+
+@router.get("/tasks/{task_id}/cancellations")
+def list_task_cancellations(
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """The task (whatever its cancellation state) plus its full cancel/restore history with private reasons."""
+    return _cancellation_response(conn, task_id)
 
 
 class RecordingClockCorrection(BaseModel):

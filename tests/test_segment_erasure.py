@@ -492,6 +492,8 @@ def _downgrade_to_v9(db: Path) -> None:
             conn.execute(f"DROP TABLE {table}")
             conn.execute(f"ALTER TABLE {table}_v9 RENAME TO {table}")
         conn.execute("DROP TABLE segment_erasures")
+        assert conn.execute("SELECT COUNT(*) FROM task_cancellation_events").fetchone()[0] == 0
+        conn.execute("DROP TABLE task_cancellation_events")  # schema 12; its triggers were dropped above
         conn.execute("DELETE FROM sqlite_sequence")
         conn.execute("UPDATE schema_meta SET version = 9")
         conn.commit()
@@ -526,7 +528,7 @@ def test_populated_version_9_archive_upgrades_unchanged_then_never_reuses_ids(ha
 
     init_db(db)
 
-    assert _rows(db, "SELECT version FROM schema_meta") == [(SCHEMA_VERSION,)] and SCHEMA_VERSION == 11
+    assert _rows(db, "SELECT version FROM schema_meta") == [(SCHEMA_VERSION,)] and SCHEMA_VERSION == 12
     assert {t: _rows(db, f"SELECT * FROM {t} ORDER BY rowid") for t in audited} == dump
     for table in AUTOINCREMENT_TABLES:
         assert "AUTOINCREMENT" in _rows(db, "SELECT sql FROM sqlite_master WHERE name = ?", table)[0][0]
@@ -577,7 +579,7 @@ def test_version_9_upgrade_keeps_every_trigger_index_and_view_in_the_same_transa
     try:
         _migrate_existing(conn)  # SCHEMA has not run yet: everything must already be back
         present = {(r[0], r[1]): r[2] for r in conn.execute("SELECT type, name, sql FROM sqlite_master")}
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 11
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 12
     finally:
         conn.close()
     for key, sql in custom.items():

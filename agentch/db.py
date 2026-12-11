@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -557,6 +557,59 @@ BEGIN DELETE FROM streaming_analysis_checkpoints WHERE recording_id = NEW.record
 
 SCHEMA += CHECKPOINT_SCHEMA
 
+# Schema 12: explicit admin cancellation and restore of existing task candidates (FR-06.4 slice, see
+# agentch.task_cancellation). Cancellation is neither review dismissal nor completion: it is an
+# append-only event log per task, and the latest event decides the state ('cancel' = canceled; no
+# event or 'restore' = active). Existing tasks have no event and stay active; no task_candidates
+# column is added or changed. reason is private admin text, returned only by admin endpoints.
+# Events are deleted only with their task (explicit erasure or ON DELETE CASCADE as a backstop),
+# and every insert/delete bumps the recording's transcript_mutations counter so an erasure preview
+# made before a cancel or restore is stale. The guard trigger enforces the transition rules in the
+# database: revisions are 1, 2, ... per task without gaps or duplicates, actions alternate (cancel
+# first), the recording id matches the task, and a completed or dismissed task is never canceled.
+# While a task is canceled its review state and completion cannot change (restore it first).
+CANCELLATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_cancellation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES task_candidates(id) ON DELETE CASCADE,
+    -- Copy of the task's recording (checked on insert), so the mutation counter can be bumped on delete.
+    recording_id TEXT NOT NULL,
+    -- 1, 2, ... per task, in event order (optimistic expected_revision of the admin API).
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    action TEXT NOT NULL CHECK (action IN ('cancel', 'restore')),
+    -- Private admin text; never returned by read-scope views or MCP.
+    reason TEXT,
+    created_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id),
+    UNIQUE (task_id, revision)
+);
+CREATE TRIGGER IF NOT EXISTS task_cancellation_events_no_update BEFORE UPDATE ON task_cancellation_events
+BEGIN SELECT RAISE(ABORT, 'task_cancellation_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS task_cancellation_events_guard BEFORE INSERT ON task_cancellation_events
+WHEN NOT EXISTS (SELECT 1 FROM task_candidates AS t WHERE t.id = NEW.task_id AND t.recording_id = NEW.recording_id)
+     OR NEW.revision IS NOT (SELECT COALESCE(MAX(x.revision), 0) + 1 FROM task_cancellation_events AS x
+                             WHERE x.task_id = NEW.task_id)
+     OR NEW.action IS COALESCE((SELECT x.action FROM task_cancellation_events AS x WHERE x.task_id = NEW.task_id
+                                ORDER BY x.revision DESC LIMIT 1), 'restore')
+     OR (NEW.action = 'cancel' AND EXISTS (SELECT 1 FROM task_candidates AS t WHERE t.id = NEW.task_id
+                                           AND (t.completed_at_ms IS NOT NULL OR t.review_state = 'dismissed')))
+BEGIN SELECT RAISE(ABORT, 'invalid task cancellation transition'); END;
+CREATE TRIGGER IF NOT EXISTS task_cancellation_events_mutation_insert AFTER INSERT ON task_cancellation_events
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS task_cancellation_events_mutation_delete AFTER DELETE ON task_cancellation_events
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS task_cancellation_freezes_task
+BEFORE UPDATE OF review_state, completed_at_ms ON task_candidates
+WHEN (NEW.review_state IS NOT OLD.review_state OR NEW.completed_at_ms IS NOT OLD.completed_at_ms)
+     AND (SELECT x.action FROM task_cancellation_events AS x WHERE x.task_id = OLD.id
+          ORDER BY x.revision DESC LIMIT 1) = 'cancel'
+BEGIN SELECT RAISE(ABORT, 'a canceled task must be restored before its review or completion changes'); END;
+"""
+
+SCHEMA += CANCELLATION_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -608,7 +661,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -10 database to 11 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -11 database to 12 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -721,6 +774,12 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # both streaming passes as before.
             _execute_statements(conn, CHECKPOINT_SCHEMA, "schema 11")
             version = 11
+        if version == 11:
+            # 11 -> 12 adds the empty task_cancellation_events log and its triggers in this transaction.
+            # No existing row changes: every task has no event, so it stays active and every list,
+            # follow-up and view is exactly as before the upgrade.
+            _execute_statements(conn, CANCELLATION_SCHEMA, "schema 12")
+            version = 12
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

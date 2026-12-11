@@ -14,7 +14,7 @@ import sqlite3
 from typing import Any
 
 import pytest
-from conftest import Harness, standard_wav, texts_script
+from conftest import Harness, drop_schema_12_objects, standard_wav, texts_script
 
 import agentch.worker as worker_module
 from agentch.db import SCHEMA_VERSION, connect, init_db
@@ -455,6 +455,7 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
     try:
         # This fixture reconstructs an archive from before schema 9. Those archives
         # did not have these cross-table triggers on the task table being rebuilt.
+        drop_schema_12_objects(conn)  # nor the schema 12 cancellation log (its triggers cite task_candidates)
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_insert")
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_delete")
         # Nor the schema 11 checkpoint table and its triggers (whose bodies reference recordings).
@@ -473,7 +474,7 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 11
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 12
         assert _snapshot(conn) == before
         assert conn.execute(
             "SELECT clock_revision, clock_start_at_ms, clock_end_at_ms, audio_expiry_clock_revision FROM recordings"

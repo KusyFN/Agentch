@@ -11,7 +11,7 @@ import sqlite3
 from zoneinfo import ZoneInfo
 
 import pytest
-from conftest import Harness, standard_wav, texts_script
+from conftest import Harness, drop_schema_12_objects, standard_wav, texts_script
 
 from agentch.db import SCHEMA_VERSION, init_db
 from agentch.due_recheck import recheck_legacy_due_dates
@@ -219,6 +219,7 @@ def version_3_archive(harness: Harness) -> dict[str, object]:
         )
         # This fixture reconstructs an archive from before schema 9. Those archives
         # did not have these cross-table triggers on the task table being rebuilt.
+        drop_schema_12_objects(conn)  # nor the schema 12 cancellation log and its task triggers
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_insert")
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_delete")
         conn.execute(_V3_TASK_DDL)

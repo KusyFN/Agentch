@@ -6,6 +6,14 @@ import sqlite3
 from dataclasses import dataclass
 
 from agentch.recording_clock import CLOCK_COLUMNS, DUE_CLOCK_CURRENT_SQL, EFFECTIVE_START_SQL, EFFECTIVE_TRUSTED_SQL
+from agentch.task_cancellation import (
+    CANCELLATION_COLUMNS,
+    FILTER_ACTIVE,
+    FILTER_CANCELED,
+    LATEST_CANCELLATION_JOIN,
+    TASK_ACTIVE_SQL,
+    TASK_CANCELED_SQL,
+)
 from agentch.textutil import escape_like
 
 # Every date window and ordering below uses the effective (admin-corrected or ingest) clock.
@@ -68,7 +76,8 @@ SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, 
        s.speaker_label AS source_speaker_label, ssp.display_name AS source_speaker_display_name,
        ssp.speaker_id AS source_speaker_id, ssp.is_self AS source_speaker_is_self,
        (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = t.recording_id AND x.is_self = 1)
-           AS self_label
+           AS self_label,
+       {CANCELLATION_COLUMNS}
 FROM task_candidates AS t
 JOIN segments AS s ON s.id = t.segment_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
@@ -76,6 +85,7 @@ JOIN recordings AS r ON r.id = t.recording_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.label = t.owner_label
 LEFT JOIN recording_speakers AS ssp ON ssp.recording_id = s.recording_id AND ssp.label = s.speaker_label
 {_LATEST_REVISION_JOIN}
+{LATEST_CANCELLATION_JOIN}
 """
 
 SPEAKER_UNKNOWN = "unknown"
@@ -304,6 +314,7 @@ def list_tasks(
     completion: str | None,  # 'open', 'completed' or None for both
     limit: int,
     offset: int,
+    cancellation: str = FILTER_ACTIVE,  # 'active' (default), 'canceled' or 'all'
 ) -> list[sqlite3.Row]:
     clauses: list[str] = []
     params: list[object] = []
@@ -315,6 +326,11 @@ def list_tasks(
         clauses.append("t.completed_at_ms IS NULL")
     elif completion == COMPLETION_COMPLETED:
         clauses.append("t.completed_at_ms IS NOT NULL")
+    # Applied in SQL before LIMIT/OFFSET: a canceled task never takes a slot of a default page.
+    if cancellation == FILTER_ACTIVE:
+        clauses.append(TASK_ACTIVE_SQL)
+    elif cancellation == FILTER_CANCELED:
+        clauses.append(TASK_CANCELED_SQL)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
         f"{_TASK_SELECT} WHERE {where} ORDER BY {_EFFECTIVE_ORDER}, s.start_ms, t.id LIMIT ? OFFSET ?",
@@ -348,12 +364,15 @@ def list_follow_ups(
 
     Dates are ISO YYYY-MM-DD strings, so text comparison is calendar order. Ordered by
     (due_date, id) with keyset pagination so the order stays stable while rows are added.
-    Completed tasks are excluded; reopening one makes it eligible again.
+    Completed tasks are excluded; reopening one makes it eligible again. Canceled tasks are excluded
+    before the keyset LIMIT; an explicit restore makes one eligible again only if every other
+    condition below still holds.
     """
     clauses = [
         "t.commitment = 'explicit'",
         "t.review_state IN ('pending', 'accepted')",
         "t.completed_at_ms IS NULL",
+        TASK_ACTIVE_SQL,
         # Fail closed on source revisions (see FOLLOW_UP_EVIDENCE_OK).
         FOLLOW_UP_EVIDENCE_OK,
         "t.due_date IS NOT NULL",
