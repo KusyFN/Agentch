@@ -171,10 +171,15 @@ class Worker:
         return True
 
     def run_forever(self, stop: threading.Event) -> None:
+        # In "dedicated" mode `agentch retention` owns the periodic purge. The worker still refuses
+        # expired or purged audio (_ensure_audio_retained, _register_chunks) and keeps its lease fences.
+        worker_purges = self._settings.retention_mode == "worker"
+        if not worker_purges:
+            logger.info("periodic retention purge is delegated to the dedicated retention service")
         next_purge_ms = 0
         while not stop.is_set():
             now_ms = self._now_ms()
-            if now_ms >= next_purge_ms:
+            if worker_purges and now_ms >= next_purge_ms:
                 report = purge_expired_audio(self._conn, self._store, now_ms)
                 if report.recordings_purged:
                     logger.info("retention purge removed audio of %d recordings", report.recordings_purged)

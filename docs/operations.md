@@ -5,9 +5,11 @@
 | Command | Purpose |
 | --- | --- |
 | `agentch serve --host 127.0.0.1 --port 8080` | Runs the HTTP API. It needs no transcription settings or secrets. |
-| `agentch worker` | Runs transcription jobs and the periodic retention purge. Stops on SIGTERM or SIGINT. |
+| `agentch worker` | Runs transcription jobs and, with `AGENTCH_RETENTION_MODE=worker` (the default outside Compose), the periodic retention purge. Stops on SIGTERM or SIGINT. |
 | `agentch worker --once` | Processes the jobs that are ready, then exits. |
-| `agentch purge` | Deletes expired audio immediately. |
+| `agentch retention` | Dedicated retention scheduler: purges expired audio at startup, then every `AGENTCH_PURGE_INTERVAL_SECONDS`. Needs no provider, key, network or port. Stops on SIGTERM or SIGINT. See [Retention scheduler](#retention-scheduler). |
+| `agentch retention --once` / `--check` | One scheduler cycle (exit 1 if it failed or could not delete some expired audio) / healthcheck on the scheduler's status file (exit 0 only if the latest cycle was `ok`, completed within 2 × interval + 120 s, and every failure counter is valid and zero; a `failed` or `degraded` latest cycle is unhealthy at once). Neither form initializes an archive. |
+| `agentch purge` | Deletes expired audio immediately (one-shot, unchanged; safe to run next to the scheduler). |
 | `agentch recheck-due-dates` | Recomputes legacy derived relative dates without changing text, citations, review or completion. |
 | `agentch token create --scope {ingest,read,admin} --name NAME` | Prints a new token once. |
 | `agentch token list` / `agentch token revoke ID` | Lists tokens or revokes one. |
@@ -51,7 +53,8 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `AGENTCH_MAX_JOB_ATTEMPTS` | `5` | |
 | `AGENTCH_RETRY_BASE_SECONDS` / `_MAX_SECONDS` | `30` / `3600` | Backoff range for retries. |
 | `AGENTCH_JOB_LEASE_SECONDS` | `1200` | Renewed right before each ffmpeg run and each provider request. It must be at least the larger of `AGENTCH_FFMPEG_TIMEOUT_SECONDS` and `AGENTCH_OPENAI_TIMEOUT_SECONDS` plus 120 seconds, or the worker refuses to start. |
-| `AGENTCH_PURGE_INTERVAL_SECONDS` | `600` | |
+| `AGENTCH_PURGE_INTERVAL_SECONDS` | `600` | Period of the retention purge. `agentch retention` requires 10-3600 and refuses to start (exit 2) otherwise; the worker-mode purge keeps its previous unvalidated behaviour. |
+| `AGENTCH_RETENTION_MODE` | `worker` | `worker`: the worker runs the periodic purge (backward compatible for direct CLI installs). `dedicated`: the worker skips it and `agentch retention` must run. Standard Compose sets `dedicated` and runs the `retention` service. |
 | `AGENTCH_VAD_MIN_SILENCE_MS`, `_PADDING_MS`, `_MARGIN_DB`, `_MAX_CHUNK_MS` | `1500`, `400`, `8`, `600000` | Silence-detection tuning. |
 | `AGENTCH_FFMPEG_PATH`, `AGENTCH_FFMPEG_TIMEOUT_SECONDS` | `ffmpeg`, `900` | The timeout is the absolute budget of each of the two decode passes. |
 | `AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS` | `60` | ffmpeg is killed when it writes nothing for this long. Must not exceed the ffmpeg timeout. |
@@ -68,6 +71,8 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | CPU (`cpus`) | 1.0 | 1.0 | `AGENTCH_API_CPUS` / `AGENTCH_WORKER_CPUS` |
 | Memory (`mem_limit`, swap disabled via an equal `memswap_limit`) | 512m | 4g | `AGENTCH_API_MEMORY` / `AGENTCH_WORKER_MEMORY` |
 | Processes and threads (`pids_limit`) | 128 | 64 | `AGENTCH_API_PIDS` / `AGENTCH_WORKER_PIDS` |
+
+The `retention` service defaults to 0.25 CPU, 256m memory (swap disabled) and 32 PIDs (`AGENTCH_RETENTION_CPUS`, `AGENTCH_RETENTION_MEMORY`, `AGENTCH_RETENTION_PIDS`).
 | Logs (`json-file`) | 3 × 10 MB | 3 × 10 MB | fixed in the file |
 
 Both services also run with `no-new-privileges`. No ports were added; the API is still published only on `127.0.0.1:8080`.
@@ -178,7 +183,8 @@ The worker reads `OPENAI_API_KEY_FILE` if it is set, otherwise `OPENAI_API_KEY`.
 - the effective `HostConfig` of both containers: `NanoCpus`, `Memory`, `MemorySwap`, `PidsLimit`, `LogConfig`, `no-new-privileges`;
 - that both processes run as UID 10001, that only the API publishes a port and only on `127.0.0.1`, and that the API does not answer on the runner's non-loopback address;
 - that `docker-compose.secrets.yml` wires the secret into the worker only (by `docker compose config` with a dummy file; the secret mode is not started);
-- that a generated 2.5 s tone is transcribed by the fake provider, and that the result and limits survive `docker compose restart`.
+- that a generated 2.5 s tone is transcribed by the fake provider, and that the result and limits survive `docker compose restart`;
+- that the dedicated `retention` service (limits, no provider env, no port, uid 10001) purges a second synthetic recording whose trusted start is set so its audio expires about 3 minutes after upload, **while the worker is stopped** and without any manual purge: the recording shows `audio_retention.purged: true`, its files are gone from the volume, its transcript segments remain, the purge is logged by the retention service and not the worker, and the fresh recording keeps its audio and text. After a restart the scheduler logs a new startup purge and turns healthy again.
 
 It removes only its own project (`down --volumes --rmi local`). It shows the default limits are applied by that runner's Docker engine. It is **not** evidence that they are enforced on your production host, under rootless Docker, Docker Desktop or with non-default `.env` overrides; check those with `docker inspect` and `docker stats` where you deploy.
 
@@ -190,6 +196,23 @@ Each provider call records the audio milliseconds and bytes sent, the outcome an
 
 - `GET /v1/recordings/{id}` shows `audio_retention.expires_at`, `purged_at` and `purged`.
 - If the worker is stopped for longer than the retention window, queued jobs fail with "audio expired before transcription completed". The text of those recordings is lost because transcription never ran.
+- `docker compose ps` shows the `retention` health; `docker compose exec retention agentch retention --check` prints state, last-success age, consecutive failures, the last error class and the number of recordings whose audio deletion is still failing.
+
+## Retention scheduler
+
+`agentch retention` (Compose service `retention`) calls the same `purge_expired_audio` as `agentch purge`, the admin route and the worker-mode loop. See [retention-operations.md](retention-operations.md) for deletion guarantees.
+
+- **Startup and period.** One cycle runs at startup (catching up after downtime or a restart), then one every `AGENTCH_PURGE_INTERVAL_SECONDS` (10-3600 s, default 600). A cycle selects at most 1000 expired recordings from the database in (deadline, id) order after a rotation cursor; a full selected batch (even if its deletions failed) advances the cursor and schedules the next cycle after 1 s, and a short batch wraps to the earliest deadline. Recordings that keep failing are retried once per pass and cannot starve later ones. The late-derivative and incoming sweeps run every cycle.
+- **Deletion failures are not "healthy".** If any selected recording's audio could not be deleted, the cycle state is `degraded`: the status reports the number failing this cycle and still failing overall (counts only) next to the normal purge counts, `--once` exits 1 and `--check` is unhealthy until those recordings are purged.
+- **Independent.** It needs no API, worker, provider, key, network or port (Compose runs it with `network_mode: none`) once the archive exists, so expiry continues when the worker is stopped or blocked (for example a missing OpenAI key). It runs as uid 10001 with 0.25 CPU, 256m memory (no swap), 32 PIDs, all capabilities dropped and `no-new-privileges`.
+- **Worker in `dedicated` mode** skips only its periodic purge. It still refuses expired or purged audio before and during processing, and its lease fences are unchanged.
+- **Never initializes the archive.** The API or worker creates the database and audio directories on first start. The scheduler opens the database read-write without create (`mode=rw`, so a file removed after the checks is not recreated) and checks every precondition before it creates its lock or status file; it never creates, chmods or follows links into a missing or linked archive. On an empty volume the service keeps retrying with backoff and touches nothing (Compose starts it alongside the API, so it turns healthy shortly after the API's first start); `--once` exits 1.
+- **Failures fail closed.** A missing or linked data directory, a missing database file, a database that is a link or not a regular file, an unexpected schema version, missing `audio/`, `audio/originals` or `audio/chunks` (or those two being links), an `audio/` link that does not lead to a dedicated directory (it may point to another directory, as the audio store allows, but not to `/`, the data directory or one of its parents), or any database/storage error aborts the cycle; nothing is reported as success. Retries back off at 15 s, 30 s, 60 s, ... and never wait longer than the interval. The status file (0600) shows counts, timestamps and exception class names. Purge logs may include internal recording IDs, never paths, text or keys. A cycle refused by these archive checks writes no status file. The health check also verifies the archive layout, so an old success cannot mask missing or linked archive components.
+- **Duplicates.** A non-blocking `flock` on `<data_dir>/retention.lock` lets only one scheduler run a cycle at a time; another instance (rolling restart, duplicated service) skips the cycle and retries after 15 s. Manual `agentch purge`, the admin route and a worker left in `worker` mode do not take the lock; overlapping with them is safe because the purge is idempotent (per-row `UPDATE` rowcounts, missing files are no-ops). The lock is advisory and local: it does not work across hosts or on filesystems without `flock`.
+- **SIGTERM** interrupts the wait at once; a running cycle is finished first (Compose `stop_grace_period: 30s`).
+- **Rollout.** Compose sets `AGENTCH_RETENTION_MODE=dedicated` on the worker and starts `retention` in the same `docker compose up -d`. For direct CLI installs nothing changes until you opt in: start `agentch retention` under your supervisor first, then set `AGENTCH_RETENTION_MODE=dedicated` on the worker. Setting `dedicated` without a running scheduler stops periodic purging.
+
+Limits: this is not a precise timer. Nothing is purged while the host is off, Docker is stopped or the service is down; the startup cycle catches up afterwards. While it runs, audio is deleted within about one interval plus cycle time after its deadline (longer during repeated failures). The scheduler only handles files tracked in the database plus the `chunks/<recording_id>` directories of expired recordings and `incoming/*.part` older than 24 h. Untracked temporary files elsewhere, orphaned `originals/` files and any backups or copies outside `audio/` are **not** handled and remain your responsibility (see Backups). Orphan scanning is a conservative follow-up: it would need to avoid racing intake (a file is adopted before its row commits) and active worker generations.
 
 ## Backups
 

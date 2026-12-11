@@ -57,6 +57,9 @@ services:
       AGENTCH_MAX_DERIVED_AUDIO_BYTES: ${AGENTCH_MAX_DERIVED_AUDIO_BYTES:-536870912}
       AGENTCH_MIN_FREE_DISK_BYTES: ${AGENTCH_MIN_FREE_DISK_BYTES:-268435456}
       AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS: ${AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS:-60}
+      # The `retention` service below owns the periodic audio purge. The worker still refuses
+      # expired audio and keeps its lease fences; it only skips its own periodic purge.
+      AGENTCH_RETENTION_MODE: dedicated
       # Env mode (default). In file-secret mode docker-compose.secrets.yml blanks this
       # and points the worker at a mounted key file instead.
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -71,6 +74,44 @@ services:
       - no-new-privileges:true
     logging: *bounded-logs
     # No healthcheck: the worker serves no route. Docker restarts it if the process exits.
+    restart: unless-stopped
+
+  retention:
+    # Dedicated audio retention scheduler: purges expired audio at startup and every
+    # AGENTCH_PURGE_INTERVAL_SECONDS, whether or not the API or worker runs (also when the
+    # worker is blocked by a missing provider key). No provider, key, network or secret.
+    # It never initializes the archive: on a fresh volume it retries (touching nothing) until
+    # the API or worker has created the database and audio directories.
+    build: .
+    command: ["agentch", "retention"]
+    network_mode: none
+    environment:
+      AGENTCH_DATA_DIR: /data
+      AGENTCH_TIMEZONE: ${AGENTCH_TIMEZONE:-UTC}
+      AGENTCH_RETENTION_MODE: dedicated
+      AGENTCH_PURGE_INTERVAL_SECONDS: ${AGENTCH_PURGE_INTERVAL_SECONDS:-600}
+    volumes:
+      - agentch-data:/data
+    cpus: ${AGENTCH_RETENTION_CPUS:-0.25}
+    mem_limit: ${AGENTCH_RETENTION_MEMORY:-256m}
+    memswap_limit: ${AGENTCH_RETENTION_MEMORY:-256m}
+    pids_limit: ${AGENTCH_RETENTION_PIDS:-32}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *bounded-logs
+    healthcheck:
+      # Reads the scheduler's status file; healthy only if the latest cycle was "ok"
+      # (failed or degraded is unhealthy at once), succeeded within 2 x interval + 120 s,
+      # and every failure counter is valid and zero. No port is opened.
+      test: ["CMD", "agentch", "retention", "--check"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # SIGTERM finishes the running (bounded) cycle and exits.
+    stop_grace_period: 30s
     restart: unless-stopped
 
 volumes:

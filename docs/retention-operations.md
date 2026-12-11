@@ -1,6 +1,7 @@
 # Retention purge: failure handling and recovery
 
-`purge_expired_audio` (worker loop, `POST /v1/admin/retention/purge`, CLI) deletes the
+`purge_expired_audio` (dedicated `agentch retention` scheduler, worker loop in
+`AGENTCH_RETENTION_MODE=worker`, `POST /v1/admin/retention/purge`, `agentch purge`) deletes the
 original and every derivative chunk of recordings whose `audio_expires_at_ms` has passed.
 Transcript text, speakers, tasks and provenance are never deleted.
 
@@ -34,9 +35,24 @@ deleted in this run, including late rows of already purged recordings.
   (no-op) and marks it; no data exposure.
 - A worker that writes a chunk after the purge removed the directory leaves audio on disk
   until the next purge run (bounded by `purge_interval_seconds`).
+- The dedicated scheduler bounds a cycle to 1000 *database-selected* expired recordings, in
+  (deadline, id) order after a rotation cursor. A full selected batch, whether its deletions
+  succeeded or not, advances the cursor and continues after 1 s; a short batch wraps to the
+  earliest deadline and waits the regular interval. Persistently failing recordings therefore
+  never starve later ones, and are retried once per pass. The late-derivative and incoming
+  sweeps still run on every cycle. One-shot runs (`agentch purge`, admin route, worker mode)
+  keep the previous unbounded, earliest-first selection.
+- A cycle in which any selected recording could not be deleted is `degraded`: the status file
+  reports `recordings_failed_last_cycle` and `recordings_with_deletion_failures` (counts only)
+  alongside the normal report, `agentch retention --once` exits 1, and `--check` stays
+  unhealthy until those recordings have been purged by a later attempt or another purge. The
+  failing set is held in memory, so after a restart it is rebuilt as rows are retried.
+- Scheduling, locking and fail-closed rules of `agentch retention`: see
+  [operations.md](operations.md#retention-scheduler).
 - A persistent failure (e.g. wrong ownership) keeps expired audio on disk until an operator
-  fixes permissions; it is visible as `audio_retention.purged == false` past `expires_at`
-  and as WARNING logs. There is no alerting.
+  fixes permissions; it is visible as `audio_retention.purged == false` past `expires_at`,
+  as WARNING logs and, with the dedicated scheduler, as an unhealthy `--check`. There is no
+  other alerting.
 - Orphaned `originals/` files without a DB row are **not** scanned or deleted; doing so
   safely would race with intake adopting a file before its row commits. `incoming/` relies on
   the 24 h mtime TTL only.

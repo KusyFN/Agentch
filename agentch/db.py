@@ -510,7 +510,22 @@ SCHEMA += _transcript_mutation_triggers()
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
     # different threadpool threads. A connection is still never used concurrently.
-    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
+    return _configure(sqlite3.connect(db_path, timeout=30.0, isolation_level=None, check_same_thread=False))
+
+
+def connect_existing(db_path: Path) -> sqlite3.Connection:
+    """Like connect(), but opens read-write without ever creating the database file (mode=rw).
+
+    For callers that must not bootstrap an archive, e.g. the dedicated retention scheduler: a file
+    removed between a precondition check and the open fails instead of yielding an empty database.
+    """
+    uri = f"{Path(db_path).absolute().as_uri()}?mode=rw"
+    return _configure(
+        sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None, check_same_thread=False)
+    )
+
+
+def _configure(conn: sqlite3.Connection) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")

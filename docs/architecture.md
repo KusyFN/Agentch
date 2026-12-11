@@ -26,6 +26,7 @@ device / manual upload
 | `agentch/diarization.py` | The `Diarizer` protocol and stable A/B labelling. No diarizer ships in v0.1. |
 | `agentch/task_extraction.py` | Rule-based task candidates. |
 | `agentch/retention.py` | Purges audio at expiry. |
+| `agentch/retention_daemon.py` | `agentch retention`: startup + periodic purge independent of API and worker. |
 | `agentch/queries.py`, `agentch/api/` | Read, admin and ingest HTTP layers. |
 | `agentch/mcp_server.py` | stdio MCP server that calls the read API with a read token. |
 

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from agentch.db import transaction
 from agentch.jobs import AUDIO_EXPIRED_REASON, mark_job_failed
@@ -76,8 +76,10 @@ def _delete_chunk_dir(store: AudioStore, recording_id: str) -> bool:
     return True
 
 
-def _purge_one(conn: sqlite3.Connection, store: AudioStore, recording_id: str, now_ms: int) -> tuple[int, bool]:
-    """Returns (files newly marked deleted, whether this run is the one that marked the recording purged)."""
+def _purge_one(
+    conn: sqlite3.Connection, store: AudioStore, recording_id: str, now_ms: int
+) -> tuple[int, bool, bool]:
+    """Returns (files newly marked deleted, whether this run marked the recording purged, all deletions succeeded)."""
     deleted, complete = _delete_registered_files(conn, store, recording_id, now_ms)
     # Also removes chunk files an interrupted worker wrote but never registered.
     complete = _delete_chunk_dir(store, recording_id) and complete
@@ -93,7 +95,7 @@ def _purge_one(conn: sqlite3.Connection, store: AudioStore, recording_id: str, n
         ).fetchall()
         for job in unfinished_jobs:
             mark_job_failed(conn, job["id"], recording_id, AUDIO_EXPIRED_REASON, now_ms)
-    return deleted, newly_purged
+    return deleted, newly_purged, complete
 
 
 def _clean_purged_stragglers(conn: sqlite3.Connection, store: AudioStore, now_ms: int) -> int:
@@ -122,21 +124,63 @@ def _clean_purged_stragglers(conn: sqlite3.Connection, store: AudioStore, now_ms
     return deleted
 
 
-def purge_expired_audio(conn: sqlite3.Connection, store: AudioStore, now_ms: int) -> PurgeReport:
-    expired_ids = [
-        row["id"]
-        for row in conn.execute(
-            """SELECT id FROM recordings
-               WHERE audio_purged_at_ms IS NULL AND audio_expires_at_ms <= ?
-               ORDER BY audio_expires_at_ms""",
-            (now_ms,),
-        )
-    ]
+BatchKey = tuple[int, str]  # (audio_expires_at_ms, recording id): the stable selection order
+
+
+@dataclass
+class BatchProgress:
+    """Filled by a bounded purge run; lets a scheduler rotate past rows that keep failing.
+
+    selected: expired recordings the database returned for this batch (the LIMIT applies to these,
+    not to successes). last_key: key of the last selected row, the cursor for the next batch.
+    failed_ids: selected recordings whose file or chunk-directory deletion failed this run.
+    completed_ids: selected recordings with no live audio left (purged by this or another run).
+    """
+
+    selected: int = 0
+    last_key: BatchKey | None = None
+    failed_ids: list[str] = field(default_factory=list)
+    completed_ids: list[str] = field(default_factory=list)
+
+
+def purge_expired_audio(
+    conn: sqlite3.Connection,
+    store: AudioStore,
+    now_ms: int,
+    *,
+    max_recordings: int | None = None,
+    after: BatchKey | None = None,
+    progress: BatchProgress | None = None,
+) -> PurgeReport:
+    """Purges expired audio. max_recordings bounds one run (oldest deadlines first); None = all.
+
+    after (scheduler only) starts the batch strictly after that (deadline, id) key, so rows that keep
+    failing cannot occupy every bounded batch. progress, if given, receives per-batch outcomes.
+    Without them the selection is unchanged (earliest deadlines first, from the beginning).
+    """
+    query = """SELECT id, audio_expires_at_ms FROM recordings
+               WHERE audio_purged_at_ms IS NULL AND audio_expires_at_ms <= ?"""
+    params: list[object] = [now_ms]
+    if after is not None:
+        query += " AND (audio_expires_at_ms > ? OR (audio_expires_at_ms = ? AND id > ?))"
+        params += [after[0], after[0], after[1]]
+    query += " ORDER BY audio_expires_at_ms, id"
+    if max_recordings is not None:
+        if max_recordings < 1:
+            raise ValueError("max_recordings must be positive")
+        query += " LIMIT ?"
+        params.append(max_recordings)
+    expired = [(row["id"], row["audio_expires_at_ms"]) for row in conn.execute(query, params)]
+    if progress is not None:
+        progress.selected = len(expired)
+        progress.last_key = (expired[-1][1], expired[-1][0]) if expired else None
     files_deleted = 0
     recordings_purged = 0
-    for recording_id in expired_ids:
-        deleted, newly_purged = _purge_one(conn, store, recording_id, now_ms)
+    for recording_id, _ in expired:
+        deleted, newly_purged, complete = _purge_one(conn, store, recording_id, now_ms)
         files_deleted += deleted
+        if progress is not None:
+            (progress.completed_ids if complete else progress.failed_ids).append(recording_id)
         if newly_purged:
             recordings_purged += 1
             logger.info("purged audio for recording %s (%d files this run)", recording_id, deleted)
