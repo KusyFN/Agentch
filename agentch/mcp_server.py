@@ -85,6 +85,13 @@ TOOLS = (
                     "type": "string", "enum": ["current", "original"],
                     "description": "current (default): human corrections where in force; original: machine transcript only",
                 },
+                "order": {
+                    "type": "string", "enum": ["time", "relevance"],
+                    "description": (
+                        "time (default): newest first. relevance: same matches ranked by literal evidence "
+                        "(contiguous phrase, tight term window, match share); not semantic"
+                    ),
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -92,7 +99,7 @@ TOOLS = (
         to_request=lambda a: (
             "/v1/search",
             {"q": a.get("query"), **_pick(
-                a, "from_date", "to_date", "speaker_label", "speaker_name", "limit", "offset", "text_source"
+                a, "from_date", "to_date", "speaker_label", "speaker_name", "limit", "offset", "text_source", "order"
             )},
         ),
     ),

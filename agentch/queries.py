@@ -23,8 +23,9 @@ _REVISION_COLUMNS = """
        rv.created_at_ms AS revision_created_at_ms
 """
 
-_SEGMENT_SELECT = f"""
-SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label,
+def _segment_select(extra_columns: str = "") -> str:
+    return f"""
+SELECT {extra_columns}s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label,
        CASE WHEN rv.action = 'correct' THEN rv.text ELSE s.text END AS text,
        s.text AS original_text, {_REVISION_COLUMNS},
        c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
@@ -38,6 +39,9 @@ LEFT JOIN chunks AS c ON c.id = s.chunk_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
 {_LATEST_REVISION_JOIN}
 """
+
+
+_SEGMENT_SELECT = _segment_select()
 
 _RECORDING_SELECT = f"""
 SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, {CLOCK_COLUMNS},
@@ -79,6 +83,8 @@ COMPLETION_OPEN = "open"
 COMPLETION_COMPLETED = "completed"
 TEXT_SOURCE_CURRENT = "current"
 TEXT_SOURCE_ORIGINAL = "original"
+ORDER_TIME = "time"
+ORDER_RELEVANCE = "relevance"
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,41 @@ class SearchFilters:
     # 'current': the human correction where one is in force, else the machine transcript.
     # 'original': the immutable machine transcript only, including text a correction superseded.
     text_source: str = TEXT_SOURCE_CURRENT
+    # 'time' (default): newest trusted recording first. 'relevance': literal ranking, see _relevance_order.
+    order: str = ORDER_TIME
+
+
+def _relevance_order(terms: list[str]) -> tuple[str, list[object]]:
+    """Literal, deterministic rank keys over the already-matched normalized text `m.match_norm`.
+
+    1. rank_phrase: 1 when a multi-term query occurs as one contiguous phrase (terms joined
+       with nothing or one space), else 0. Always 0 for a single term.
+    2. rank_window_chars: characters spanned by the first occurrence of every term
+       (smaller = more coherent). Equal to the term length for a single term.
+    3. rank_match_permille: share of the segment's characters covered by term occurrences,
+       capped at 1000 (a short focused line beats a long one with a passing mention).
+    Ties fall back to the default chronological order and the segment id, so pages are stable.
+    Terms are bound as parameters; the expression grows linearly with the (capped) term count.
+    """
+    params: list[object] = []
+    if len(terms) > 1:
+        phrase = "(instr(m.match_norm, ?) > 0 OR instr(m.match_norm, ?) > 0)"
+        params += ["".join(terms), " ".join(terms)]
+        ends = ", ".join("instr(m.match_norm, ?) + length(?)" for _ in terms)
+        starts = ", ".join("instr(m.match_norm, ?)" for _ in terms)
+        window = f"(max({ends}) - min({starts}))"
+        for term in terms:
+            params += [term, term]
+        params += terms
+    else:
+        phrase = "0"
+        window = "length(?)"
+        params.append(terms[0])
+    covered = " + ".join("(length(m.match_norm) - length(replace(m.match_norm, ?, '')))" for _ in terms)
+    params += terms
+    share = f"min(1000, (({covered}) * 1000) / max(length(m.match_norm), 1))"
+    columns = f"{phrase} AS rank_phrase, {window} AS rank_window_chars, {share} AS rank_match_permille"
+    return columns, params
 
 
 def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:
@@ -128,6 +169,15 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
         clauses.append("sp.display_name_norm = ?")
         params.append(filters.speaker_name_norm)
     where = " AND ".join(clauses) if clauses else "1 = 1"
+    if filters.order == ORDER_RELEVANCE and filters.terms:
+        # Same candidate set as the default; only the order of the matched rows changes.
+        rank_columns, rank_params = _relevance_order(filters.terms)
+        sql = f"""SELECT m.*, {rank_columns}
+                  FROM ({_segment_select(f"({norm_column}) AS match_norm, ")} WHERE {where}) AS m
+                  ORDER BY rank_phrase DESC, rank_window_chars ASC, rank_match_permille DESC,
+                           m.recorded_at_trusted DESC, m.occurred_at_ms DESC, m.start_ms ASC, m.segment_id ASC
+                  LIMIT ? OFFSET ?"""
+        return conn.execute(sql, [*rank_params, *params, filters.limit, filters.offset]).fetchall()
     sql = f"""{_SEGMENT_SELECT} WHERE {where}
               ORDER BY {_EFFECTIVE_ORDER}, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
     return conn.execute(sql, [*params, filters.limit, filters.offset]).fetchall()
