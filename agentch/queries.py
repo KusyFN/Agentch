@@ -47,7 +47,7 @@ FROM recordings AS r
 _TASK_SELECT = f"""
 SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
-       t.completed_at_ms, t.completion_note, t.due_date_reference,
+       t.completed_at_ms, t.completion_note, t.due_date_reference, t.review_evidence_version,
        s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
        r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name,
        sp.speaker_id AS owner_speaker_id, sp.is_self AS owner_is_self,
@@ -208,6 +208,33 @@ def list_segment_revisions(conn: sqlite3.Connection, segment_id: int) -> list[sq
     ).fetchall()
 
 
+def get_segment_revision(
+    conn: sqlite3.Connection, recording_id: str, segment_id: int, version: int
+) -> sqlite3.Row | None:
+    """One immutable numbered revision event of a segment of this recording, plus the latest version.
+
+    Deliberately excludes the admin note, token and row id.
+    """
+    return conn.execute(
+        """SELECT rv.recording_id, rv.segment_id, rv.version, rv.action, rv.text, rv.created_at_ms,
+                  s.start_ms, s.end_ms,
+                  (SELECT MAX(x.version) FROM segment_revisions AS x WHERE x.segment_id = rv.segment_id)
+                      AS latest_version
+           FROM segment_revisions AS rv
+           JOIN segments AS s ON s.id = rv.segment_id AND s.recording_id = rv.recording_id
+           WHERE rv.recording_id = ? AND rv.segment_id = ? AND rv.version = ?""",
+        (recording_id, segment_id, version),
+    ).fetchone()
+
+
+def latest_revision_version(conn: sqlite3.Connection, segment_id: int) -> int:
+    """0 when the segment was never revised."""
+    row = conn.execute(
+        "SELECT COALESCE(MAX(version), 0) AS v FROM segment_revisions WHERE segment_id = ?", (segment_id,)
+    ).fetchone()
+    return row["v"]
+
+
 def list_tasks(
     conn: sqlite3.Connection,
     *,
@@ -239,6 +266,15 @@ def list_tasks(
 # local date of a trusted chunk. 'month_day_year_inferred' is excluded because its year is a guess.
 TRUSTED_DUE_BASES = ("explicit_date", "relative_to_recording_time")
 
+# Tasks were extracted from the machine transcript. A task's source evidence is usable for a
+# follow-up only when its segment was never revised, or when the latest revision is a clear
+# (machine text back in force) that a human explicitly reviewed this task against. Any
+# unreviewed revision (correction or clear) holds it; an active correction holds it even after
+# review, since the task words still come from the superseded original. Mirrors views.follow_up_hold.
+FOLLOW_UP_EVIDENCE_OK = (
+    "(rv.version IS NULL OR (rv.action = 'clear' AND t.review_evidence_version = rv.version))"
+)
+
 
 def list_follow_ups(
     conn: sqlite3.Connection,
@@ -258,8 +294,8 @@ def list_follow_ups(
         "t.commitment = 'explicit'",
         "t.review_state IN ('pending', 'accepted')",
         "t.completed_at_ms IS NULL",
-        # Existing candidates cite the original, not a human-corrected source.
-        "(rv.action IS NULL OR rv.action <> 'correct')",
+        # Fail closed on source revisions (see FOLLOW_UP_EVIDENCE_OK).
+        FOLLOW_UP_EVIDENCE_OK,
         "t.due_date IS NOT NULL",
         f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
         # A relative date counts only when it was anchored on one chunk's local date.

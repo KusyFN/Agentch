@@ -149,6 +149,52 @@ def correction_in_force(row: sqlite3.Row) -> bool:
     return row["revision_action"] == "correct"
 
 
+# Kind of a revision event. A clear restores the machine text; it carries no human text.
+REVISION_KIND_CORRECTION = TEXT_KIND_HUMAN
+REVISION_KIND_CLEAR = "correction_cleared"
+
+
+def revision_kind(action: str) -> str:
+    return REVISION_KIND_CORRECTION if action == "correct" else REVISION_KIND_CLEAR
+
+
+HOLD_NEEDS_RECHECK = "needs_recheck"
+HOLD_CORRECTION_IN_FORCE = "correction_in_force"
+
+
+def task_needs_recheck(row: sqlite3.Row) -> bool:
+    """True when the source segment has a revision event the last explicit review did not observe."""
+    latest = row["revision_version"]
+    return latest is not None and row["review_evidence_version"] != latest
+
+
+def follow_up_hold(row: sqlite3.Row) -> str | None:
+    """Why the task is held from follow-ups on evidence grounds; mirrors queries.FOLLOW_UP_EVIDENCE_OK."""
+    if task_needs_recheck(row):
+        return HOLD_NEEDS_RECHECK
+    if correction_in_force(row):
+        return HOLD_CORRECTION_IN_FORCE
+    return None
+
+
+def revision_view(row: sqlite3.Row) -> dict[str, Any]:
+    """One immutable revision event (read scope). No admin note, token or row id.
+
+    A 'correction_cleared' event has text null: it restored the machine transcript and is not
+    human text. superseded is true when a later revision event exists.
+    """
+    is_correction = row["action"] == "correct"
+    return {
+        "version": row["version"],
+        "kind": revision_kind(row["action"]),
+        "text": row["text"] if is_correction else None,
+        "created_at": iso_from_ms(row["created_at_ms"]),
+        "evidence_ref": revision_ref(row["recording_id"], row["segment_id"], row["version"]),
+        "superseded": row["version"] < row["latest_version"],
+        "latest_version": row["latest_version"],
+    }
+
+
 def transcript_view(row: sqlite3.Row, *, original: bool = False) -> dict[str, Any]:
     """Which text is shown and why. No confidence score is reported; none is known.
 
@@ -280,6 +326,22 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
                     revision_ref(row["recording_id"], row["segment_id"], row["revision_version"])
                     if correction_in_force(row) else None
                 ),
+                # Latest revision event of the source segment (correction or clear), null when
+                # never revised; its ref resolves via GET .../segments/{id}/revisions/{version}.
+                "latest_revision_version": row["revision_version"],
+                "latest_revision_kind": (
+                    revision_kind(row["revision_action"]) if row["revision_version"] is not None else None
+                ),
+                "latest_revision_ref": (
+                    revision_ref(row["recording_id"], row["segment_id"], row["revision_version"])
+                    if row["revision_version"] is not None else None
+                ),
+                # The latest revision version an admin observed at the last explicit review
+                # (null: none existed then). Never rewritten by corrections.
+                "reviewed_revision_version": row["review_evidence_version"],
+                "needs_recheck": task_needs_recheck(row),
+                # null, 'needs_recheck' or 'correction_in_force'; a held task is not a follow-up.
+                "follow_up_hold": follow_up_hold(row),
             },
         },
         "review": {

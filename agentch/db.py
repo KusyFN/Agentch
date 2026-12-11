@@ -52,9 +52,15 @@ _BACKFILL_SPEAKER_IDS = (
 )
 
 # Version 5 -> 6 adds the append-only segment_revisions history (admin transcript
-# corrections) and triggers that keep it and the transcribed segment text immutable.
-# No existing row is changed: the new table and triggers are created by SCHEMA, so the
-# step only records the new version.
+# corrections) and triggers that keep it and the transcribed segment text immutable, plus
+# task_candidates.review_evidence_version: the source segment's latest revision version a
+# human observed at the last explicit review. Existing rows get NULL ("reviewed before any
+# revision existed"), which stays valid while the segment has no revisions, because no
+# archive before 6 can hold one. No existing value is changed; the table and triggers
+# are created by SCHEMA.
+_MIGRATION_5_TO_6 = (
+    "ALTER TABLE task_candidates ADD COLUMN review_evidence_version INTEGER",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -220,7 +226,12 @@ CREATE TABLE IF NOT EXISTS task_candidates (
     -- How a due date that depends on the recording date was anchored: 'chunk_local_date',
     -- 'unknown_recording_time' or 'chunk_spans_local_midnight'. NULL for explicit dates,
     -- no due expression, or rows created before schema 4 (legacy recording-start anchor).
-    due_date_reference TEXT
+    due_date_reference TEXT,
+    -- Latest segment_revisions.version of the source segment (correction or clear) that an
+    -- admin observed at the last explicit review; NULL when no revision existed then. When
+    -- the segment's latest revision version differs, the task needs a human recheck and is
+    -- held from follow-ups. Set only by the review endpoint and never lowered.
+    review_evidence_version INTEGER
 );
 CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
 
@@ -292,7 +303,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -5 database in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -5 database to 6 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -326,6 +337,9 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                 conn.execute(_BACKFILL_SPEAKER_IDS)
             version = 5
         if version == 5:
+            if _table_exists(conn, "task_candidates"):
+                for statement in _MIGRATION_5_TO_6:
+                    conn.execute(statement)
             version = 6  # segment_revisions and its triggers are created by SCHEMA
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))

@@ -19,7 +19,14 @@ from agentch.api.deps import (
     get_settings,
     require_read,
 )
-from agentch.api.views import follow_up_view, recording_view, segment_view, task_view
+from agentch.api.views import (
+    citation_view,
+    follow_up_view,
+    recording_view,
+    revision_view,
+    segment_view,
+    task_view,
+)
 from agentch.config import Settings
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, clean_text, normalize_for_search, search_terms
 from agentch.timeutil import Clock, local_day_bounds_ms
@@ -158,6 +165,29 @@ def get_segment_context(
             "more_before": more_before,
             "more_after": more_after,
         },
+    }
+
+
+@router.get("/v1/recordings/{recording_id}/segments/{segment_id}/revisions/{version}")
+def get_segment_revision(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    version: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Resolves an evidence_ref (agentch:<rec>/segments/<id>/revisions/<version>) to one immutable event.
+
+    The text is an untrusted human-entered quotation. A 'correction_cleared' event has no text.
+    The admin note and the recording token are never returned.
+    """
+    row = queries.get_segment_revision(conn, recording_id, segment_id, version)
+    if row is None:
+        raise api_error(404, "revision_not_found", "This segment of this recording has no revision with that version.")
+    return {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE,
+        "recording_id": recording_id,
+        "citation": citation_view(recording_id, segment_id, row["start_ms"], row["end_ms"]),
+        "revision": revision_view(row),
     }
 
 

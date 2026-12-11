@@ -26,7 +26,7 @@ from agentch.api.deps import (
     require_admin,
 )
 from agentch.api.read import date_window
-from agentch.api.views import revision_ref, segment_view, speaker_row_view, speaker_view, task_view
+from agentch.api.views import revision_kind, revision_ref, segment_view, speaker_row_view, speaker_view, task_view
 from agentch.auth import Principal
 from agentch.config import Settings
 from agentch.db import transaction
@@ -54,6 +54,9 @@ class TaskReviewUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     review_state: Literal["pending", "accepted", "dismissed"]
     note: str | None = Field(default=None, max_length=500)
+    # Optional optimistic check: the source segment's latest revision version the reviewer saw
+    # (task source.evidence.latest_revision_version; 0 or null = never revised). A mismatch is 409.
+    expected_revision_version: int | None = Field(default=None, ge=0)
 
 
 @router.put("/recordings/{recording_id}/speakers/{label}")
@@ -237,6 +240,7 @@ def _revision_response(conn: sqlite3.Connection, recording_id: str, segment_id: 
             {
                 "version": h["version"],
                 "action": h["action"],
+                "kind": revision_kind(h["action"]),
                 "text": h["text"],
                 "note": h["note"],
                 "created_at": iso_from_ms(h["created_at_ms"]),
@@ -323,7 +327,13 @@ def review_task(
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
     """Changes the review state. A completed task must be reopened before it leaves 'accepted',
-    so a dismissed or pending task is never also marked completed."""
+    so a dismissed or pending task is never also marked completed.
+
+    An explicit review also records which revision of the source segment it was made against
+    (expected_revision_version, required if a revision exists), which clears
+    needs_recheck. The task text, due date and owner are never changed here: accepting a task
+    after a source correction does not mean the task words were corrected.
+    """
     note = clean_text(body.note) if body.note else None
     with transaction(conn):
         task = _task_completion_row(conn, task_id)
@@ -331,9 +341,19 @@ def review_task(
             raise api_error(
                 409, "task_completed", "The task is completed; reopen it (DELETE .../completion) before changing review."
             )
+        latest = queries.latest_revision_version(conn, task["segment_id"])
+        if (latest or body.expected_revision_version is not None) and body.expected_revision_version != latest:
+            raise api_error(
+                409, "revision_conflict",
+                f"The source segment is at revision version {latest}, not {body.expected_revision_version}; "
+                "re-read the task evidence before reviewing.",
+            )
+        # Never lowered (versions only grow; the guard keeps it so if history is ever erased).
+        observed = max(latest, task["review_evidence_version"] or 0)
         conn.execute(
-            "UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ? WHERE id = ?",
-            (body.review_state, note or None, to_ms(clock()), task_id),
+            """UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ?,
+                   review_evidence_version = ? WHERE id = ?""",
+            (body.review_state, note or None, to_ms(clock()), observed or None, task_id),
         )
     return task_view(queries.get_task(conn, task_id))
 
@@ -385,7 +405,8 @@ def reopen_task(
 
 def _task_completion_row(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT review_state, completed_at_ms FROM task_candidates WHERE id = ?", (task_id,)
+        "SELECT review_state, completed_at_ms, segment_id, review_evidence_version FROM task_candidates WHERE id = ?",
+        (task_id,),
     ).fetchone()
     if row is None:
         raise api_error(404, "task_not_found", "No task candidate with this id.")
