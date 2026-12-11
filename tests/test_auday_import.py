@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import lzma
 import stat
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -205,6 +207,101 @@ def test_cli_prints_receipt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     assert cli._import_auday(args, transport=httpx.MockTransport(FakeIngest())) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["source"] == "auday" and out["summary"] == {"uploaded": 1}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [zlib.error("fake bad deflate stream"), EOFError("fake truncated member"), lzma.LZMAError("fake corrupt lzma")],
+    ids=["zlib", "eof", "lzma"],
+)
+def test_bad_member_decoder_error_rejects_member_and_keeps_partial_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    zip_path = make_zip(
+        tmp_path / "e.zip", [("a.m4a", placeholder(1)), ("bad.m4a", placeholder(2)), ("c.m4a", placeholder(3))]
+    )
+    real_open = zipfile.ZipFile.open
+
+    class Exploding(io.RawIOBase):
+        def read(self, *_args: Any) -> bytes:  # type: ignore[override]
+            raise error
+
+    def fake_open(self: zipfile.ZipFile, member: Any, *args: Any, **kwargs: Any) -> Any:
+        name = member.filename if isinstance(member, zipfile.ZipInfo) else member
+        return Exploding() if name == "bad.m4a" else real_open(self, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", fake_open)
+    fake = FakeIngest()
+    with fake_client(fake) as client:
+        report = import_auday_zip(zip_path, client, "tok")
+
+    assert [(e["member"], e["status"]) for e in report.entries] == [
+        ("a.m4a", "uploaded"),
+        ("bad.m4a", "rejected"),
+        ("c.m4a", "uploaded"),
+    ]
+    assert report.entries[1]["reason"] == f"unreadable_member:{type(error).__name__}"
+    assert report.entries[0]["recording_id"] and len(fake.requests) == 2
+    assert report.aborted is None and not report.ok
+
+
+def test_server_dedupe_does_not_claim_new_mapping_was_applied(tmp_path: Path) -> None:
+    zip_path = make_zip(tmp_path / "e.zip", [("a.m4a", placeholder(1))])
+    fake = FakeIngest()
+    with fake_client(fake) as client:
+        first = import_auday_zip(zip_path, client, "tok")
+        second = import_auday_zip(zip_path, client, "tok", timestamps={"a.m4a": "2026-12-01T10:00:00+09:00"})
+    assert first.entries[0]["time_basis"] == "unknown"
+    entry = second.entries[0]
+    assert entry["status"] == "duplicate"
+    assert entry["mapping_applied"] is False
+    assert entry["supplied_recorded_at"] == "2026-12-01T10:00:00+09:00"
+    assert entry["recorded_at"] is None
+    assert entry["time_basis"] == "existing_recording_unchanged"
+    assert entry["recording_id"] == first.entries[0]["recording_id"]
+
+
+def test_fresh_upload_with_mapping_reports_applied(tmp_path: Path) -> None:
+    zip_path = make_zip(tmp_path / "e.zip", [("a.m4a", placeholder(1))])
+    with fake_client(FakeIngest()) as client:
+        report = import_auday_zip(zip_path, client, "tok", timestamps={"a.m4a": "2026-12-01T10:00:00+09:00"})
+    assert report.entries[0]["mapping_applied"] is True
+    assert report.entries[0]["time_basis"] == "user_mapping"
+
+
+@pytest.mark.parametrize("failure", ["http_500", "transport_error"])
+def test_in_archive_repeat_after_failed_upload_is_not_retried_or_reported_imported(
+    tmp_path: Path, failure: str
+) -> None:
+    zip_path = make_zip(tmp_path / "e.zip", [("a.m4a", placeholder(1)), ("copy.m4a", placeholder(1))])
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        if failure == "transport_error":
+            raise httpx.ReadTimeout("fake timeout", request=request)
+        return httpx.Response(500, json={"detail": {"code": "boom"}})
+
+    with httpx.Client(base_url="http://agentch.invalid", transport=httpx.MockTransport(handler)) as client:
+        report = import_auday_zip(zip_path, client, "tok", timestamps={"copy.m4a": "2026-12-01T10:00:00+09:00"})
+
+    assert len(calls) == 1  # no repeat request for identical bytes
+    first, repeat = report.entries
+    assert first["status"] == "failed"
+    assert repeat["status"] == "repeat_not_uploaded"
+    assert repeat["first_status"] == "failed" and repeat["first_reason"] == first["reason"]
+    assert repeat["same_as"] == "a.m4a" and repeat["mapping_applied"] is False
+    assert "recording_id" not in repeat
+    assert not report.ok
+
+
+def test_in_archive_repeat_after_success_references_first(tmp_path: Path) -> None:
+    zip_path = make_zip(tmp_path / "e.zip", [("a.m4a", placeholder(1)), ("copy.m4a", placeholder(1))])
+    with fake_client(FakeIngest()) as client:
+        report = import_auday_zip(zip_path, client, "tok")
+    repeat = report.entries[1]
+    assert repeat["status"] == "duplicate_in_archive" and repeat["first_status"] == "uploaded"
+    assert repeat["recording_id"] == report.entries[0]["recording_id"]
 
 
 def test_cli_help_mentions_unknown_time() -> None:

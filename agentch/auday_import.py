@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import shutil
 import stat
 import tempfile
 import unicodedata
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +43,17 @@ AUDIO_SUFFIXES = (".m4a",)
 _CHUNK = 1024 * 1024
 _MAX_REPORT_NAME = 120
 _IDEMPOTENCY_PREFIX = "auday-zip:sha256:"
+# Decoder failures for a corrupt member: reject that member only, keep earlier receipts.
+_MEMBER_READ_ERRORS = (
+    zipfile.BadZipFile,
+    OSError,
+    NotImplementedError,
+    RuntimeError,
+    zlib.error,
+    EOFError,
+    lzma.LZMAError,
+)
+_IMPORTED_STATUSES = ("uploaded", "duplicate")
 
 
 class ImportAborted(Exception):
@@ -178,7 +191,7 @@ def _import_members(
     report: ImportReport,
 ) -> None:
     total_read = 0
-    seen_digests: dict[str, str] = {}
+    seen_digests: dict[str, tuple[str, dict[str, Any]]] = {}  # sha256 -> (first name, its receipt)
     staged = workdir / "member.m4a"  # fixed name; archive paths never reach the filesystem
     for index, info in enumerate(members):
         name = info.filename
@@ -215,7 +228,7 @@ def _import_members(
                         break
                     digest.update(chunk)
                     target.write(chunk)
-        except (zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as exc:
+        except _MEMBER_READ_ERRORS as exc:
             report.add(name, "rejected", reason=f"unreadable_member:{type(exc).__name__}")
             continue
         if too_large == "archive_total_too_large":
@@ -229,50 +242,94 @@ def _import_members(
 
         sha256 = digest.hexdigest()
         if sha256 in seen_digests:
-            report.add(name, "duplicate_in_archive", sha256=sha256, same_as=sanitize_name(seen_digests[sha256]))
-            continue
-        seen_digests[sha256] = name
-
-        recorded_at = timestamps.get(name)
-        form = {"source": "auday", "model": "agentch-auday-zip-import"}
-        if recorded_at is not None:
-            form["recorded_at"] = recorded_at
-        headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": f"{_IDEMPOTENCY_PREFIX}{sha256}"}
-        time_basis = "user_mapping" if recorded_at is not None else "unknown"
-        try:
-            with staged.open("rb") as audio:
-                response = client.post(
-                    "/v1/audio/transcriptions",
-                    data=form,
-                    files={"file": (f"auday-{index:04d}.m4a", audio, "audio/mp4")},
-                    headers=headers,
+            first_name, first = seen_digests[sha256]
+            first_status = first["status"]
+            extra: dict[str, Any] = {}
+            if name in timestamps:
+                extra["mapping_applied"] = False
+            if first_status in _IMPORTED_STATUSES:
+                report.add(
+                    name, "duplicate_in_archive", sha256=sha256, same_as=sanitize_name(first_name),
+                    first_status=first_status, recording_id=first.get("recording_id"), **extra,
                 )
-        except httpx.HTTPError as exc:
-            report.add(name, "failed", reason=f"http_error:{type(exc).__name__}", sha256=sha256)
+            else:
+                # The first copy was not imported (failed / unknown outcome). Do not retry the
+                # same bytes in this run and do not present this member as imported.
+                report.add(
+                    name, "repeat_not_uploaded", sha256=sha256, same_as=sanitize_name(first_name),
+                    first_status=first_status, first_reason=first.get("reason"), **extra,
+                )
             continue
-        if response.status_code in (401, 403):
-            report.add(name, "failed", reason=f"auth_{response.status_code}", sha256=sha256)
-            report.aborted = "ingest token was refused; remaining members were not uploaded"
+
+        _upload_member(name, index, sha256, size, staged, client, token, timestamps, report)
+        seen_digests[sha256] = (name, report.entries[-1])
+        if report.aborted:
             return
-        if response.status_code != 202:
-            report.add(name, "failed", reason=f"http_{response.status_code}:{_error_code(response)}", sha256=sha256)
-            continue
-        try:
-            job = response.json()["agentch"]
-            recording_id, duplicate, status = str(job["recording_id"]), bool(job["duplicate"]), str(job["status"])
-        except (ValueError, KeyError, TypeError):
-            report.add(name, "failed", reason="unexpected_response", sha256=sha256)
-            continue
-        report.add(
-            name,
-            "duplicate" if duplicate else "uploaded",
-            sha256=sha256,
-            bytes=size,
-            recording_id=sanitize_name(recording_id),
-            job_status=sanitize_name(status),
-            time_basis=time_basis,
-            recorded_at=recorded_at,
-        )
+
+
+def _upload_member(
+    name: str,
+    index: int,
+    sha256: str,
+    size: int,
+    staged: Path,
+    client: httpx.Client,
+    token: str,
+    timestamps: dict[str, str],
+    report: ImportReport,
+) -> None:
+    """Uploads one staged member and appends exactly one receipt entry."""
+    recorded_at = timestamps.get(name)
+    form = {"source": "auday", "model": "agentch-auday-zip-import"}
+    if recorded_at is not None:
+        form["recorded_at"] = recorded_at
+    headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": f"{_IDEMPOTENCY_PREFIX}{sha256}"}
+    try:
+        with staged.open("rb") as audio:
+            response = client.post(
+                "/v1/audio/transcriptions",
+                data=form,
+                files={"file": (f"auday-{index:04d}.m4a", audio, "audio/mp4")},
+                headers=headers,
+            )
+    except httpx.HTTPError as exc:
+        # Outcome unknown: the server may or may not have stored it.
+        report.add(name, "failed", reason=f"http_error:{type(exc).__name__}", sha256=sha256)
+        return
+    if response.status_code in (401, 403):
+        report.add(name, "failed", reason=f"auth_{response.status_code}", sha256=sha256)
+        report.aborted = "ingest token was refused; remaining members were not uploaded"
+        return
+    if response.status_code != 202:
+        report.add(name, "failed", reason=f"http_{response.status_code}:{_error_code(response)}", sha256=sha256)
+        return
+    try:
+        job = response.json()["agentch"]
+        recording_id, duplicate, status = str(job["recording_id"]), bool(job["duplicate"]), str(job["status"])
+    except (ValueError, KeyError, TypeError):
+        report.add(name, "failed", reason="unexpected_response", sha256=sha256)
+        return
+    details: dict[str, Any] = {
+        "sha256": sha256,
+        "bytes": size,
+        "recording_id": sanitize_name(recording_id),
+        "job_status": sanitize_name(status),
+    }
+    if duplicate:
+        # The server deduplicated by Idempotency-Key and kept the existing recording's
+        # metadata; a newly supplied recorded_at was NOT applied.
+        details["time_basis"] = "existing_recording_unchanged"
+        details["recorded_at"] = None
+        if recorded_at is not None:
+            details["supplied_recorded_at"] = recorded_at
+            details["mapping_applied"] = False
+        report.add(name, "duplicate", **details)
+        return
+    details["time_basis"] = "user_mapping" if recorded_at is not None else "unknown"
+    details["recorded_at"] = recorded_at
+    if recorded_at is not None:
+        details["mapping_applied"] = True
+    report.add(name, "uploaded", **details)
 
 
 def _error_code(response: httpx.Response) -> str:
