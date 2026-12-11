@@ -39,7 +39,7 @@ _RECORDING_SELECT = """
 SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, r.recorded_at_trusted,
        r.recorded_at_basis, r.client_recorded_at, r.occurred_at_ms, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
        r.duration_ms, r.speech_ms, r.diarization_status, r.transcription_provider, r.transcription_model,
-       r.transcribed_at_ms,
+       r.transcribed_at_ms, r.client_recorded_end_at, r.recorded_end_basis, r.source_end_at_ms, r.retention_basis,
        (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count
 FROM recordings AS r
 """

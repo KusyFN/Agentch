@@ -11,7 +11,7 @@
 | `agentch recheck-due-dates` | Recomputes legacy derived relative dates without changing text, citations, review or completion. |
 | `agentch token create --scope {ingest,read,admin} --name NAME` | Prints a new token once. |
 | `agentch token list` / `agentch token revoke ID` | Lists tokens or revokes one. |
-| `agentch ingest FILE [--recorded-at TS] [--idempotency-key K]` | Manual intake through the ingest API (reads `AGENTCH_INGEST_TOKEN`). |
+| `agentch ingest FILE [--recorded-at TS] [--recorded-end-at TS] [--idempotency-key K]` | Manual intake through the ingest API (reads `AGENTCH_INGEST_TOKEN`). `--recorded-end-at` is trusted only with a trusted `--recorded-at`, later than it, within 48 h and with a UTC offset; audio expiry then runs from that end, never later than receipt + retention days. A duplicate upload never changes an existing recording. |
 | `agentch import-auday ZIP [--timestamps MAP.json] [--max-members N] [--max-member-bytes N] [--max-total-bytes N]` | Fallback import of an Auday batch-export ZIP (reads `AGENTCH_INGEST_TOKEN`). See below. |
 | `agentch mcp` | Runs the MCP stdio server (reads `AGENTCH_READ_TOKEN`). |
 

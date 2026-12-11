@@ -49,13 +49,18 @@ def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
     """Independent source start/end, receipt time and their basis. Receipt never stands in for start/end."""
     start_ms = trusted_start_ms(row)
     duration_ms = row["duration_ms"]
-    # End is derived only from a trusted start plus the duration measured from the decoded
-    # audio. No source supplies an explicit end today; filenames and receipt are never used.
-    end_ms = start_ms + duration_ms if start_ms is not None and duration_ms is not None else None
+    # A trusted explicit source end (schema 7, manual intake) wins. Otherwise the end is derived
+    # only from a trusted start plus the measured duration. Filenames and receipt are never used.
+    end_ms = row["source_end_at_ms"] if start_ms is not None else None
+    end_basis = "client_recorded_end_at" if end_ms is not None else None
+    if end_ms is None and start_ms is not None and duration_ms is not None:
+        end_ms, end_basis = start_ms + duration_ms, "source_start_plus_measured_duration"
     return {
         "source_start": iso_from_ms(start_ms),
         "source_end": iso_from_ms(end_ms),
-        "source_end_basis": "source_start_plus_measured_duration" if end_ms is not None else None,
+        "source_end_basis": end_basis,
+        # Intake decision on an explicit recorded_end_at (null when none was sent).
+        "end_input_basis": row["recorded_end_basis"],
         # Only the UTC offset written in the trusted source timestamp; no IANA zone is known.
         "source_utc_offset": utc_offset_of(row["client_recorded_at"]) if start_ms is not None else None,
         "trust": "trusted" if start_ms is not None else "unknown",
@@ -66,11 +71,14 @@ def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def retention_basis(row: sqlite3.Row) -> str:
-    """Mirrors intake: the deadline is anchored on min(trusted source start, receipt).
+    """The basis stored at intake (schema 7); legacy rows mirror the schema 6 rule
+    min(trusted source start, receipt).
 
     Deadlines are stored at intake and never moved later, so audio is not kept longer
     than before, and a later-measured duration cannot shorten or extend them.
     """
+    if row["retention_basis"] is not None:
+        return row["retention_basis"]
     if row["recorded_at_trusted"] and row["occurred_at_ms"] <= row["received_at_ms"]:
         return "source_start"
     return "server_received_at_fallback"

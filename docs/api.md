@@ -22,6 +22,7 @@ This endpoint is the **Auday candidate adapter**, and manual intake uses it too.
 | `model` | no | Recorded as provenance (`client_model`) only. The server's configured model is always used. |
 | `response_format` | no | `json` (default) or `text`. |
 | `recorded_at` | no | ISO 8601 with a UTC offset (Agentch extension). Used for time and retention only if trustworthy. |
+| `recorded_end_at` | no | ISO 8601 with a UTC offset (Agentch extension, schema 7). Trusted only for `source=manual`, with a trusted `recorded_at`, strictly after it, at most 48 h after it, and not later than receipt plus the `recorded_at` clock-skew allowance (`recorded_at_max_future_skew_seconds`, 300 s, tolerating a device clock slightly ahead). The raw value is kept as provenance even when untrusted. |
 | `source` | no | `auday` (default) or `manual` (Agentch extension). |
 | other fields | no | Ignored (for example `language`, `prompt`, `temperature`). |
 
@@ -94,7 +95,8 @@ A recording contains these time fields (other fields omitted):
 {"occurred_at": "2026-11-30T01:00:00.000Z", "time_basis": "device_recorded_at",
  "received_at": "2026-12-01T03:00:00.000Z",
  "recording_time": {"source_start": "2026-11-30T01:00:00.000Z", "source_end": "2026-11-30T01:00:09.000Z",
-                    "source_end_basis": "source_start_plus_measured_duration", "source_utc_offset": "+09:00",
+                    "source_end_basis": "source_start_plus_measured_duration", "end_input_basis": null,
+                    "source_utc_offset": "+09:00",
                     "trust": "trusted", "basis": "client_recorded_at",
                     "received_at": "2026-12-01T03:00:00.000Z", "measured_duration_ms": 9000},
  "audio_retention": {"expires_at": "2026-12-10T01:00:00.000Z", "basis": "source_start",
@@ -102,11 +104,12 @@ A recording contains these time fields (other fields omitted):
 ```
 
 - `recording_time.source_start` is the trusted source recording time. It is null when the time is unknown (`trust: "unknown"`). The receive time is never used in its place and appears only in `received_at`.
-- `source_end` is set only when the start is trusted and the duration has been measured from the decoded audio by the worker (`source_end_basis: "source_start_plus_measured_duration"`). It is null before transcription and for unknown time. No intake path supplies an explicit end time yet, and an end is never inferred from a filename or the receive time.
+- `source_end` is the trusted explicit `recorded_end_at` (`source_end_basis: "client_recorded_end_at"`) when one was accepted at intake. Otherwise it is set only when the start is trusted and the duration has been measured from the decoded audio by the worker (`source_end_basis: "source_start_plus_measured_duration"`), and is null before transcription and for unknown time. An end is never inferred from a filename or the receive time.
+- `end_input_basis` is the intake decision on `recorded_end_at`: null when none was sent (and for rows created before schema 7), `client_recorded_end_at` when trusted, or the rejection reason `not_supported_for_source`, `unparseable_or_missing_utc_offset`, `start_not_trusted`, `in_future`, `implausibly_old`, `not_after_start` or `span_too_long`.
 - `source_utc_offset` is the UTC offset written in the trusted source timestamp, such as `+09:00`. It is not an IANA time zone, and it is null when the time is unknown.
 - `basis` repeats the intake decision (`client_recorded_at`, `not_provided`, `unparseable_or_missing_utc_offset`, `in_future` or `implausibly_old`). `measured_duration_ms` equals the existing `duration_ms`.
 - `occurred_at` is kept for compatibility and equals `source_start`. Before schema 4 it held the receive time for unknown-time recordings; it is now null for them.
-- `audio_retention.basis` states the anchor of `expires_at`. `source_start` means the trusted source start was used. `server_received_at_fallback` means the recording time was unknown (or later than the receipt), so the receive time was used. Deadlines are fixed at intake and are not recalculated from `source_end`, so no existing deadline moves later and audio is never purged earlier than before.
+- `audio_retention.basis` states the anchor of `expires_at`, stored at intake from schema 7. `source_end` means a trusted explicit `recorded_end_at` was used (end + retention days). `source_end_capped_at_receipt` means the trusted end was within the clock-skew allowance after receipt, so receipt was used: a deadline is never later than receipt + retention days. Without a trusted end the explicit fallback applies: `source_start` means the trusted source start was used; `server_received_at_fallback` means the recording time was unknown (or later than the receipt), so the receive time was used. Rows created before schema 7 report the same basis as before (derived from start and receipt). Deadlines are fixed at intake and are not recalculated from a measured `source_end`; a duplicate upload never changes an existing recording or its deadline.
 
 A task candidate contains:
 

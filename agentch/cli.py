@@ -92,6 +92,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest = commands.add_parser("ingest", help="upload a local audio file through the ingest API (manual intake)")
     ingest.add_argument("path", type=Path)
     ingest.add_argument("--recorded-at", help="ISO 8601 timestamp with UTC offset, e.g. 2026-12-01T10:00:00+09:00")
+    ingest.add_argument(
+        "--recorded-end-at",
+        help="explicit source end, ISO 8601 with UTC offset; trusted only with a trusted --recorded-at",
+    )
     ingest.add_argument("--idempotency-key")
     ingest.set_defaults(handler=_ingest)
 
@@ -209,6 +213,8 @@ def _ingest(args: argparse.Namespace) -> int:
     form = {"source": "manual", "model": "agentch-manual-intake"}
     if args.recorded_at:
         form["recorded_at"] = args.recorded_at
+    if args.recorded_end_at:
+        form["recorded_end_at"] = args.recorded_end_at
     headers = {"Authorization": f"Bearer {token}"}
     if args.idempotency_key:
         headers["Idempotency-Key"] = args.idempotency_key
