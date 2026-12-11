@@ -2,8 +2,9 @@
 
 The officially documented export is a ZIP with one M4A file per hour. There is no
 documented filename or metadata contract, so this importer never derives a date or
-time from member names: every recording is sent without `recorded_at` (the server
-then uses its receive time) unless the operator supplies an explicit mapping.
+time from member names: every recording is sent without `recorded_at` (its recording
+time then stays unknown; the server keeps its receive time only as `received_at`)
+unless the operator supplies an explicit mapping.
 
 Safety rules:
 - The archive is never extracted with archive-controlled paths. Each accepted member

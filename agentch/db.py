@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -28,6 +28,14 @@ _MIGRATION_1_TO_2 = (
 _MIGRATION_2_TO_3 = (
     "ALTER TABLE task_candidates ADD COLUMN completed_at_ms INTEGER",
     "ALTER TABLE task_candidates ADD COLUMN completion_note TEXT",
+)
+
+# Version 3 -> 4 records how a recording-date-dependent due date was anchored. Existing
+# rows get NULL ("legacy: anchored on the recording start date"); no stored value is
+# changed. Legacy relative dates leave the follow-up queue until the separate
+# `agentch recheck-due-dates` command re-derives them per chunk (see docs/operations.md).
+_MIGRATION_3_TO_4 = (
+    "ALTER TABLE task_candidates ADD COLUMN due_date_reference TEXT",
 )
 
 SCHEMA = """
@@ -181,7 +189,11 @@ CREATE TABLE IF NOT EXISTS task_candidates (
     -- Set only by an admin, and only while review_state = 'accepted'. NULL means open.
     -- Clearing it reopens the task; completion never deletes the row or its citation.
     completed_at_ms INTEGER,
-    completion_note TEXT
+    completion_note TEXT,
+    -- How a due date that depends on the recording date was anchored: 'chunk_local_date',
+    -- 'unknown_recording_time' or 'chunk_spans_local_midnight'. NULL for explicit dates,
+    -- no due expression, or rows created before schema 4 (legacy recording-start anchor).
+    due_date_reference TEXT
 );
 CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
 """
@@ -221,7 +233,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 or -2 database in place, one version step at a time, in one transaction.
+    """Upgrades a version-1, -2 or -3 database in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -243,6 +255,11 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                 for statement in _MIGRATION_2_TO_3:
                     conn.execute(statement)
             version = 3
+        if version == 3:
+            if _table_exists(conn, "task_candidates"):
+                for statement in _MIGRATION_3_TO_4:
+                    conn.execute(statement)
+            version = 4
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

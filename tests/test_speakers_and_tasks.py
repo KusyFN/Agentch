@@ -196,13 +196,13 @@ def test_task_candidates_distinguish_explicit_and_uncertain_commitments() -> Non
     )
     drafts = extract_task_candidates(
         [
-            SegmentText(1, "明日までに見積書を送ります。", "A"),
-            SegmentText(2, "たぶん来週資料を共有します。", "B"),
-            SegmentText(3, "確認してください。", "A"),
-            SegmentText(4, "今日はいい天気ですね。よろしくお願いします。", "B"),
-            SegmentText(5, "12月15日までに田中さんが提出します。", None),
-            SegmentText(6, "I'll send the deck on 2026-12-03.", "B"),
-            SegmentText(7, "送りますか？", "A"),
+            SegmentText(1, "明日までに見積書を送ります。", "A", 0, 5_000),
+            SegmentText(2, "たぶん来週資料を共有します。", "B", 0, 5_000),
+            SegmentText(3, "確認してください。", "A", 0, 5_000),
+            SegmentText(4, "今日はいい天気ですね。よろしくお願いします。", "B", 0, 5_000),
+            SegmentText(5, "12月15日までに田中さんが提出します。", None, 0, 5_000),
+            SegmentText(6, "I'll send the deck on 2026-12-03.", "B", 0, 5_000),
+            SegmentText(7, "送りますか？", "A", 0, 5_000),
         ],
         reference,
     )
@@ -230,9 +230,46 @@ def test_task_candidates_distinguish_explicit_and_uncertain_commitments() -> Non
 def test_relative_due_dates_need_a_trusted_recording_time() -> None:
     reference = DueReference(occurred_at_ms=0, trusted=False, tz=ZoneInfo("UTC"))
 
-    (draft,) = extract_task_candidates([SegmentText(1, "明日までに送ります。", "A")], reference)
+    (draft,) = extract_task_candidates([SegmentText(1, "明日までに送ります。", "A", 0, 5_000)], reference)
 
     assert (draft.due.text, draft.due.date, draft.due.basis) == ("明日", None, None)
+    assert draft.due.reference == "unknown_recording_time"
+
+
+def test_relative_due_date_uses_the_chunk_local_date_and_refuses_a_chunk_spanning_midnight() -> None:
+    # Recording starts 23:50 JST on 2026-11-30.
+    reference = DueReference(
+        occurred_at_ms=to_ms(datetime(2026, 11, 30, 14, 50, tzinfo=timezone.utc)), trusted=True, tz=ZoneInfo("Asia/Tokyo")
+    )
+    minute = 60_000
+    drafts = extract_task_candidates(
+        [
+            SegmentText(1, "明日までに送ります。", "A", 0, 5 * minute),  # 23:50-23:55, same day
+            SegmentText(2, "明日までに送ります。", "A", 8 * minute, 12 * minute),  # 23:58-00:02, spans midnight
+            SegmentText(3, "明日までに送ります。", "A", 15 * minute, 20 * minute),  # 00:05-00:10, next day
+            SegmentText(4, "2026-12-24までに送ります。", "A", 8 * minute, 12 * minute),  # explicit date unaffected
+        ],
+        reference,
+    )
+    by_segment = {draft.segment_id: draft.due for draft in drafts}
+
+    assert (by_segment[1].date.isoformat(), by_segment[1].reference) == ("2026-12-01", "chunk_local_date")
+    assert (by_segment[2].date, by_segment[2].basis, by_segment[2].reference) == (
+        None, None, "chunk_spans_local_midnight",
+    )
+    assert (by_segment[3].date.isoformat(), by_segment[3].reference) == ("2026-12-02", "chunk_local_date")
+    assert (by_segment[4].date.isoformat(), by_segment[4].basis, by_segment[4].reference) == (
+        "2026-12-24", "explicit_date", None,
+    )
+
+
+def test_chunk_ending_exactly_at_local_midnight_stays_on_its_day() -> None:
+    reference = DueReference(
+        occurred_at_ms=to_ms(datetime(2026, 11, 30, 14, 55, tzinfo=timezone.utc)), trusted=True, tz=ZoneInfo("Asia/Tokyo")
+    )
+    (draft,) = extract_task_candidates([SegmentText(1, "明日までに送ります。", "A", 0, 5 * 60_000)], reference)
+
+    assert (draft.due.date.isoformat(), draft.due.reference) == ("2026-12-01", "chunk_local_date")
 
 
 def test_task_review_is_local_admin_state_and_read_only_for_agents(harness: Harness, labeled_recording: str) -> None:

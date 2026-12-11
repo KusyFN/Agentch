@@ -53,7 +53,7 @@ Every response that contains transcript or task text includes `content_notice`. 
 | Param | Meaning |
 | --- | --- |
 | `q` | Whitespace-separated terms (full-width spaces work). All terms must appear. Matching is substring after NFKC normalization and casefolding, so it works for 1-character Japanese terms and for half-width/full-width variants. `%` and `_` are literal. |
-| `from_date`, `to_date` | Inclusive `YYYY-MM-DD` in `AGENTCH_TIMEZONE`, applied to the time each segment was spoken. |
+| `from_date`, `to_date` | Inclusive `YYYY-MM-DD` in `AGENTCH_TIMEZONE`, applied to the absolute start of the chunk that contains each segment. When either is set, segments from recordings with unknown recording time are never returned, because their receive date says nothing about when they were spoken. |
 | `speaker_label` | `A`-`Z`, or `unknown` for segments without a label. |
 | `speaker_name` | Exact admin-assigned name (after NFKC normalization). |
 | `limit` (≤100), `offset` | Paging. `next_offset` is null on the last page. |
@@ -63,30 +63,54 @@ Each result contains:
 ```json
 {"citation": {"recording_id": "rec_…", "segment_id": 12, "start_ms": 1600, "end_ms": 3400,
               "ref": "agentch:rec_…/segments/12@1600-3400ms"},
- "spoken_at": "2026-11-30T01:00:01.600Z", "time_basis": "device_recorded_at",
+ "spoken_at": "2026-11-30T01:00:01.400Z", "time_basis": "device_recorded_at", "time_precision": "chunk",
+ "spoken_within": {"start": "2026-11-30T01:00:01.400Z", "end": "2026-11-30T01:00:03.600Z"},
  "speaker": {"label": "A", "display_name": null, "status": "labeled"},
  "snippet": "明日までに見積書を送ります。", "snippet_truncated": false}
 ```
 
-`time_basis` is `device_recorded_at` when the client timestamp was trusted and `server_received_at` otherwise. Offsets are milliseconds on the original recording timeline, before silence was removed.
+- Citation offsets (`start_ms`, `end_ms`, `ref`) are milliseconds on the original recording timeline, before silence was removed. They do not depend on the recording time and do not change.
+- `time_basis` is `device_recorded_at` when the source timestamp was trusted and `unknown` otherwise. Before schema 4 the second value was `server_received_at` and `spoken_at` then held a receive-time-based value; that is no longer reported.
+- Absolute speech time is known only to the precision of the transcription chunk (`time_precision: "chunk"`). `spoken_within` is that chunk's window, and `spoken_at` equals its start. Neither is a timestamp of the individual utterance. With unknown recording time, `spoken_at` and both `spoken_within` values are null.
 
 ### Other read endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/recordings?from_date&to_date&limit&offset` | Lists recording metadata, including retention state and provenance. |
+| `GET /v1/recordings?from_date&to_date&limit&offset` | Lists recording metadata, including recording time, retention state and provenance. A date filter applies to the trusted source start and excludes recordings with unknown recording time. Without a date filter, unknown-time items follow source-dated items; their order uses receipt time only within the unknown group. |
 | `GET /v1/recordings/{recording_id}` | Returns metadata plus `speakers` (labels and admin names). |
 | `GET /v1/recordings/{recording_id}/segments?limit&offset` | Returns the full transcript in time order. |
 | `GET /v1/tasks?review_state&commitment&recording_id&completion&limit&offset` | Lists task candidates. `completion` is `open` or `completed`; when it is omitted, both are listed. |
+
+A recording contains these time fields (other fields omitted):
+
+```json
+{"occurred_at": "2026-11-30T01:00:00.000Z", "time_basis": "device_recorded_at",
+ "received_at": "2026-12-01T03:00:00.000Z",
+ "recording_time": {"source_start": "2026-11-30T01:00:00.000Z", "source_end": "2026-11-30T01:00:09.000Z",
+                    "source_end_basis": "source_start_plus_measured_duration", "source_utc_offset": "+09:00",
+                    "trust": "trusted", "basis": "client_recorded_at",
+                    "received_at": "2026-12-01T03:00:00.000Z", "measured_duration_ms": 9000},
+ "audio_retention": {"expires_at": "2026-12-10T01:00:00.000Z", "basis": "source_start",
+                     "purged_at": null, "purged": false}}
+```
+
+- `recording_time.source_start` is the trusted source recording time. It is null when the time is unknown (`trust: "unknown"`). The receive time is never used in its place and appears only in `received_at`.
+- `source_end` is set only when the start is trusted and the duration has been measured from the decoded audio by the worker (`source_end_basis: "source_start_plus_measured_duration"`). It is null before transcription and for unknown time. No intake path supplies an explicit end time yet, and an end is never inferred from a filename or the receive time.
+- `source_utc_offset` is the UTC offset written in the trusted source timestamp, such as `+09:00`. It is not an IANA time zone, and it is null when the time is unknown.
+- `basis` repeats the intake decision (`client_recorded_at`, `not_provided`, `unparseable_or_missing_utc_offset`, `in_future` or `implausibly_old`). `measured_duration_ms` equals the existing `duration_ms`.
+- `occurred_at` is kept for compatibility and equals `source_start`. Before schema 4 it held the receive time for unknown-time recordings; it is now null for them.
+- `audio_retention.basis` states the anchor of `expires_at`. `source_start` means the trusted source start was used. `server_received_at_fallback` means the recording time was unknown (or later than the receipt), so the receive time was used. Deadlines are fixed at intake and are not recalculated from `source_end`, so no existing deadline moves later and audio is never purged earlier than before.
 
 A task candidate contains:
 
 ```json
 {"task_id": 3, "text": "明日までに見積書を送ります。", "kind": "commitment", "commitment": "explicit",
  "owner": {"label": "A", "display_name": null, "status": "labeled"},
- "due": {"text": "明日", "date": "2026-12-01", "basis": "relative_to_recording_time"},
+ "due": {"text": "明日", "date": "2026-12-01", "basis": "relative_to_recording_time", "reference": "chunk_local_date"},
  "source": {"recording_id": "rec_…", "segment_id": 12, "start_ms": 1600, "end_ms": 3400, "ref": "…",
-            "spoken_at": "…", "time_basis": "device_recorded_at"},
+            "spoken_at": "…", "time_basis": "device_recorded_at", "time_precision": "chunk",
+            "spoken_within": {"start": "…", "end": "…"}},
  "review": {"state": "pending", "note": null, "reviewed_at": null},
  "completion": {"status": "open", "completed_at": null, "note": null}}
 ```
@@ -94,14 +118,15 @@ A task candidate contains:
 - `kind`: `commitment`, `request` or `deadline`.
 - `commitment`: `explicit` only for an unhedged, non-question commitment whose subject is not a third party. Every other candidate is `uncertain`.
 - `owner`: the speaker label of a first-person commitment. It is null for requests, third-party subjects, questions, group commitments ("we'll") and unknown speakers.
-- `due.basis`: `explicit_date` (ISO date), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved only when that time is trusted; otherwise `date` is null and only `text` is kept.
+- `due.basis`: `explicit_date` (ISO date), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved from the local date (`AGENTCH_TIMEZONE`) of the chunk that contains the source segment. They are resolved only when the recording time is trusted and the whole chunk lies within one local day; otherwise `date` and `basis` are null and only `text` is kept.
+- `due.reference` explains how such a date was anchored. `chunk_local_date` means it was resolved from the chunk's local date. `unknown_recording_time` and `chunk_spans_local_midnight` mean it was not resolved. `legacy_recording_start_date` marks a date extracted before schema 4 from the recording start date and not yet rechecked (see `agentch recheck-due-dates` in [operations.md](operations.md)). The value is null for explicit ISO dates and when there is no date-dependent expression.
 - `completion.status`: `open` or `completed`. Only an admin can set it, and only for accepted tasks (see the admin API). A completed task keeps its review state, due date and `source` citation.
 
 ### Follow-up queue
 
 `GET /v1/follow-ups?due_within_days&overdue_days&cursor&limit` (MCP tool `list_follow_ups`) returns the urgent subset of task candidates. It is read-only: it does not record what a client has already seen, does not send notifications and does not need a scheduler.
 
-- A task is included only when all of these hold: `commitment` is `explicit`, `review.state` is `pending` or `accepted` (never `dismissed`), `completion.status` is `open`, and `due.date` is set with `due.basis` of `explicit_date` or `relative_to_recording_time`. `month_day_year_inferred` is excluded because its year is a guess.
+- A task is included only when all of these hold: `commitment` is `explicit`, `review.state` is `pending` or `accepted` (never `dismissed`), `completion.status` is `open`, and `due.date` is set with `due.basis` of `explicit_date` or `relative_to_recording_time`. `month_day_year_inferred` is excluded because its year is a guess. A `relative_to_recording_time` date is included only when `due.reference` is `chunk_local_date`, so legacy dates wait for `agentch recheck-due-dates`.
 - "Today" is the current time from the server clock, converted to `AGENTCH_TIMEZONE`. The window is `today - overdue_days` to `today + due_within_days`, both inclusive. Both default to 7 and are capped at 30, so an old overdue task leaves the queue instead of repeating forever.
 - Items are ordered by `due.date`, then `task_id`. `next_cursor` is an opaque value for the next page and is null on the last page. `limit` defaults to 20 (max 100).
 - The cursor carries the local date of the first page. Later pages reuse that date for `today`, `window`, `urgency` and `days_until_due`, so a walk that crosses midnight in `AGENTCH_TIMEZONE` neither skips nor repeats items because the window moved. Pass the same `due_within_days` and `overdue_days` on every page. A cursor is accepted on the day it was issued and on the next local day. An older cursor returns 410 Gone (`cursor_expired`: the cursor is too old; request the first page again). A malformed cursor, including the two-part format used before this change, returns 422 (`invalid_cursor`).

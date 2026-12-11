@@ -70,7 +70,7 @@ An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while it
 
 ## Design decisions
 
-- **Recording time trust.** A client `recorded_at` is used only when it has an explicit UTC offset, is not more than 5 minutes in the future and is not earlier than 2015. Otherwise the receive time is used, and the reason is stored in `recorded_at_basis`. Retention is anchored at `min(occurred_at, received_at)`.
+- **Recording time trust.** A client `recorded_at` is used only when it has an explicit UTC offset, is not more than 5 minutes in the future and is not earlier than 2015. Otherwise the source time is unknown, with the reason in `recorded_at_basis`. The receipt clock may be retained internally for sorting and retention only; it is never exposed as source time or used in date filters. Trusted start plus measured duration yields a derived end. Retention remains anchored at the earlier of trusted start and receipt until a separate end-based policy migration is verified.
 - **Already-expired uploads are rejected** (HTTP 422 `recording_already_expired`) rather than stored past the policy.
 - **Dedupe.** An `Idempotency-Key` match wins, and reusing the key for different bytes returns 409 Conflict. Without a key, byte-identical audio returns the existing recording.
 - **Search uses `LIKE` on normalized text.** Token-based full-text search misses one- and two-character Japanese terms, so v0.1 scans with escaped `LIKE`. This is linear in the number of segments. A planned optimization is a SQLite FTS5 `trigram` index for terms of 3 or more characters, to be added once real archive sizes are measured.
