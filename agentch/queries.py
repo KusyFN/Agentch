@@ -10,7 +10,10 @@ from agentch.textutil import escape_like
 _SEGMENT_SELECT = """
 SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label, s.text,
        c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
-       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name
+       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name,
+       sp.speaker_id AS speaker_id, sp.is_self AS speaker_is_self,
+       (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = s.recording_id AND x.is_self = 1)
+           AS self_label
 FROM segments AS s
 JOIN recordings AS r ON r.id = s.recording_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
@@ -31,12 +34,18 @@ SELECT t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
        t.completed_at_ms, t.completion_note, t.due_date_reference,
        s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
-       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name
+       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name,
+       sp.speaker_id AS owner_speaker_id, sp.is_self AS owner_is_self,
+       s.speaker_label AS source_speaker_label, ssp.display_name AS source_speaker_display_name,
+       ssp.speaker_id AS source_speaker_id, ssp.is_self AS source_speaker_is_self,
+       (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = t.recording_id AND x.is_self = 1)
+           AS self_label
 FROM task_candidates AS t
 JOIN segments AS s ON s.id = t.segment_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
 JOIN recordings AS r ON r.id = t.recording_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.label = t.owner_label
+LEFT JOIN recording_speakers AS ssp ON ssp.recording_id = s.recording_id AND ssp.label = s.speaker_label
 """
 
 SPEAKER_UNKNOWN = "unknown"
@@ -119,8 +128,19 @@ def get_recording(conn: sqlite3.Connection, recording_id: str) -> sqlite3.Row | 
 
 def list_speakers(conn: sqlite3.Connection, recording_id: str) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT label, display_name FROM recording_speakers WHERE recording_id = ? ORDER BY label", (recording_id,)
+        "SELECT label, display_name, speaker_id, is_self FROM recording_speakers WHERE recording_id = ? ORDER BY label",
+        (recording_id,),
     ).fetchall()
+
+
+def get_speaker(conn: sqlite3.Connection, recording_id: str, label: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """SELECT label, display_name, speaker_id, is_self,
+                  (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = sp.recording_id AND x.is_self = 1)
+                      AS self_label
+           FROM recording_speakers AS sp WHERE recording_id = ? AND label = ?""",
+        (recording_id, label),
+    ).fetchone()
 
 
 def list_segments(conn: sqlite3.Connection, recording_id: str, *, limit: int, offset: int) -> list[sqlite3.Row]:

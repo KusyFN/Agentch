@@ -30,7 +30,9 @@ def test_three_character_japanese_term_returns_cited_snippet(harness: Harness, a
     assert result["citation"]["start_ms"] >= 0
     assert result["citation"]["ref"].startswith(f"agentch:{archive['nov30']}/segments/")
     assert result["spoken_at"].startswith("2026-11-30T01:")
-    assert result["speaker"] == {"label": None, "display_name": None, "status": "unknown"}
+    assert result["speaker"] == {
+        "label": None, "display_name": None, "status": "unknown", "speaker_id": None, "relation_to_owner": "unknown",
+    }
     assert "url" not in str(result).lower()
 
 

@@ -76,11 +76,55 @@ def retention_basis(row: sqlite3.Row) -> str:
     return "server_received_at_fallback"
 
 
-def speaker_view(label: str | None, display_name: str | None) -> dict[str, Any]:
-    """display_name is set only by an admin; null means unnamed. Names are never inferred."""
+RELATION_SELF = "self"
+RELATION_OTHER = "other"
+RELATION_UNKNOWN = "unknown"
+
+
+def speaker_relation(label: str | None, is_self: int | None, self_label: str | None) -> str:
+    """How a speaker slot relates to the recording owner, from the explicit admin marker only.
+
+    'self': the admin marked this slot as the owner. 'other': the admin marked a different
+    slot in the same recording, and only one slot can be self. 'unknown': no label, or no
+    slot in this recording is marked. First-person wording, names and labels never imply self.
+    """
+    if label is None or is_self is None:
+        return RELATION_UNKNOWN
+    if is_self:
+        return RELATION_SELF
+    if self_label is not None:
+        return RELATION_OTHER
+    return RELATION_UNKNOWN
+
+
+def speaker_view(
+    label: str | None,
+    display_name: str | None,
+    speaker_id: str | None = None,
+    relation: str = RELATION_UNKNOWN,
+) -> dict[str, Any]:
+    """display_name is set only by an admin; null means unnamed. Names are never inferred.
+
+    speaker_id is the stable opaque id of the recording-local slot; it survives renames and
+    resets and is never shared between recordings. relation_to_owner is self/other/unknown.
+    """
     if label is None:
-        return {"label": None, "display_name": None, "status": "unknown"}
-    return {"label": label, "display_name": display_name, "status": "labeled"}
+        return {
+            "label": None, "display_name": None, "status": "unknown",
+            "speaker_id": None, "relation_to_owner": RELATION_UNKNOWN,
+        }
+    return {
+        "label": label, "display_name": display_name, "status": "labeled",
+        "speaker_id": speaker_id, "relation_to_owner": relation,
+    }
+
+
+def speaker_row_view(row: sqlite3.Row, self_label: str | None) -> dict[str, Any]:
+    """A recording_speakers row (label, display_name, speaker_id, is_self)."""
+    return speaker_view(
+        row["label"], row["display_name"], row["speaker_id"],
+        speaker_relation(row["label"], row["is_self"], self_label),
+    )
 
 
 def citation_view(recording_id: str, segment_id: int, start_ms: int, end_ms: int) -> dict[str, Any]:
@@ -97,7 +141,10 @@ def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, 
     view: dict[str, Any] = {
         "citation": citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
         **speech_time_view(row),
-        "speaker": speaker_view(row["speaker_label"], row["speaker_display_name"]),
+        "speaker": speaker_view(
+            row["speaker_label"], row["speaker_display_name"], row["speaker_id"],
+            speaker_relation(row["speaker_label"], row["speaker_is_self"], row["self_label"]),
+        ),
     }
     if terms is None:
         view["text"] = row["text"]
@@ -141,20 +188,35 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
         },
     }
     if speakers is not None:
-        view["speakers"] = [speaker_view(s["label"], s["display_name"]) for s in speakers]
+        self_label = next((s["label"] for s in speakers if s["is_self"]), None)
+        view["speakers"] = [speaker_row_view(s, self_label) for s in speakers]
+        # The admin-marked owner slot of this recording, or null when none is marked.
+        view["self_speaker"] = next(
+            (speaker_row_view(s, self_label) for s in speakers if s["is_self"]), None
+        )
     return view
 
 
 def task_view(row: sqlite3.Row) -> dict[str, Any]:
     owner = None
+    owner_relation = RELATION_UNKNOWN
     if row["owner_label"] is not None:
-        owner = speaker_view(row["owner_label"], row["owner_display_name"])
+        owner_relation = speaker_relation(row["owner_label"], row["owner_is_self"], row["self_label"])
+        owner = speaker_view(row["owner_label"], row["owner_display_name"], row["owner_speaker_id"], owner_relation)
     return {
         "task_id": row["id"],
         "text": row["text"],
         "kind": row["kind"],
         "commitment": row["commitment"],
         "owner": owner,
+        # self only when the owner slot is admin-marked as the recording owner. A null owner
+        # (requests, third parties, unknown speaker) is always 'unknown', never self.
+        "owner_relation": owner_relation,
+        # Who spoke the source segment, which may differ from the owner (e.g. a request).
+        "source_speaker": speaker_view(
+            row["source_speaker_label"], row["source_speaker_display_name"], row["source_speaker_id"],
+            speaker_relation(row["source_speaker_label"], row["source_speaker_is_self"], row["self_label"]),
+        ),
         "due": {
             "text": row["due_text"],
             "date": row["due_date"],

@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -36,6 +36,19 @@ _MIGRATION_2_TO_3 = (
 # `agentch recheck-due-dates` command re-derives them per chunk (see docs/operations.md).
 _MIGRATION_3_TO_4 = (
     "ALTER TABLE task_candidates ADD COLUMN due_date_reference TEXT",
+)
+
+# Version 4 -> 5 gives every recording-local speaker slot a stable opaque id and an
+# operator-set "this is the recording owner (self)" marker. Existing slots get a fresh
+# random id and is_self = 0, so no existing speaker becomes self. Labels, names, segment
+# assignments and task owner labels are not touched.
+_MIGRATION_4_TO_5 = (
+    "ALTER TABLE recording_speakers ADD COLUMN speaker_id TEXT",
+    "ALTER TABLE recording_speakers ADD COLUMN is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1))",
+)
+# Also run on every start, so a slot can never be left without an id.
+_BACKFILL_SPEAKER_IDS = (
+    "UPDATE recording_speakers SET speaker_id = 'spk_' || lower(hex(randomblob(16))) WHERE speaker_id IS NULL"
 )
 
 SCHEMA = """
@@ -152,9 +165,18 @@ CREATE TABLE IF NOT EXISTS recording_speakers (
     display_name TEXT,
     display_name_norm TEXT,
     name_updated_at_ms INTEGER,
+    -- Stable opaque id ('spk_' + 32 hex) of this recording-local slot. Independent of
+    -- display_name and never shared across recordings; it is not a cross-recording identity
+    -- and is not derived from audio (no voiceprint). Always set; see _BACKFILL_SPEAKER_IDS.
+    speaker_id TEXT,
+    -- 1 only when an admin explicitly marked this slot as the recording owner. At most one
+    -- per recording. Never inferred from first-person text, names or audio.
+    is_self INTEGER NOT NULL DEFAULT 0 CHECK (is_self IN (0, 1)),
     PRIMARY KEY (recording_id, label)
 );
 CREATE INDEX IF NOT EXISTS recording_speakers_name ON recording_speakers(display_name_norm);
+CREATE UNIQUE INDEX IF NOT EXISTS recording_speakers_speaker_id ON recording_speakers(speaker_id);
+CREATE UNIQUE INDEX IF NOT EXISTS recording_speakers_one_self ON recording_speakers(recording_id) WHERE is_self = 1;
 
 CREATE TABLE IF NOT EXISTS usage_events (
     id INTEGER PRIMARY KEY,
@@ -227,13 +249,14 @@ def init_db(db_path: Path) -> None:
                     f"database schema version {row['version']} is not supported by this build "
                     f"(expected {SCHEMA_VERSION}); no migration exists yet"
                 )
+            conn.execute(_BACKFILL_SPEAKER_IDS)
     finally:
         conn.close()
     os.chmod(db_path, 0o600)
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1, -2 or -3 database in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -4 database in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -260,6 +283,12 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                 for statement in _MIGRATION_3_TO_4:
                     conn.execute(statement)
             version = 4
+        if version == 4:
+            if _table_exists(conn, "recording_speakers"):
+                for statement in _MIGRATION_4_TO_5:
+                    conn.execute(statement)
+                conn.execute(_BACKFILL_SPEAKER_IDS)
+            version = 5
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

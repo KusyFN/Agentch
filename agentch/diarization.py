@@ -9,6 +9,7 @@ first appearance within one recording.
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -16,6 +17,12 @@ from typing import Protocol
 from agentch.audio import PcmAudio
 
 MAX_SPEAKER_LABELS = 26
+SPEAKER_ID_PATTERN = r"^spk_[0-9a-f]{32}$"
+
+
+def new_speaker_id() -> str:
+    """Random opaque id for one recording-local speaker slot. Carries no audio or name data."""
+    return "spk_" + secrets.token_hex(16)
 
 
 @dataclass(frozen=True)

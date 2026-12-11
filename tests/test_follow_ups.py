@@ -78,7 +78,10 @@ def test_only_explicit_live_tasks_with_trusted_due_dates_inside_the_window(harne
         ("overdue", -3), ("due_today", 0), ("due_today", 0), ("upcoming", 4),
     ]
     extracted = body["follow_ups"][1]
-    assert extracted["owner"] == {"label": "A", "display_name": None, "status": "labeled"}
+    assert {k: extracted["owner"][k] for k in ("label", "display_name", "status")} == {
+        "label": "A", "display_name": None, "status": "labeled",
+    }
+    assert extracted["owner_relation"] == "unknown"
     assert extracted["source"]["segment_id"] > 0 and extracted["source"]["recording_id"].startswith("rec_")
     assert extracted["change_key"] == f"task-{seeded['extracted']}:2026-12-01:pending"
     assert body["next_cursor"] is None
