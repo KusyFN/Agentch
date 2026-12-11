@@ -155,15 +155,74 @@ def review_task(
     conn: sqlite3.Connection = Depends(get_connection),
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
+    """Changes the review state. A completed task must be reopened before it leaves 'accepted',
+    so a dismissed or pending task is never also marked completed."""
     note = clean_text(body.note) if body.note else None
     with transaction(conn):
-        cursor = conn.execute(
+        task = _task_completion_row(conn, task_id)
+        if task["completed_at_ms"] is not None and body.review_state != "accepted":
+            raise api_error(
+                409, "task_completed", "The task is completed; reopen it (DELETE .../completion) before changing review."
+            )
+        conn.execute(
             "UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ? WHERE id = ?",
             (body.review_state, note or None, to_ms(clock()), task_id),
         )
-    if cursor.rowcount == 0:
-        raise api_error(404, "task_not_found", "No task candidate with this id.")
     return task_view(queries.get_task(conn, task_id))
+
+
+class TaskCompletionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.put("/tasks/{task_id}/completion")
+def complete_task(
+    body: TaskCompletionUpdate,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Marks an accepted task as completed so it leaves the follow-up queue.
+
+    Only accepted tasks can be completed: a pending candidate has not been confirmed
+    as real work. Repeating the call keeps the first completed_at and updates only the
+    note. The row, its review state and its source citation are kept unchanged.
+    """
+    note = clean_text(body.note) if body.note else None
+    with transaction(conn):
+        task = _task_completion_row(conn, task_id)
+        if task["review_state"] != "accepted":
+            raise api_error(409, "task_not_accepted", "Only accepted tasks can be completed; accept the task first.")
+        conn.execute(
+            """UPDATE task_candidates SET completed_at_ms = COALESCE(completed_at_ms, ?), completion_note = ?
+               WHERE id = ?""",
+            (to_ms(clock()), note or None, task_id),
+        )
+    return task_view(queries.get_task(conn, task_id))
+
+
+@router.delete("/tasks/{task_id}/completion")
+def reopen_task(
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Reverses completion. Reopening an open task is a no-op that still returns the task."""
+    with transaction(conn):
+        _task_completion_row(conn, task_id)
+        conn.execute(
+            "UPDATE task_candidates SET completed_at_ms = NULL, completion_note = NULL WHERE id = ?", (task_id,)
+        )
+    return task_view(queries.get_task(conn, task_id))
+
+
+def _task_completion_row(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT review_state, completed_at_ms FROM task_candidates WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None:
+        raise api_error(404, "task_not_found", "No task candidate with this id.")
+    return row
 
 
 @router.get("/jobs")

@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -21,6 +21,13 @@ SCHEMA_VERSION = 2
 _MIGRATION_1_TO_2 = (
     "ALTER TABLE jobs ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE jobs ADD COLUMN inflight_chunk_id INTEGER",
+)
+
+# Version 2 -> 3 adds operator-recorded completion to task candidates. Existing
+# rows get NULL (open), so every task keeps its review state, citation and due date.
+_MIGRATION_2_TO_3 = (
+    "ALTER TABLE task_candidates ADD COLUMN completed_at_ms INTEGER",
+    "ALTER TABLE task_candidates ADD COLUMN completion_note TEXT",
 )
 
 SCHEMA = """
@@ -170,7 +177,11 @@ CREATE TABLE IF NOT EXISTS task_candidates (
     review_state TEXT NOT NULL DEFAULT 'pending' CHECK (review_state IN ('pending', 'accepted', 'dismissed')),
     review_note TEXT,
     reviewed_at_ms INTEGER,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    -- Set only by an admin, and only while review_state = 'accepted'. NULL means open.
+    -- Clearing it reopens the task; completion never deletes the row or its citation.
+    completed_at_ms INTEGER,
+    completion_note TEXT
 );
 CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
 """
@@ -210,16 +221,34 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 database in place. Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone() is None:
+    """Upgrades a version-1 or -2 database in place, one version step at a time, in one transaction.
+
+    Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
+    A table that does not exist yet is skipped; SCHEMA then creates it with the
+    current columns.
+    """
+    if not _table_exists(conn, "schema_meta"):
         return
     with transaction(conn):
         row = conn.execute("SELECT version FROM schema_meta").fetchone()
-        if row is None or row["version"] != 1:
+        if row is None:
             return
-        for statement in _MIGRATION_1_TO_2:
-            conn.execute(statement)
-        conn.execute("UPDATE schema_meta SET version = 2")
+        version = row["version"]
+        if version == 1:
+            for statement in _MIGRATION_1_TO_2:
+                conn.execute(statement)
+            version = 2
+        if version == 2:
+            if _table_exists(conn, "task_candidates"):
+                for statement in _MIGRATION_2_TO_3:
+                    conn.execute(statement)
+            version = 3
+        if version != row["version"]:
+            conn.execute("UPDATE schema_meta SET version = ?", (version,))
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
 
 
 @contextmanager
