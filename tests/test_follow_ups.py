@@ -123,6 +123,97 @@ def test_change_key_changes_only_on_review_change_and_dismissal_removes(harness:
     assert seeded["overdue_3"] not in {i["task_id"] for i in _follow_ups(harness)["follow_ups"]}
 
 
+def test_cursor_walk_across_local_midnight_keeps_the_first_page_window(harness: Harness, seeded: dict) -> None:
+    first = _follow_ups(harness, limit=2)
+    # 13 hours later it is 2026-12-02 01:00 in Tokyo; the second page still uses 2026-12-01.
+    harness.clock.advance(hours=13)
+    second = _follow_ups(harness, limit=2, cursor=first["next_cursor"])
+
+    assert (second["today"], second["window"]) == (first["today"], first["window"])
+    assert [(i["task_id"], i["urgency"], i["days_until_due"]) for i in second["follow_ups"]] == [
+        (seeded["same_day_later_id"], "due_today", 0), (seeded["upcoming_accepted"], "upcoming", 4),
+    ]
+    assert second["next_cursor"] is None
+    # A fresh first page uses the new local date.
+    assert _follow_ups(harness)["today"] == "2026-12-02"
+
+
+def test_stale_forged_and_old_format_cursors_are_rejected(harness: Harness, seeded: dict) -> None:
+    cursor = _follow_ups(harness, limit=1)["next_cursor"]
+    harness.clock.advance(days=2)
+    expired = harness.get("/v1/follow-ups", cursor=cursor)
+    assert (expired.status_code, expired.json()["detail"]["code"]) == (410, "cursor_expired")
+
+    future = harness.get("/v1/follow-ups", cursor=f"2027-01-01~2026-12-01~{seeded['extracted']}")
+    assert (future.status_code, future.json()["detail"]["code"]) == (410, "cursor_expired")
+    for malformed in (f"2026-12-01~{seeded['extracted']}", "2026-13-40~2026-12-01~1", "2026-12-03~2026-02-30~1"):
+        response = harness.get("/v1/follow-ups", cursor=malformed)
+        assert (response.status_code, response.json()["detail"]["code"]) == (422, "invalid_cursor")
+
+
+def _admin(harness: Harness, method: str, path: str, **kwargs: object):
+    return harness.client.request(method, path, headers=harness.auth("admin"), **kwargs)
+
+
+def test_completing_an_accepted_task_removes_it_from_follow_ups_and_reopening_restores_it(
+    harness: Harness, seeded: dict
+) -> None:
+    task_id = seeded["upcoming_accepted"]
+    path = f"/v1/admin/tasks/{task_id}/completion"
+    before = next(i for i in _follow_ups(harness)["follow_ups"] if i["task_id"] == task_id)
+    assert before["completion"] == {"status": "open", "completed_at": None, "note": None}
+
+    done = _admin(harness, "PUT", path, json={"note": "送付済み"})
+    assert done.status_code == 200, done.text
+    assert done.json()["completion"] == {"status": "completed", "completed_at": "2026-12-01T03:00:00.000Z",
+                                         "note": "送付済み"}
+    assert done.json()["source"] == before["source"] and done.json()["review"] == before["review"]
+    assert task_id not in {i["task_id"] for i in _follow_ups(harness)["follow_ups"]}
+
+    # Repeating keeps the first completion time.
+    harness.clock.advance(hours=1)
+    again = _admin(harness, "PUT", path, json={})
+    assert again.json()["completion"]["completed_at"] == "2026-12-01T03:00:00.000Z"
+
+    completed = harness.get("/v1/tasks", completion="completed").json()["tasks"]
+    assert [t["task_id"] for t in completed] == [task_id]
+    assert task_id not in {t["task_id"] for t in harness.get("/v1/tasks", completion="open").json()["tasks"]}
+    assert harness.get("/v1/tasks", completion="done").status_code == 422
+
+    reopened = _admin(harness, "DELETE", path)
+    assert reopened.status_code == 200
+    assert reopened.json()["completion"] == {"status": "open", "completed_at": None, "note": None}
+    after = next(i for i in _follow_ups(harness)["follow_ups"] if i["task_id"] == task_id)
+    assert after["change_key"] == before["change_key"]
+
+
+def test_only_accepted_tasks_can_be_completed_and_completed_tasks_keep_accepted(
+    harness: Harness, seeded: dict
+) -> None:
+    for name in ("extracted", "dismissed"):  # pending and dismissed
+        response = _admin(harness, "PUT", f"/v1/admin/tasks/{seeded[name]}/completion", json={})
+        assert (response.status_code, response.json()["detail"]["code"]) == (409, "task_not_accepted")
+    missing = _admin(harness, "PUT", "/v1/admin/tasks/999999/completion", json={})
+    assert (missing.status_code, missing.json()["detail"]["code"]) == (404, "task_not_found")
+    assert _admin(harness, "DELETE", "/v1/admin/tasks/999999/completion").status_code == 404
+    assert _admin(harness, "PUT", f"/v1/admin/tasks/{seeded['upcoming_accepted']}/completion",
+                  json={"extra": 1}).status_code == 422
+
+    task_path = f"/v1/admin/tasks/{seeded['upcoming_accepted']}"
+    assert _admin(harness, "PUT", f"{task_path}/completion", json={}).status_code == 200
+    blocked = _admin(harness, "PATCH", task_path, json={"review_state": "dismissed"})
+    assert (blocked.status_code, blocked.json()["detail"]["code"]) == (409, "task_completed")
+    assert harness.get("/v1/tasks", completion="completed").json()["tasks"][0]["review"]["state"] == "accepted"
+
+
+def test_completion_endpoints_require_admin_scope(harness: Harness, seeded: dict) -> None:
+    path = f"/v1/admin/tasks/{seeded['upcoming_accepted']}/completion"
+    for scope in ("read", "ingest"):
+        assert harness.client.put(path, headers=harness.auth(scope), json={}).status_code == 403
+        assert harness.client.delete(path, headers=harness.auth(scope)).status_code == 403
+    assert harness.client.put(path, json={}).status_code == 401
+
+
 def test_follow_ups_require_read_scope_and_reject_writes(harness: Harness, seeded: dict) -> None:
     assert harness.client.get("/v1/follow-ups").status_code == 401
     assert harness.get("/v1/follow-ups", scope="ingest").status_code == 403

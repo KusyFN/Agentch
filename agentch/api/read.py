@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
 
@@ -120,17 +121,34 @@ def list_segments(
     }
 
 
-_FOLLOW_UP_CURSOR = re.compile(r"^(\d{4}-\d{2}-\d{2})~(\d{1,18})$")
+_FOLLOW_UP_CURSOR = re.compile(r"^(\d{4}-\d{2}-\d{2})~(\d{4}-\d{2}-\d{2})~(\d{1,18})$")
+# A cursor stays valid for the local day it was issued and the next one, so a page
+# fetched just after midnight continues the first page's window instead of failing.
+_FOLLOW_UP_CURSOR_MAX_AGE_DAYS = 1
 
 
-def _parse_follow_up_cursor(cursor: str | None) -> tuple[str, int] | None:
-    """Cursor is '<due_date>~<task_id>' of the last item returned; opaque to clients."""
+@dataclass(frozen=True)
+class _FollowUpCursor:
+    today: date  # local date the first page was computed for; later pages reuse it
+    after: tuple[str, int]  # (due_date, task_id) of the last item returned
+
+
+def _parse_follow_up_cursor(cursor: str | None, actual_today: date) -> _FollowUpCursor | None:
+    """Cursor is '<window_today>~<due_date>~<task_id>'; opaque to clients."""
     if cursor is None:
         return None
     match = _FOLLOW_UP_CURSOR.match(cursor)
-    if match is None:
-        raise api_error(422, "invalid_cursor", "cursor must be a next_cursor value returned by this endpoint")
-    return match.group(1), int(match.group(2))
+    try:
+        if match is None:
+            raise ValueError("cursor does not match the expected format")
+        window_today = date.fromisoformat(match.group(1))
+        date.fromisoformat(match.group(2))
+    except ValueError:
+        raise api_error(422, "invalid_cursor", "cursor must be a next_cursor value returned by this endpoint") from None
+    age_days = (actual_today - window_today).days
+    if not 0 <= age_days <= _FOLLOW_UP_CURSOR_MAX_AGE_DAYS:
+        raise api_error(410, "cursor_expired", "cursor is from an earlier day; request the first page again")
+    return _FollowUpCursor(today=window_today, after=(match.group(2), int(match.group(3))))
 
 
 @router.get("/v1/follow-ups")
@@ -143,17 +161,23 @@ def list_follow_ups(
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
-    """Urgent follow-up queue for polling agents. Read-only: it never records what was delivered."""
-    after = _parse_follow_up_cursor(cursor)
-    today = clock().astimezone(settings.tz).date()
+    """Urgent follow-up queue for polling agents. Read-only: it never records what was delivered.
+
+    Later pages reuse the local date of the first page (carried in the cursor), so a
+    walk that crosses midnight keeps one window, urgency and days_until_due basis.
+    """
+    actual_today = clock().astimezone(settings.tz).date()
+    parsed = _parse_follow_up_cursor(cursor, actual_today)
+    today = parsed.today if parsed is not None else actual_today
     earliest = today - timedelta(days=overdue_days)
     latest = today + timedelta(days=due_within_days)
     rows = queries.list_follow_ups(
-        conn, earliest_due=earliest.isoformat(), latest_due=latest.isoformat(), after=after, limit=limit + 1
+        conn, earliest_due=earliest.isoformat(), latest_due=latest.isoformat(),
+        after=parsed.after if parsed is not None else None, limit=limit + 1,
     )
     has_more = len(rows) > limit
     rows = rows[:limit]
-    next_cursor = f"{rows[-1]['due_date']}~{rows[-1]['id']}" if has_more else None
+    next_cursor = f"{today.isoformat()}~{rows[-1]['due_date']}~{rows[-1]['id']}" if has_more else None
     return {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "today": today.isoformat(),
@@ -169,13 +193,14 @@ def list_tasks(
     review_state: Literal["pending", "accepted", "dismissed"] | None = None,
     commitment: Literal["explicit", "uncertain"] | None = None,
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
+    completion: Literal["open", "completed"] | None = None,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
     rows = queries.list_tasks(
         conn, review_state=review_state, commitment=commitment, recording_id=recording_id,
-        limit=limit + 1, offset=offset,
+        completion=completion, limit=limit + 1, offset=offset,
     )
     rows, next_offset = _page(rows, limit, offset)
     return {

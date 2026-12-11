@@ -102,6 +102,12 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
             "note": row["review_note"],
             "reviewed_at": iso_from_ms(row["reviewed_at_ms"]),
         },
+        # Recorded only by an admin; 'completed' tasks leave the follow-up queue.
+        "completion": {
+            "status": "completed" if row["completed_at_ms"] is not None else "open",
+            "completed_at": iso_from_ms(row["completed_at_ms"]),
+            "note": row["completion_note"],
+        },
     }
 
 

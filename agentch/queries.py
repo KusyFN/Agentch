@@ -27,6 +27,7 @@ FROM recordings AS r
 _TASK_SELECT = """
 SELECT t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
+       t.completed_at_ms, t.completion_note,
        s.start_ms, s.end_ms, r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name
 FROM task_candidates AS t
 JOIN segments AS s ON s.id = t.segment_id
@@ -35,6 +36,8 @@ LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.la
 """
 
 SPEAKER_UNKNOWN = "unknown"
+COMPLETION_OPEN = "open"
+COMPLETION_COMPLETED = "completed"
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,7 @@ def list_tasks(
     review_state: str | None,
     commitment: str | None,
     recording_id: str | None,
+    completion: str | None,  # 'open', 'completed' or None for both
     limit: int,
     offset: int,
 ) -> list[sqlite3.Row]:
@@ -130,6 +134,10 @@ def list_tasks(
         if value is not None:
             clauses.append(f"{column} = ?")
             params.append(value)
+    if completion == COMPLETION_OPEN:
+        clauses.append("t.completed_at_ms IS NULL")
+    elif completion == COMPLETION_COMPLETED:
+        clauses.append("t.completed_at_ms IS NOT NULL")
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
         f"{_TASK_SELECT} WHERE {where} ORDER BY r.occurred_at_ms DESC, s.start_ms, t.id LIMIT ? OFFSET ?",
@@ -150,14 +158,16 @@ def list_follow_ups(
     after: tuple[str, int] | None,
     limit: int,
 ) -> list[sqlite3.Row]:
-    """Explicit, non-dismissed commitments with a trusted due date in [earliest_due, latest_due].
+    """Explicit, non-dismissed, open commitments with a trusted due date in [earliest_due, latest_due].
 
     Dates are ISO YYYY-MM-DD strings, so text comparison is calendar order. Ordered by
     (due_date, id) with keyset pagination so the order stays stable while rows are added.
+    Completed tasks are excluded; reopening one makes it eligible again.
     """
     clauses = [
         "t.commitment = 'explicit'",
         "t.review_state IN ('pending', 'accepted')",
+        "t.completed_at_ms IS NULL",
         "t.due_date IS NOT NULL",
         f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
         "t.due_date >= ?",

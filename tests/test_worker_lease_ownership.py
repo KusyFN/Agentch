@@ -193,6 +193,6 @@ def test_version_1_database_gains_lease_columns(tmp_path: Path) -> None:
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         assert {"lease_generation", "inflight_chunk_id"} <= columns
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 2
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 3
     finally:
         conn.close()
