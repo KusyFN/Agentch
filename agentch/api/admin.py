@@ -1,0 +1,229 @@
+"""Admin API (scope: admin): speaker names, task review, jobs, usage metering and retention.
+
+All changes stay inside the local database. Nothing here sends data to
+external services; accepting a task candidate only records the review state.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from datetime import date
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, Path, Query
+from pydantic import BaseModel, ConfigDict, Field
+
+from agentch import queries
+from agentch.api.deps import (
+    RECORDING_ID_PATTERN,
+    SPEAKER_LABEL_PATTERN,
+    api_error,
+    get_clock,
+    get_connection,
+    get_settings,
+    get_store,
+    require_admin,
+)
+from agentch.api.read import date_window
+from agentch.api.views import speaker_view, task_view
+from agentch.config import Settings
+from agentch.db import transaction
+from agentch.retention import purge_expired_audio
+from agentch.storage import AudioStore
+from agentch.textutil import clean_text, normalize_for_search
+from agentch.timeutil import Clock, from_ms, iso_from_ms, to_ms
+
+router = APIRouter(prefix="/v1/admin", dependencies=[Depends(require_admin)])
+_USAGE_OUTCOME_COUNTERS = {
+    "success": "succeeded",
+    "retryable_error": "retryable_errors",
+    "permanent_error": "permanent_errors",
+}
+
+
+class SpeakerNameUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str = Field(min_length=1, max_length=64)
+
+
+class TaskReviewUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    review_state: Literal["pending", "accepted", "dismissed"]
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.put("/recordings/{recording_id}/speakers/{label}")
+def rename_speaker(
+    body: SpeakerNameUpdate,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    label: str = Path(pattern=SPEAKER_LABEL_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Sets a human-chosen name. The label itself never changes."""
+    display_name = clean_text(body.display_name)
+    if not display_name:
+        raise api_error(422, "invalid_display_name", "display_name must contain visible characters")
+    _update_speaker_name(conn, recording_id, label, display_name, to_ms(clock()))
+    return {"recording_id": recording_id, "speaker": speaker_view(label, display_name)}
+
+
+@router.delete("/recordings/{recording_id}/speakers/{label}/name")
+def reset_speaker_name(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    label: str = Path(pattern=SPEAKER_LABEL_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    _update_speaker_name(conn, recording_id, label, None, to_ms(clock()))
+    return {"recording_id": recording_id, "speaker": speaker_view(label, None)}
+
+
+def _update_speaker_name(
+    conn: sqlite3.Connection, recording_id: str, label: str, display_name: str | None, now_ms: int
+) -> None:
+    with transaction(conn):
+        cursor = conn.execute(
+            """UPDATE recording_speakers SET display_name = ?, display_name_norm = ?, name_updated_at_ms = ?
+               WHERE recording_id = ? AND label = ?""",
+            (
+                display_name,
+                normalize_for_search(display_name) if display_name is not None else None,
+                now_ms, recording_id, label,
+            ),
+        )
+    if cursor.rowcount == 0:
+        raise api_error(404, "speaker_not_found", "This recording has no speaker with that label.")
+
+
+@router.patch("/tasks/{task_id}")
+def review_task(
+    body: TaskReviewUpdate,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    note = clean_text(body.note) if body.note else None
+    with transaction(conn):
+        cursor = conn.execute(
+            "UPDATE task_candidates SET review_state = ?, review_note = ?, reviewed_at_ms = ? WHERE id = ?",
+            (body.review_state, note or None, to_ms(clock()), task_id),
+        )
+    if cursor.rowcount == 0:
+        raise api_error(404, "task_not_found", "No task candidate with this id.")
+    return task_view(queries.get_task(conn, task_id))
+
+
+@router.get("/jobs")
+def list_jobs(
+    status: Literal["queued", "running", "succeeded", "failed"] | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    sql = """SELECT id, recording_id, status, attempts, max_attempts, next_attempt_at_ms, last_error,
+                    created_at_ms, updated_at_ms FROM jobs"""
+    params: list[Any] = []
+    if status is not None:
+        sql += " WHERE status = ?"
+        params.append(status)
+    sql += " ORDER BY created_at_ms DESC LIMIT ?"
+    params.append(limit)
+    return {
+        "jobs": [
+            {
+                "job_id": row["id"],
+                "recording_id": row["recording_id"],
+                "status": row["status"],
+                "attempts": row["attempts"],
+                "max_attempts": row["max_attempts"],
+                "next_attempt_at": iso_from_ms(row["next_attempt_at_ms"]),
+                "last_error": row["last_error"],
+                "created_at": iso_from_ms(row["created_at_ms"]),
+                "updated_at": iso_from_ms(row["updated_at_ms"]),
+            }
+            for row in conn.execute(sql, params)
+        ]
+    }
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(
+    job_id: str = Path(pattern=r"^job_[0-9a-f]{32}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Requeues a failed job with a fresh attempt budget, if its audio is still retained."""
+    now_ms = to_ms(clock())
+    with transaction(conn):
+        row = conn.execute(
+            """SELECT j.status, j.recording_id, r.audio_purged_at_ms, r.audio_expires_at_ms
+               FROM jobs AS j JOIN recordings AS r ON r.id = j.recording_id WHERE j.id = ?""",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise api_error(404, "job_not_found", "No job with this id.")
+        if row["status"] != "failed":
+            raise api_error(409, "job_not_failed", "Only failed jobs can be retried.")
+        if row["audio_purged_at_ms"] is not None or row["audio_expires_at_ms"] <= now_ms:
+            raise api_error(409, "audio_expired", "The audio has expired; the job cannot be retried.")
+        conn.execute(
+            """UPDATE jobs SET status = 'queued', attempts = 0, next_attempt_at_ms = ?, lease_expires_at_ms = NULL,
+                   updated_at_ms = ? WHERE id = ?""",
+            (now_ms, now_ms, job_id),
+        )
+        conn.execute(
+            "UPDATE recordings SET status = 'queued', failure_reason = NULL WHERE id = ?", (row["recording_id"],)
+        )
+    return {"job_id": job_id, "status": "queued"}
+
+
+@router.get("/usage")
+def usage_summary(
+    from_date: date | None = None,
+    to_date: date | None = None,
+    conn: sqlite3.Connection = Depends(get_connection),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Metering only. Agentch does not enforce a budget cap; configure spending limits at the provider."""
+    start_ms, end_ms = date_window(settings, from_date, to_date)
+    rows = conn.execute(
+        """SELECT provider, model, outcome, audio_ms, request_bytes, input_tokens, output_tokens, created_at_ms
+           FROM usage_events WHERE created_at_ms >= ? AND created_at_ms < ? ORDER BY created_at_ms""",
+        (start_ms if start_ms is not None else 0, end_ms if end_ms is not None else 2**62),
+    ).fetchall()
+    buckets: dict[tuple[str, str, str], dict[str, Any]] = defaultdict(
+        lambda: {"calls": 0, "succeeded": 0, "retryable_errors": 0, "permanent_errors": 0,
+                 "audio_ms_sent": 0, "request_bytes": 0, "input_tokens": 0, "output_tokens": 0}
+    )
+    for row in rows:
+        day = from_ms(row["created_at_ms"]).astimezone(settings.tz).date().isoformat()
+        bucket = buckets[(day, row["provider"], row["model"])]
+        bucket["calls"] += 1
+        bucket[_USAGE_OUTCOME_COUNTERS[row["outcome"]]] += 1
+        bucket["audio_ms_sent"] += row["audio_ms"]
+        bucket["request_bytes"] += row["request_bytes"]
+        bucket["input_tokens"] += row["input_tokens"] or 0
+        bucket["output_tokens"] += row["output_tokens"] or 0
+    return {
+        "budget_cap_enforced": False,
+        "timezone": settings.timezone,
+        "days": [
+            {"date": day, "provider": provider, "model": model, **values}
+            for (day, provider, model), values in sorted(buckets.items())
+        ],
+    }
+
+
+@router.post("/retention/purge")
+def purge_now(
+    conn: sqlite3.Connection = Depends(get_connection),
+    store: AudioStore = Depends(get_store),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    report = purge_expired_audio(conn, store, to_ms(clock()))
+    return {
+        "recordings_purged": report.recordings_purged,
+        "files_deleted": report.files_deleted,
+        "stale_incoming_removed": report.stale_incoming_removed,
+    }

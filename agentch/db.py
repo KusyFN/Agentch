@@ -1,0 +1,206 @@
+"""SQLite schema and connection helpers.
+
+Connections run in autocommit mode; every multi-statement change uses
+transaction(), which takes the write lock up front (BEGIN IMMEDIATE) so the API
+and worker processes never interleave partial updates.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    version INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('ingest', 'read', 'admin')),
+    token_sha256 TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS recordings (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL CHECK (source IN ('auday', 'manual')),
+    ingest_token_id INTEGER NOT NULL REFERENCES api_tokens(id),
+    -- Client-supplied Idempotency-Key; NULL when the client sent none (content hash dedupe applies).
+    idempotency_key TEXT UNIQUE,
+    content_sha256 TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    original_filename TEXT,
+    client_model TEXT,
+    -- Raw recorded_at value as sent by the client, kept for provenance even when untrusted.
+    client_recorded_at TEXT,
+    recorded_at_trusted INTEGER NOT NULL CHECK (recorded_at_trusted IN (0, 1)),
+    recorded_at_basis TEXT NOT NULL,
+    -- Trusted device recording time, otherwise the server receive time.
+    occurred_at_ms INTEGER NOT NULL,
+    received_at_ms INTEGER NOT NULL,
+    audio_expires_at_ms INTEGER NOT NULL,
+    audio_purged_at_ms INTEGER,
+    duration_ms INTEGER,
+    speech_ms INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'transcribed', 'failed')),
+    failure_reason TEXT,
+    diarization_status TEXT NOT NULL DEFAULT 'not_attempted'
+        CHECK (diarization_status IN ('not_attempted', 'completed', 'failed')),
+    transcription_provider TEXT,
+    transcription_model TEXT,
+    transcribed_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS recordings_content ON recordings(content_sha256);
+CREATE INDEX IF NOT EXISTS recordings_occurred ON recordings(occurred_at_ms);
+CREATE INDEX IF NOT EXISTS recordings_audio_expiry ON recordings(audio_expires_at_ms)
+    WHERE audio_purged_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS audio_files (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    kind TEXT NOT NULL CHECK (kind IN ('original', 'chunk')),
+    relative_path TEXT NOT NULL UNIQUE,
+    byte_size INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    -- Always equal to the owning recording's audio_expires_at_ms.
+    expires_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS audio_files_recording ON audio_files(recording_id);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    chunk_index INTEGER NOT NULL,
+    -- Offsets in the ORIGINAL recording timeline, not the chunk timeline.
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+    audio_file_id INTEGER NOT NULL REFERENCES audio_files(id),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'transcribed')),
+    transcribed_at_ms INTEGER,
+    UNIQUE (recording_id, chunk_index)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    recording_id TEXT NOT NULL UNIQUE REFERENCES recordings(id),
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL,
+    next_attempt_at_ms INTEGER NOT NULL,
+    lease_expires_at_ms INTEGER,
+    last_error TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, next_attempt_at_ms);
+
+CREATE TABLE IF NOT EXISTS segments (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL CHECK (end_ms >= start_ms),
+    -- Immutable per-recording label ('A', 'B', ...) or NULL when the speaker is unknown.
+    speaker_label TEXT CHECK (speaker_label IS NULL OR speaker_label GLOB '[A-Z]'),
+    text TEXT NOT NULL,
+    text_norm TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS segments_recording ON segments(recording_id, start_ms);
+
+CREATE TABLE IF NOT EXISTS recording_speakers (
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    label TEXT NOT NULL CHECK (label GLOB '[A-Z]'),
+    -- Set only by an admin. NULL means unnamed; names are never inferred.
+    display_name TEXT,
+    display_name_norm TEXT,
+    name_updated_at_ms INTEGER,
+    PRIMARY KEY (recording_id, label)
+);
+CREATE INDEX IF NOT EXISTS recording_speakers_name ON recording_speakers(display_name_norm);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    chunk_id INTEGER REFERENCES chunks(id),
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    audio_ms INTEGER NOT NULL,
+    request_bytes INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('success', 'retryable_error', 'permanent_error')),
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_events_created ON usage_events(created_at_ms);
+
+CREATE TABLE IF NOT EXISTS task_candidates (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    segment_id INTEGER NOT NULL REFERENCES segments(id),
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('commitment', 'request', 'deadline')),
+    commitment TEXT NOT NULL CHECK (commitment IN ('explicit', 'uncertain')),
+    owner_label TEXT CHECK (owner_label IS NULL OR owner_label GLOB '[A-Z]'),
+    due_text TEXT,
+    due_date TEXT,
+    due_date_basis TEXT,
+    review_state TEXT NOT NULL DEFAULT 'pending' CHECK (review_state IN ('pending', 'accepted', 'dismissed')),
+    review_note TEXT,
+    reviewed_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
+"""
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    # check_same_thread=False: FastAPI may open and close a request's connection on
+    # different threadpool threads. A connection is still never used concurrently.
+    conn = sqlite3.connect(db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def init_db(db_path: Path) -> None:
+    """Creates the schema if needed and refuses to run against an unknown schema version."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(db_path.parent, 0o700)
+    conn = connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(SCHEMA)
+        with transaction(conn):
+            row = conn.execute("SELECT version FROM schema_meta").fetchone()
+            if row is None:
+                conn.execute("INSERT INTO schema_meta (version) VALUES (?)", (SCHEMA_VERSION,))
+            elif row["version"] != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"database schema version {row['version']} is not supported by this build "
+                    f"(expected {SCHEMA_VERSION}); no migration exists yet"
+                )
+    finally:
+        conn.close()
+    os.chmod(db_path, 0o600)
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")

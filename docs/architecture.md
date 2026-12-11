@@ -1,0 +1,77 @@
+# Architecture
+
+## Components
+
+```
+device / manual upload
+        │  multipart POST /v1/audio/transcriptions   (ingest token)
+        ▼
+┌──────────────┐   SQLite (WAL)   ┌──────────────────────────────┐
+│  API process │◀────────────────▶│ worker process               │
+│  FastAPI     │   data/audio/    │ ffmpeg → VAD → chunks →      │
+│  (no secrets)│◀────────────────▶│ provider → segments → labels │
+└──────────────┘                  │ → task candidates; purge     │
+        ▲  read token             └──────────────────────────────┘
+        │                                  │ OPENAI_API_KEY (worker only)
+ agents / `agentch mcp` (stdio)            ▼
+                                   transcription provider
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `agentch/intake.py` | Streams an upload to a private temp file, hashes it, decides whether the recording time is trustworthy, applies idempotency and creates the recording, the original audio row and the job in one transaction. |
+| `agentch/audio.py` | Decodes with ffmpeg, detects speech regions and plans/writes speech-only WAV chunks. |
+| `agentch/worker.py` | Claims jobs, runs the pipeline, handles retries and writes results. |
+| `agentch/providers.py` | `FakeTranscriptionProvider` (default for tests) and `OpenAITranscriptionProvider`. |
+| `agentch/diarization.py` | The `Diarizer` protocol and stable A/B labelling. No diarizer ships in v0.1. |
+| `agentch/task_extraction.py` | Rule-based task candidates. |
+| `agentch/retention.py` | Purges audio at expiry. |
+| `agentch/queries.py`, `agentch/api/` | Read, admin and ingest HTTP layers. |
+| `agentch/mcp_server.py` | stdio MCP server that calls the read API with a read token. |
+
+## Pipeline
+
+1. **Intake.** The upload is streamed to `audio/incoming/*.part` (mode 0600) with a size limit while it is hashed. A transaction then checks idempotency, rejects audio whose retention window has already closed, moves the file to `audio/originals/<recording_id><ext>` and inserts the `recordings`, `audio_files` and `jobs` rows.
+2. **Claim.** The worker selects a queued job whose `next_attempt_at_ms` has passed, or a running job whose lease expired after a worker crash. It increments `attempts` and sets a lease. A job that already used all its attempts is marked failed instead of being started again.
+3. **Decode and detect speech.** ffmpeg converts the audio to 16 kHz mono PCM. Frames of 30 ms are measured in dBFS, and the threshold is `clamp(p10_noise_floor + 8 dB, -60, -38)` dBFS. Pauses shorter than 1.5 s stay inside a region, blips shorter than 120 ms are dropped after merging (so fragmented soft speech survives), and 400 ms of padding is added. Each region becomes one or more contiguous chunks of at most 10 minutes.
+4. **Transcribe chunks.** Each chunk is sent once. Its segments are mapped back with `original_ms = chunk.start_ms + chunk_relative_ms`, clamped to the chunk. The segments, the `transcribed` status and a usage event are written in one transaction, so a retry skips finished chunks and never pays for them twice.
+5. **Finalize.** Diarization runs if a diarizer is configured, task candidates are extracted, and the speaker labels, tasks and final status are written in one transaction. Labels are never rewritten afterwards.
+6. **Purge.** At `audio_expires_at_ms`, every audio file of the recording (the original, the chunks and any unregistered leftovers in its chunk directory) is deleted, and `audio_purged_at_ms` is set. Unfinished jobs fail with "audio expired before transcription completed".
+
+### Retry policy
+
+| Error | Handling |
+| --- | --- |
+| Failure before the request was sent (connect error, connect timeout, connection-pool timeout), or an explicit retryable rejection (HTTP 429 except quota exhaustion, 408, 503) | Retryable: delay = `min(base·2^(attempt-1), max) × U(0.5, 1.0)` |
+| Outcome unknown after the upload started (read/write timeout, dropped connection, protocol error) and other 5xx such as 500, 502 and 504 | Permanent failure. The provider may already have processed and billed the chunk, so the job is not retried automatically. An admin checks the provider side and requeues it manually. |
+| Provider HTTP 4xx, 429 `insufficient_quota`, malformed response | Permanent failure |
+| ffmpeg cannot decode the file, or decoded audio exceeds `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | Permanent failure before any chunk is sent to the provider |
+| ffmpeg missing or timed out, unexpected exceptions | Retryable, still bounded by `max_attempts` |
+| Audio expired | Permanent failure |
+
+An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while its audio is retained.
+
+## Data model (SQLite)
+
+| Table | Role |
+| --- | --- |
+| `recordings` | One row per upload: source, idempotency key, content hash, time basis, retention, status and diarization status. |
+| `audio_files` | The original file and each chunk file with its expiry (always the recording's expiry) and deletion time. |
+| `chunks` | Speech chunks with offsets on the original timeline and their transcription status. |
+| `jobs` | The persistent job queue with attempts, backoff and lease. |
+| `segments` | Transcript text, NFKC/casefolded search text, original offsets and an immutable `speaker_label`, which is NULL when the speaker is unknown. |
+| `recording_speakers` | Per-recording labels with an optional admin-assigned display name. |
+| `task_candidates` | Extracted tasks with source segment, owner label, due date, commitment level and review state. |
+| `usage_events` | One row per provider call: audio milliseconds, bytes, outcome and tokens. |
+| `api_tokens` | SHA-256 digests of tokens, each with exactly one scope. |
+
+## Design decisions
+
+- **Recording time trust.** A client `recorded_at` is used only when it has an explicit UTC offset, is not more than 5 minutes in the future and is not earlier than 2015. Otherwise the receive time is used, and the reason is stored in `recorded_at_basis`. Retention is anchored at `min(occurred_at, received_at)`.
+- **Already-expired uploads are rejected** (HTTP 422 `recording_already_expired`) rather than stored past the policy.
+- **Dedupe.** An `Idempotency-Key` match wins, and reusing the key for different bytes returns 409 Conflict. Without a key, byte-identical audio returns the existing recording.
+- **Search uses `LIKE` on normalized text.** Token-based full-text search misses one- and two-character Japanese terms, so v0.1 scans with escaped `LIKE`. This is linear in the number of segments. A planned optimization is a SQLite FTS5 `trigram` index for terms of 3 or more characters, to be added once real archive sizes are measured.
+- **Chunks never join separate regions.** This keeps the offset mapping a single addition. Most OpenAI transcription models return only text, so a segment spans its whole chunk. Finer timestamps need a provider that returns segment times.
+- **Task extraction is rule-based.** No LLM reads transcripts, so prompt-injection text in speech cannot steer extraction or trigger actions.
+- **Memory.** Decoding holds about 115 MB of PCM per hour of audio, and speech detection briefly needs several times that. ffmpeg output is capped at `AGENTCH_MAX_AUDIO_DURATION_SECONDS` (default 2 hours) plus 1 second, and longer recordings fail before billing. Very long recordings should be split by the client.
+- **ffmpeg input restriction.** ffmpeg runs with `-protocol_whitelist file` and a `-format_whitelist` of the audio container demuxers accepted at intake, so a stored upload cannot make it open network or playlist inputs. Its stderr is discarded and never copied into job errors or logs. These options are covered only by command-construction tests and by the optional WAV test that runs when ffmpeg is installed; they have not been checked against every supported container.

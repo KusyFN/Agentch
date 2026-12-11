@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentch"
+version = "0.1.0"
+description = "Self-hosted, AI-agent-first archive for wearable audio conversations"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.27",
+    "python-multipart>=0.0.9",
+    "httpx>=0.27,<1",
+    "numpy>=1.26",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+agentch = "agentch.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agentch*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

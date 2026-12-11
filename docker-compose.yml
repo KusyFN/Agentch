@@ -1,0 +1,31 @@
+# The API never receives the OpenAI key; only the worker does.
+services:
+  api:
+    build: .
+    command: ["agentch", "serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      AGENTCH_DATA_DIR: /data
+      AGENTCH_TIMEZONE: ${AGENTCH_TIMEZONE:-UTC}
+    volumes:
+      - agentch-data:/data
+    ports:
+      # Bound to localhost. Put a TLS reverse proxy in front before exposing it to a device.
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["agentch", "worker"]
+    environment:
+      AGENTCH_DATA_DIR: /data
+      AGENTCH_TIMEZONE: ${AGENTCH_TIMEZONE:-UTC}
+      AGENTCH_TRANSCRIPTION_PROVIDER: ${AGENTCH_TRANSCRIPTION_PROVIDER:?set to openai or fake}
+      AGENTCH_OPENAI_MODEL: ${AGENTCH_OPENAI_MODEL:-}
+      AGENTCH_TRANSCRIPTION_LANGUAGE: ${AGENTCH_TRANSCRIPTION_LANGUAGE:-ja}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - agentch-data:/data
+    restart: unless-stopped
+
+volumes:
+  agentch-data:

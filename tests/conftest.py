@@ -1,0 +1,199 @@
+"""Shared fixtures. All audio is synthetic; no test touches the network or real credentials."""
+
+from __future__ import annotations
+
+import io
+import wave
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from agentch.api import create_app
+from agentch.audio import PcmAudio
+from agentch.auth import SCOPES, create_token
+from agentch.config import Settings
+from agentch.db import connect
+from agentch.diarization import Diarizer
+from agentch.providers import ChunkContext, FakeTranscriptionProvider, TranscriptionResult, TranscriptSegment
+from agentch.storage import AudioStore
+from agentch.timeutil import to_ms
+from agentch.worker import Worker
+
+SAMPLE_RATE = 16_000
+LOUD = 0.3  # sine amplitude, about -13 dBFS RMS
+SOFT = 0.01  # about -43 dBFS RMS: quiet speech that must not be clipped
+SILENCE = 0.0  # background noise only, about -70 dBFS
+# 9 s: silence, loud speech, long silence, soft speech, silence.
+STANDARD_PARTS: list[tuple[int, float]] = [(2000, SILENCE), (1000, LOUD), (3000, SILENCE), (1000, SOFT), (2000, SILENCE)]
+
+
+def synth_samples(parts: Sequence[tuple[int, float]], seed: int = 0) -> np.ndarray:
+    """Concatenates (duration_ms, amplitude) parts of a 220 Hz tone over faint Gaussian noise."""
+    rng = np.random.default_rng(seed)
+    pieces = []
+    for duration_ms, amplitude in parts:
+        count = SAMPLE_RATE * duration_ms // 1000
+        t = np.arange(count) / SAMPLE_RATE
+        pieces.append(amplitude * np.sin(2 * np.pi * 220 * t) + rng.normal(0.0, 0.0003, count))
+    signal = np.concatenate(pieces)
+    return np.clip(np.round(signal * 32767), -32768, 32767).astype(np.int16)
+
+
+def wav_bytes(samples: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(SAMPLE_RATE)
+        wav_file.writeframes(samples.astype("<i2").tobytes())
+    return buffer.getvalue()
+
+
+def standard_wav(seed: int = 0) -> bytes:
+    """Different seeds give different bytes (distinct recordings) with identical speech timing."""
+    return wav_bytes(synth_samples(STANDARD_PARTS, seed))
+
+
+class WaveDecoder:
+    """Test decoder for 16-bit mono WAV so most tests do not need ffmpeg installed."""
+
+    def decode(self, path: Path) -> PcmAudio:
+        with wave.open(str(path), "rb") as wav_file:
+            assert wav_file.getnchannels() == 1 and wav_file.getsampwidth() == 2
+            frames = wav_file.readframes(wav_file.getnframes())
+            return PcmAudio(np.frombuffer(frames, dtype="<i2").astype(np.int16), wav_file.getframerate())
+
+
+class FrozenClock:
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+def texts_script(texts_by_recording: dict[str, list[str]]) -> Callable[[ChunkContext], TranscriptionResult]:
+    """Fake provider script: chunk N of a recording returns texts_by_recording[recording_id][N]."""
+
+    def script(context: ChunkContext) -> TranscriptionResult:
+        texts = texts_by_recording.get(context.recording_id, [])
+        text = texts[context.chunk_index] if context.chunk_index < len(texts) else ""
+        return TranscriptionResult(segments=(TranscriptSegment(0, context.duration_ms, text),))
+
+    return script
+
+
+@dataclass
+class Harness:
+    settings: Settings
+    clock: FrozenClock
+    client: TestClient
+    # repr=False keeps bearer tokens out of pytest failure output.
+    tokens: dict[str, str] = field(repr=False)
+    workers: list[Worker] = field(default_factory=list)
+
+    def auth(self, scope: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.tokens[scope]}"}
+
+    def upload(
+        self,
+        audio: bytes,
+        *,
+        idempotency_key: str | None = None,
+        recorded_at: str | None = None,
+        source: str | None = None,
+        scope: str = "ingest",
+        filename: str = "conversation.wav",
+    ) -> Any:
+        headers = self.auth(scope)
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        form = {"model": "whisper-1"}
+        if recorded_at is not None:
+            form["recorded_at"] = recorded_at
+        if source is not None:
+            form["source"] = source
+        return self.client.post(
+            "/v1/audio/transcriptions", headers=headers, data=form, files={"file": (filename, audio, "audio/wav")}
+        )
+
+    def upload_ok(self, audio: bytes, **kwargs: Any) -> str:
+        response = self.upload(audio, **kwargs)
+        assert response.status_code == 202, response.text
+        return response.json()["agentch"]["recording_id"]
+
+    def make_worker(self, provider: Any = None, diarizer: Diarizer | None = None) -> Worker:
+        worker = Worker(
+            settings=self.settings,
+            store=AudioStore(self.settings.audio_dir),
+            decoder=WaveDecoder(),
+            provider=provider if provider is not None else FakeTranscriptionProvider(),
+            diarizer=diarizer,
+            clock=self.clock,
+            random_fraction=lambda: 1.0,  # no jitter: delay = base * 2**(attempt-1)
+        )
+        self.workers.append(worker)
+        return worker
+
+    @staticmethod
+    def drain(worker: Worker) -> int:
+        processed = 0
+        while worker.run_once():
+            processed += 1
+            assert processed < 100, "worker did not settle"
+        return processed
+
+    def get(self, path: str, scope: str = "read", **params: Any) -> Any:
+        return self.client.get(path, headers=self.auth(scope), params=params)
+
+    def search(self, q: str, **params: Any) -> dict[str, Any]:
+        response = self.get("/v1/search", q=q, **params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def job_for(self, recording_id: str) -> dict[str, Any]:
+        jobs = self.get("/v1/admin/jobs", scope="admin").json()["jobs"]
+        return next(job for job in jobs if job["recording_id"] == recording_id)
+
+
+@pytest.fixture
+def clock() -> FrozenClock:
+    return FrozenClock(datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc))  # 12:00 in Asia/Tokyo
+
+
+@pytest.fixture
+def settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        transcription_provider="fake",
+        timezone="Asia/Tokyo",
+        retry_base_seconds=10,
+        retry_max_seconds=60,
+        max_job_attempts=3,
+    )
+
+
+@pytest.fixture
+def harness(settings: Settings, clock: FrozenClock) -> Iterator[Harness]:
+    app = create_app(settings, clock=clock)
+    conn = connect(settings.db_path)
+    try:
+        tokens = {
+            scope: create_token(conn, name=f"test-{scope}", scope=scope, now_ms=to_ms(clock()))[1] for scope in SCOPES
+        }
+    finally:
+        conn.close()
+    with TestClient(app) as client:
+        test_harness = Harness(settings=settings, clock=clock, client=client, tokens=tokens)
+        yield test_harness
+        for worker in test_harness.workers:
+            worker.close()

@@ -1,0 +1,188 @@
+"""Runtime configuration loaded from environment variables.
+
+Secrets are deliberately not part of Settings. The OpenAI API key is read only by
+the worker when it builds the OpenAI provider (agentch.runtime), so the API
+process and its logs never hold it.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+TRANSCRIPTION_PROVIDERS = ("fake", "openai")
+# Used when AGENTCH_TRANSCRIPTION_PROVIDER=openai and AGENTCH_OPENAI_MODEL is unset.
+DEFAULT_OPENAI_MODEL = "gpt-transcribe"
+DIARIZERS = ("none",)
+# Product policy: audio (original and every derivative) is never kept longer than this.
+MAX_AUDIO_RETENTION_DAYS = 10
+
+
+class ConfigError(ValueError):
+    """Configuration is missing or invalid; the process must not start."""
+
+
+@dataclass(frozen=True)
+class VadSettings:
+    """Energy-based speech detection tuned to keep soft speech.
+
+    A 30 ms frame counts as speech when its RMS level is at or above
+    clamp(noise_floor + margin_db, threshold_floor_dbfs, threshold_ceiling_dbfs),
+    where noise_floor is a low percentile of all frame levels. The ceiling makes
+    sure anything louder than it is always kept even in noisy recordings.
+    Silences shorter than min_silence_ms stay inside a region, and padding_ms is
+    added on both sides, so the detector errs on the side of keeping audio.
+    """
+
+    frame_ms: int = 30
+    noise_percentile: float = 10.0
+    margin_db: float = 8.0
+    threshold_floor_dbfs: float = -60.0
+    threshold_ceiling_dbfs: float = -38.0
+    min_speech_ms: int = 120
+    min_silence_ms: int = 1500
+    padding_ms: int = 400
+    # 10 minutes of 16 kHz mono 16-bit WAV is about 19 MB, below common 25 MB upload limits.
+    max_chunk_ms: int = 600_000
+
+    def __post_init__(self) -> None:
+        if self.frame_ms <= 0 or self.max_chunk_ms <= 0:
+            raise ConfigError("VAD frame_ms and max_chunk_ms must be positive")
+        if self.min_speech_ms < 0 or self.min_silence_ms < 0 or self.padding_ms < 0:
+            raise ConfigError("VAD durations must not be negative")
+        if self.threshold_floor_dbfs > self.threshold_ceiling_dbfs:
+            raise ConfigError("VAD threshold floor must not exceed the ceiling")
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    # None is allowed so the API process can start without transcription settings;
+    # the worker refuses to start until a provider is chosen explicitly.
+    transcription_provider: str | None = None
+    openai_model: str | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_timeout_seconds: float = 300.0
+    # ISO-639-1 hint sent to the provider; None lets the provider detect the language.
+    transcription_language: str | None = "ja"
+    diarizer: str = "none"
+    audio_retention_days: int = MAX_AUDIO_RETENTION_DAYS
+    max_upload_bytes: int = 512 * 1024 * 1024
+    max_job_attempts: int = 5
+    retry_base_seconds: float = 30.0
+    retry_max_seconds: float = 3600.0
+    job_lease_seconds: int = 900
+    worker_poll_seconds: float = 5.0
+    purge_interval_seconds: float = 600.0
+    # A device timestamp further in the future than this is treated as untrustworthy.
+    recorded_at_max_future_skew_seconds: int = 300
+    # Zone used to interpret calendar-date filters and relative due dates ("明日").
+    timezone: str = "UTC"
+    ffmpeg_path: str = "ffmpeg"
+    ffmpeg_timeout_seconds: float = 900.0
+    # Upper bound on decoded audio length. It caps decoder memory (16 kHz mono int16 is
+    # about 115 MB per hour, and speech detection briefly needs several times that) and
+    # rejects the recording before any chunk is sent to the provider.
+    max_audio_duration_seconds: int = 2 * 60 * 60
+    vad: VadSettings = field(default_factory=VadSettings)
+
+    def __post_init__(self) -> None:
+        if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
+            raise ConfigError(
+                f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
+                f"got {self.transcription_provider!r}"
+            )
+        if self.diarizer not in DIARIZERS:
+            raise ConfigError(f"AGENTCH_DIARIZER must be one of {DIARIZERS}; other diarizers are not implemented yet")
+        if not 1 <= self.audio_retention_days <= MAX_AUDIO_RETENTION_DAYS:
+            raise ConfigError(
+                f"AGENTCH_AUDIO_RETENTION_DAYS must be between 1 and {MAX_AUDIO_RETENTION_DAYS} (policy ceiling)"
+            )
+        if self.max_upload_bytes <= 0 or self.max_job_attempts < 1 or self.job_lease_seconds <= 0:
+            raise ConfigError("upload limit, job attempts and job lease must be positive")
+        if self.max_audio_duration_seconds <= 0:
+            raise ConfigError("AGENTCH_MAX_AUDIO_DURATION_SECONDS must be positive")
+        if self.retry_base_seconds <= 0 or self.retry_max_seconds < self.retry_base_seconds:
+            raise ConfigError("retry delays must be positive and max must be >= base")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ConfigError(f"AGENTCH_TIMEZONE is not a known IANA zone: {self.timezone!r}") from exc
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "agentch.sqlite3"
+
+    @property
+    def audio_dir(self) -> Path:
+        return self.data_dir / "audio"
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        source = os.environ if env is None else env
+        reader = _EnvReader(source)
+        vad = VadSettings(
+            min_silence_ms=reader.integer("AGENTCH_VAD_MIN_SILENCE_MS", VadSettings.min_silence_ms),
+            padding_ms=reader.integer("AGENTCH_VAD_PADDING_MS", VadSettings.padding_ms),
+            margin_db=reader.number("AGENTCH_VAD_MARGIN_DB", VadSettings.margin_db),
+            max_chunk_ms=reader.integer("AGENTCH_VAD_MAX_CHUNK_MS", VadSettings.max_chunk_ms),
+        )
+        language = source.get("AGENTCH_TRANSCRIPTION_LANGUAGE", "ja").strip()
+        return cls(
+            data_dir=Path(source.get("AGENTCH_DATA_DIR", "data")).expanduser().resolve(),
+            transcription_provider=reader.optional_text("AGENTCH_TRANSCRIPTION_PROVIDER"),
+            openai_model=reader.optional_text("AGENTCH_OPENAI_MODEL"),
+            openai_base_url=source.get("AGENTCH_OPENAI_BASE_URL", cls.openai_base_url),
+            openai_timeout_seconds=reader.number("AGENTCH_OPENAI_TIMEOUT_SECONDS", cls.openai_timeout_seconds),
+            transcription_language=language or None,
+            diarizer=source.get("AGENTCH_DIARIZER", "none"),
+            audio_retention_days=reader.integer("AGENTCH_AUDIO_RETENTION_DAYS", MAX_AUDIO_RETENTION_DAYS),
+            max_upload_bytes=reader.integer("AGENTCH_MAX_UPLOAD_BYTES", cls.max_upload_bytes),
+            max_job_attempts=reader.integer("AGENTCH_MAX_JOB_ATTEMPTS", cls.max_job_attempts),
+            retry_base_seconds=reader.number("AGENTCH_RETRY_BASE_SECONDS", cls.retry_base_seconds),
+            retry_max_seconds=reader.number("AGENTCH_RETRY_MAX_SECONDS", cls.retry_max_seconds),
+            job_lease_seconds=reader.integer("AGENTCH_JOB_LEASE_SECONDS", cls.job_lease_seconds),
+            worker_poll_seconds=reader.number("AGENTCH_WORKER_POLL_SECONDS", cls.worker_poll_seconds),
+            purge_interval_seconds=reader.number("AGENTCH_PURGE_INTERVAL_SECONDS", cls.purge_interval_seconds),
+            timezone=source.get("AGENTCH_TIMEZONE", "UTC"),
+            ffmpeg_path=source.get("AGENTCH_FFMPEG_PATH", "ffmpeg"),
+            ffmpeg_timeout_seconds=reader.number("AGENTCH_FFMPEG_TIMEOUT_SECONDS", cls.ffmpeg_timeout_seconds),
+            max_audio_duration_seconds=reader.integer(
+                "AGENTCH_MAX_AUDIO_DURATION_SECONDS", cls.max_audio_duration_seconds
+            ),
+            vad=vad,
+        )
+
+
+class _EnvReader:
+    def __init__(self, env: Mapping[str, str]) -> None:
+        self._env = env
+
+    def optional_text(self, name: str) -> str | None:
+        value = self._env.get(name, "").strip()
+        return value or None
+
+    def integer(self, name: str, default: int) -> int:
+        raw = self._env.get(name)
+        if raw is None or raw.strip() == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+    def number(self, name: str, default: float) -> float:
+        raw = self._env.get(name)
+        if raw is None or raw.strip() == "":
+            return default
+        try:
+            return float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"{name} must be a number, got {raw!r}") from exc

@@ -1,0 +1,180 @@
+"""Command line entry point: `agentch <command>`.
+
+Tokens are created only here (never via HTTP), so issuing credentials requires
+shell access to the host that owns the data directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sqlite3
+import sys
+import threading
+from pathlib import Path
+
+import httpx
+
+from agentch.auth import SCOPES, create_token, list_tokens, revoke_token
+from agentch.config import ConfigError, Settings
+from agentch.db import connect, init_db
+from agentch.retention import purge_expired_audio
+from agentch.storage import AudioStore
+from agentch.timeutil import iso_from_ms, to_ms, utc_now
+
+DEFAULT_API_URL = "http://127.0.0.1:8080"
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except ConfigError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agentch", description="Agent-first wearable audio archive")
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    serve = commands.add_parser("serve", help="run the HTTP API")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8080)
+    serve.set_defaults(handler=_serve)
+
+    worker = commands.add_parser("worker", help="run the transcription worker and retention purge")
+    worker.add_argument("--once", action="store_true", help="process ready jobs, then exit")
+    worker.set_defaults(handler=_worker)
+
+    token = commands.add_parser("token", help="manage API tokens")
+    token_commands = token.add_subparsers(required=True, metavar="action")
+    token_create = token_commands.add_parser("create", help="create a token (printed once)")
+    token_create.add_argument("--scope", choices=SCOPES, required=True)
+    token_create.add_argument("--name", required=True)
+    token_create.set_defaults(handler=_token_create)
+    token_list = token_commands.add_parser("list", help="list tokens (never shows secrets)")
+    token_list.set_defaults(handler=_token_list)
+    token_revoke = token_commands.add_parser("revoke", help="revoke a token by id")
+    token_revoke.add_argument("token_id", type=int)
+    token_revoke.set_defaults(handler=_token_revoke)
+
+    purge = commands.add_parser("purge", help="delete expired audio now")
+    purge.set_defaults(handler=_purge)
+
+    ingest = commands.add_parser("ingest", help="upload a local audio file through the ingest API (manual intake)")
+    ingest.add_argument("path", type=Path)
+    ingest.add_argument("--recorded-at", help="ISO 8601 timestamp with UTC offset, e.g. 2026-12-01T10:00:00+09:00")
+    ingest.add_argument("--idempotency-key")
+    ingest.set_defaults(handler=_ingest)
+
+    mcp = commands.add_parser("mcp", help="run the read-only MCP server on stdio")
+    mcp.set_defaults(handler=_mcp)
+    return parser
+
+
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from agentch.api import create_app
+
+    uvicorn.run(create_app(Settings.from_env()), host=args.host, port=args.port)
+    return 0
+
+
+def _worker(args: argparse.Namespace) -> int:
+    from agentch.runtime import build_worker
+
+    worker = build_worker(Settings.from_env(), os.environ)
+    try:
+        if args.once:
+            while worker.run_once():
+                pass
+            return 0
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        signal.signal(signal.SIGINT, lambda *_: stop.set())
+        worker.run_forever(stop)
+        return 0
+    finally:
+        worker.close()
+
+
+def _open_db() -> tuple[Settings, sqlite3.Connection]:
+    settings = Settings.from_env()
+    init_db(settings.db_path)
+    return settings, connect(settings.db_path)
+
+
+def _token_create(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    token_id, token = create_token(conn, name=args.name, scope=args.scope, now_ms=to_ms(utc_now()))
+    print(f"token id {token_id} ({args.scope}). Store this secret now; it is not shown again:", file=sys.stderr)
+    print(token)
+    return 0
+
+
+def _token_list(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    for row in list_tokens(conn):
+        state = f"revoked {iso_from_ms(row['revoked_at_ms'])}" if row["revoked_at_ms"] else "active"
+        print(f"{row['id']}\t{row['scope']}\t{row['name']}\t{state}")
+    return 0
+
+
+def _token_revoke(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    if not revoke_token(conn, args.token_id, to_ms(utc_now())):
+        print(f"token {args.token_id} not found or already revoked", file=sys.stderr)
+        return 1
+    print(f"token {args.token_id} revoked")
+    return 0
+
+
+def _purge(args: argparse.Namespace) -> int:
+    settings, conn = _open_db()
+    report = purge_expired_audio(conn, AudioStore(settings.audio_dir), to_ms(utc_now()))
+    print(json.dumps(report.__dict__))
+    return 0
+
+
+def _ingest(args: argparse.Namespace) -> int:
+    token = os.environ.get("AGENTCH_INGEST_TOKEN", "").strip()
+    if not token:
+        raise ConfigError("AGENTCH_INGEST_TOKEN must hold an ingest-scope token")
+    api_url = os.environ.get("AGENTCH_API_URL", DEFAULT_API_URL).rstrip("/")
+    form = {"source": "manual", "model": "agentch-manual-intake"}
+    if args.recorded_at:
+        form["recorded_at"] = args.recorded_at
+    headers = {"Authorization": f"Bearer {token}"}
+    if args.idempotency_key:
+        headers["Idempotency-Key"] = args.idempotency_key
+    with args.path.open("rb") as audio:
+        response = httpx.post(
+            f"{api_url}/v1/audio/transcriptions",
+            data=form,
+            files={"file": (args.path.name, audio, "application/octet-stream")},
+            headers=headers,
+            timeout=600.0,
+        )
+    print(response.status_code, response.text)
+    return 0 if response.is_success else 1
+
+
+def _mcp(args: argparse.Namespace) -> int:
+    from agentch.mcp_server import McpServer
+
+    token = os.environ.get("AGENTCH_READ_TOKEN", "").strip()
+    if not token:
+        raise ConfigError("AGENTCH_READ_TOKEN must hold a read-scope token")
+    # stdout carries the protocol; keep logs on stderr only.
+    logging.getLogger().handlers[:] = [logging.StreamHandler(sys.stderr)]
+    api_url = os.environ.get("AGENTCH_API_URL", DEFAULT_API_URL).rstrip("/")
+    with httpx.Client(base_url=api_url, timeout=30.0) as client:
+        McpServer(client, token).serve(sys.stdin, sys.stdout)
+    return 0

@@ -1,5 +1,77 @@
 # Agentch
 
-A self-hosted, agent-first conversation archive for wearable audio.
+A self-hosted, AI-agent-first conversation archive for wearable audio.
 
-Early development. No hardware compatibility or production readiness is claimed yet.
+Agentch receives audio from a wearable (or a manual upload), drops long silences while keeping soft speech, transcribes the speech, and keeps searchable text after the audio itself expires. It has **no web UI and no playback**. Agents use a read-only HTTP API or an MCP server.
+
+> **Status: v0.1, early development.** Hardware compatibility (Apple Watch / Auday), live transcription API behaviour, real diarization and agent-client integration have **not** been validated. See [docs/validation-gaps.md](docs/validation-gaps.md) before you rely on it.
+
+## What v0.1 does
+
+- **Intake**: an authenticated multipart `POST /v1/audio/transcriptions` endpoint, shaped like OpenAI's transcription API, serves as a *candidate* adapter for Auday. Manual uploads use the same endpoint with `source=manual`. Intake is idempotent: an `Idempotency-Key` header, or identical bytes, map to one recording.
+- **Persistent jobs**: transcription jobs live in SQLite and survive restarts. Retries are bounded, use exponential backoff and never re-send chunks that already succeeded.
+- **Silence clipping**: ffmpeg decodes the audio, and an energy detector biased toward keeping quiet speech finds speech regions. Only speech chunks go to the provider. Every timestamp refers to the original recording.
+- **Transcription**: a deterministic fake provider by default, which tests always use. An OpenAI provider reads your existing `OPENAI_API_KEY` in the worker process only. Usage is **metered, not capped**.
+- **Retention**: the original audio and every derivative are deleted 10 days after the recording time (the device timestamp if it is trustworthy, otherwise the receive time). Transcripts, speaker labels, tasks and provenance remain.
+- **Agent API (read scope)**: Japanese/English substring search with date and speaker filters, cited snippets, transcripts and task candidates. No audio URLs.
+- **Speakers**: diarization is pluggable. v0.1 ships no diarizer, so speakers are `unknown`. When a diarizer is attached, labels `A`, `B`, … are fixed per recording. Only an admin sets names, which can be changed and reset later. Names are never guessed.
+- **Task candidates**: local rule-based extraction that records the source segment, the owner label, the due date and whether the commitment was explicit or uncertain. Review state is local and has no external side effects.
+- **Untrusted text**: transcripts are treated as data. Control and bidi characters are stripped, every response carries a content notice, and no LLM processes transcripts inside Agentch.
+
+## Quick start (local, fake provider)
+
+```sh
+python -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev]'
+pytest
+
+export AGENTCH_DATA_DIR=./data AGENTCH_TIMEZONE=Asia/Tokyo
+agentch token create --scope ingest --name my-watch   # prints the secret once
+agentch token create --scope read --name my-agent
+agentch token create --scope admin --name me
+agentch serve &                                       # http://127.0.0.1:8080
+AGENTCH_TRANSCRIPTION_PROVIDER=fake agentch worker &
+
+AGENTCH_INGEST_TOKEN=... agentch ingest ./synthetic.wav --recorded-at 2026-12-01T10:00:00+09:00
+curl -H "Authorization: Bearer $READ_TOKEN" 'http://127.0.0.1:8080/v1/search?q=見積書'
+```
+
+ffmpeg must be on `PATH` for the worker (the Docker image includes it).
+
+### Docker
+
+```sh
+cp .env.example .env    # set AGENTCH_TRANSCRIPTION_PROVIDER etc.
+docker compose up -d --build
+docker compose exec api agentch token create --scope read --name my-agent
+```
+
+The API binds to `127.0.0.1:8080`. Put a TLS reverse proxy in front of it before a device sends audio over a network.
+
+### Using OpenAI for transcription
+
+Set `AGENTCH_TRANSCRIPTION_PROVIDER=openai`. The model defaults to `gpt-transcribe`; set `AGENTCH_OPENAI_MODEL` to use another one. The worker reads `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`) from **its own** environment. The API process never needs the key. Agentch does not enforce a spending cap; set limits in your provider account. See [docs/operations.md](docs/operations.md).
+
+### MCP
+
+```sh
+AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
+```
+
+This starts a stdio MCP server with four read-only tools: `search_transcripts`, `list_recordings`, `get_transcript` and `list_task_candidates`.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions
+- [docs/api.md](docs/api.md): HTTP endpoints, scopes and the Auday candidate adapter
+- [docs/security.md](docs/security.md): threat model, secrets, data paths and untrusted transcripts
+- [docs/operations.md](docs/operations.md): configuration, tokens, retention and usage metering
+- [docs/validation-gaps.md](docs/validation-gaps.md): what has **not** been verified
+
+## Prior art
+
+Boswell, Omi and Auday informed the problem framing (wearable capture, conversation memory, phone/watch upload). Agentch contains no code from those projects and makes no claim of compatibility with their hardware or software beyond what [docs/validation-gaps.md](docs/validation-gaps.md) states.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
