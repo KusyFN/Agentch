@@ -78,6 +78,22 @@ def _build_parser() -> argparse.ArgumentParser:
     purge = commands.add_parser("purge", help="delete expired audio now")
     purge.set_defaults(handler=_purge)
 
+    retention = commands.add_parser(
+        "retention",
+        help="run the dedicated audio retention scheduler (no API, provider or key needed)",
+        description=(
+            "Purges expired audio at startup and then every AGENTCH_PURGE_INTERVAL_SECONDS (10-3600). "
+            "Independent of the API and transcription worker. Set AGENTCH_RETENTION_MODE=dedicated on the "
+            "worker so it skips its own periodic purge. Stops cleanly on SIGTERM/SIGINT."
+        ),
+    )
+    retention_mode = retention.add_mutually_exclusive_group()
+    retention_mode.add_argument("--once", action="store_true", help="run one cycle; exit 1 if it failed or could not delete some expired audio")
+    retention_mode.add_argument(
+        "--check", action="store_true", help="exit 0 if a scheduler cycle succeeded recently (for healthchecks)"
+    )
+    retention.set_defaults(handler=_retention)
+
     recheck = commands.add_parser(
         "recheck-due-dates",
         help="re-derive recording-date-dependent due dates of tasks created before schema 4",
@@ -218,6 +234,32 @@ def _purge(args: argparse.Namespace) -> int:
     settings, conn = _open_db()
     report = purge_expired_audio(conn, AudioStore(settings.audio_dir), to_ms(utc_now()))
     print(json.dumps(report.__dict__))
+    return 0
+
+
+def _retention(args: argparse.Namespace) -> int:
+    from agentch.retention_daemon import RetentionScheduler, check_status, retention_interval_seconds
+
+    # Keep the configured final component intact for the scheduler's symlink check.
+    settings = Settings.from_env(resolve_data_dir=False)
+    retention_interval_seconds(settings)  # ConfigError (exit 2) before touching anything
+    if args.check:
+        healthy, summary = check_status(settings, to_ms(utc_now()))
+        print(json.dumps(summary, sort_keys=True))
+        return 0 if healthy else 1
+    log = logging.getLogger("agentch.retention_daemon")
+    # No init_db/ensure_layout here: the API or worker initializes a fresh archive. Each cycle checks
+    # the archive preconditions first; until they hold, the service keeps retrying with backoff
+    # (touching nothing) and --once exits 1.
+    scheduler = RetentionScheduler(settings)
+    if settings.retention_mode != "dedicated":
+        log.info("AGENTCH_RETENTION_MODE is not 'dedicated' here; overlapping worker purges are safe (idempotent)")
+    if args.once:
+        return 0 if scheduler.run_cycle().state == "ok" else 1
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    scheduler.run_forever(stop)
     return 0
 
 

@@ -35,6 +35,7 @@ jobs:
           AGENTCH_TRANSCRIPTION_PROVIDER=fake
           AGENTCH_TIMEZONE=UTC
           AGENTCH_OPENAI_MODEL=
+          AGENTCH_PURGE_INTERVAL_SECONDS=10
           EOF
           # CI-only port; still bound to loopback.
           cat > "$ci_dir/ci-override.yml" <<EOF
@@ -94,7 +95,8 @@ jobs:
           set -euo pipefail
           api=$(docker compose ps -q api)
           worker=$(docker compose ps -q worker)
-          docker inspect "$api" "$worker" > "$CI_DIR/inspect.json"
+          retention=$(docker compose ps -q retention)
+          docker inspect "$api" "$worker" "$retention" > "$CI_DIR/inspect.json"
           python3 - "$CI_DIR/inspect.json" "$COMPOSE_PROJECT_NAME" "$CI_API_PORT" <<'PY'
           import json, sys
           containers, project, port = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
@@ -102,6 +104,7 @@ jobs:
           expected = {
               "api": {"NanoCpus": 1_000_000_000, "Memory": 512 * 1024**2, "PidsLimit": 128},
               "worker": {"NanoCpus": 1_000_000_000, "Memory": 4 * 1024**3, "PidsLimit": 64},
+              "retention": {"NanoCpus": 250_000_000, "Memory": 256 * 1024**2, "PidsLimit": 32},
           }
           for name, want in expected.items():
               c = by_service[name]
@@ -116,17 +119,25 @@ jobs:
               assert len(mounts) == 1 and mounts[0]["Type"] == "volume", mounts
               assert mounts[0]["Name"] == f"{project}_agentch-data", mounts[0]["Name"]
               env = dict(e.split("=", 1) for e in c["Config"]["Env"])
-              if name == "api":
-                  assert not any(k.startswith("OPENAI") for k in env), "api has OPENAI vars"
-              else:
+              if name in ("api", "retention"):
+                  assert not any(k.startswith("OPENAI") for k in env), f"{name} has OPENAI vars"
+              if name == "worker":
                   assert env.get("OPENAI_API_KEY", "") == "", "worker received a key"
                   assert env["AGENTCH_TRANSCRIPTION_PROVIDER"] == "fake"
+                  assert env["AGENTCH_RETENTION_MODE"] == "dedicated", "worker still runs periodic purges"
+              if name == "retention":
+                  assert host["NetworkMode"] == "none", "retention must be offline"
+                  assert "AGENTCH_TRANSCRIPTION_PROVIDER" not in env, "retention needs no provider"
+                  assert env["AGENTCH_RETENTION_MODE"] == "dedicated"
+                  assert env["AGENTCH_PURGE_INTERVAL_SECONDS"] == "10", env.get("AGENTCH_PURGE_INTERVAL_SECONDS")
+                  assert set(host["CapDrop"] or []) & {"ALL", "CAP_ALL"}, host["CapDrop"]
           api_ports = by_service["api"]["HostConfig"]["PortBindings"]
           assert api_ports == {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}, api_ports
           assert not by_service["worker"]["HostConfig"]["PortBindings"], "worker publishes a port"
+          assert not by_service["retention"]["HostConfig"]["PortBindings"], "retention publishes a port"
           print("HostConfig limits, users, volume and port bindings OK")
           PY
-          for svc in api worker; do
+          for svc in api worker retention; do
             uid=$(docker compose exec -T "$svc" id -u)
             [ "$uid" = 10001 ] || { echo "$svc runs as uid $uid"; exit 1; }
             echo "$svc runs as uid $uid"
@@ -166,11 +177,109 @@ jobs:
           done
           echo "recording status: $status"
           [ "$status" = transcribed ]
+          echo "INGEST_TOKEN=$ingest" >> "$GITHUB_ENV"
 
-      - name: Restart both services and confirm data and limits survive
+      - name: Dedicated retention service expires audio with the worker stopped
         run: |
           set -euo pipefail
-          docker compose restart api worker
+          base="http://127.0.0.1:${CI_API_PORT}"
+          auth=(-H "Authorization: Bearer $READ_TOKEN")
+          # Synthetic, distinct bytes (different tone) so it is not deduplicated against the first upload.
+          python3 - "$CI_DIR/expiring.wav" <<'PY'
+          import math, struct, sys, wave
+          rate = 16000
+          samples = [0] * (rate // 2) + [int(8000 * math.sin(2 * math.pi * 660 * i / rate)) for i in range(rate * 2)]
+          with wave.open(sys.argv[1], "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+              w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+          PY
+          # A trusted recording start just under the 10-day ceiling ago: its audio expires ~180 s from now.
+          recorded_at=$(python3 -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=10) + timedelta(seconds=180)).isoformat())')
+          response=$(curl -fsS -H "Authorization: Bearer $INGEST_TOKEN" -F source=manual -F "recorded_at=$recorded_at" \
+            -F "file=@$CI_DIR/expiring.wav;type=audio/wav" "$base/v1/audio/transcriptions")
+          expiring=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agentch"]["recording_id"])' "$response")
+          [ "$expiring" != "$RECORDING_ID" ]
+          for _ in $(seq 1 40); do
+            status=$(curl -fsS "${auth[@]}" "$base/v1/recordings/$expiring" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+            case "$status" in transcribed|failed) break ;; esac
+            sleep 3
+          done
+          echo "expiring recording status: $status"
+          [ "$status" = transcribed ]
+
+          # From here on the transcription worker is stopped: only the retention service can purge.
+          # No manual purge (CLI or admin route) is called anywhere in this workflow.
+          docker compose stop worker
+          [ "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -aq worker)")" = false ]
+          # Still before its deadline (transcription waited at most ~120 s of the ~180 s), so the purge
+          # observed below happens after the worker stopped.
+          before=$(curl -fsS "${auth[@]}" "$base/v1/recordings/$expiring" \
+            | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["audio_retention"]["purged"]).lower())')
+          [ "$before" = false ] || { echo "purged before the worker was stopped"; exit 1; }
+
+          purged=false
+          for _ in $(seq 1 60); do
+            purged=$(curl -fsS "${auth[@]}" "$base/v1/recordings/$expiring" \
+              | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["audio_retention"]["purged"]).lower())')
+            [ "$purged" = true ] && break
+            sleep 5
+          done
+          echo "expiring recording purged: $purged"
+          [ "$purged" = true ]
+          [ "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -aq worker)")" = false ]
+          # Attribute the purge to the dedicated service: its own log names the recording id (ids only, no paths).
+          # (Captured to files first: `cmd | grep -q` can fail under pipefail via SIGPIPE.)
+          docker compose logs --no-color retention > "$CI_DIR/retention.log"
+          docker compose logs --no-color worker > "$CI_DIR/worker.log"
+          grep -q "retention scheduler started" "$CI_DIR/retention.log"
+          grep -q "purged audio for recording $expiring" "$CI_DIR/retention.log"
+          grep -q "delegated to the dedicated retention service" "$CI_DIR/worker.log"
+          if grep -q "purged audio for recording $expiring" "$CI_DIR/worker.log"; then
+            echo "worker purged the recording"; exit 1
+          fi
+          # No audio file of the expired recording is left in the volume.
+          docker compose exec -T retention sh -c "ls -A /data/audio/originals /data/audio/chunks" > "$CI_DIR/audio-ls.txt"
+          if grep -q "$expiring" "$CI_DIR/audio-ls.txt"; then
+            echo "expired audio still on disk"; exit 1
+          fi
+
+          # Expired recording: transcript text survives the audio purge.
+          curl -fsS "${auth[@]}" "$base/v1/recordings/$expiring/segments" | python3 -c '
+          import json, sys
+          segments = json.load(sys.stdin)["segments"]
+          assert segments and all(s["text"] for s in segments), "expired recording lost its text"
+          print("expired recording keeps", len(segments), "segments")'
+          # Fresh recording: audio and text untouched.
+          curl -fsS "${auth[@]}" "$base/v1/recordings/$RECORDING_ID" | python3 -c '
+          import json, sys
+          r = json.load(sys.stdin)
+          assert r["status"] == "transcribed", r["status"]
+          assert r["audio_retention"]["purged"] is False, "fresh audio was purged"
+          print("fresh recording audio retained")'
+          curl -fsS "${auth[@]}" "$base/v1/recordings/$RECORDING_ID/segments" \
+            | python3 -c 'import json,sys; s=json.load(sys.stdin)["segments"]; assert s and all(x["text"] for x in s)'
+          grep -q "$RECORDING_ID" "$CI_DIR/audio-ls.txt" || { echo "fresh original audio missing"; exit 1; }
+
+          docker compose exec -T retention agentch retention --check
+          echo "EXPIRED_ID=$expiring" >> "$GITHUB_ENV"
+
+      - name: Restart all services and confirm data, limits and the retention startup purge survive
+        run: |
+          set -euo pipefail
+          docker compose start worker
+          docker compose restart api worker retention
+          retention=$(docker compose ps -q retention)
+          for _ in $(seq 1 60); do
+            rstatus=$(docker inspect -f '{{.State.Health.Status}}' "$retention")
+            [ "$rstatus" = healthy ] && break
+            sleep 3
+          done
+          [ "$rstatus" = healthy ] || { echo "retention health after restart: $rstatus"; exit 1; }
+          docker compose logs --no-color retention > "$CI_DIR/retention.log"
+          starts=$(grep -c "retention scheduler started" "$CI_DIR/retention.log" || true)
+          [ "$starts" -ge 2 ] || { echo "no startup purge after restart ($starts starts)"; exit 1; }
+          curl -fsS -H "Authorization: Bearer $READ_TOKEN" "http://127.0.0.1:${CI_API_PORT}/v1/recordings/$EXPIRED_ID" \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["audio_retention"]["purged"] is True and r["status"] == "transcribed"'
           api=$(docker compose ps -q api)
           for _ in $(seq 1 60); do
             status=$(docker inspect -f '{{.State.Health.Status}}' "$api")

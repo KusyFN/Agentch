@@ -23,6 +23,11 @@ MAX_AUDIO_RETENTION_DAYS = 10
 # timeout) and the job lease, covering DB writes and scheduling delay around the call.
 # The lease is renewed right before each such call, so one call must fit in one lease.
 JOB_LEASE_MARGIN_SECONDS = 120
+# Who runs the periodic audio retention purge:
+#   "worker"    (default, backward compatible): the transcription worker purges every purge_interval_seconds.
+#   "dedicated": `agentch retention` purges; the worker skips its periodic purge but still refuses
+#                expired audio and keeps its lease fences. Standard Compose uses this mode.
+RETENTION_MODES = ("worker", "dedicated")
 
 
 class ConfigError(ValueError):
@@ -82,6 +87,7 @@ class Settings:
     job_lease_seconds: int = 1200
     worker_poll_seconds: float = 5.0
     purge_interval_seconds: float = 600.0
+    retention_mode: str = "worker"
     # A device timestamp further in the future than this is treated as untrustworthy.
     recorded_at_max_future_skew_seconds: int = 300
     # Zone used to interpret calendar-date filters and relative due dates ("明日").
@@ -108,6 +114,8 @@ class Settings:
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
                 f"got {self.transcription_provider!r}"
             )
+        if self.retention_mode not in RETENTION_MODES:
+            raise ConfigError(f"AGENTCH_RETENTION_MODE must be one of {RETENTION_MODES}, got {self.retention_mode!r}")
         if self.diarizer not in DIARIZERS:
             raise ConfigError(f"AGENTCH_DIARIZER must be one of {DIARIZERS}; other diarizers are not implemented yet")
         if not 1 <= self.audio_retention_days <= MAX_AUDIO_RETENTION_DAYS:
@@ -149,9 +157,12 @@ class Settings:
         return ZoneInfo(self.timezone)
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+    def from_env(
+        cls, env: Mapping[str, str] | None = None, *, resolve_data_dir: bool = True
+    ) -> Settings:
         source = os.environ if env is None else env
         reader = _EnvReader(source)
+        data_dir = Path(source.get("AGENTCH_DATA_DIR", "data")).expanduser()
         vad = VadSettings(
             min_silence_ms=reader.integer("AGENTCH_VAD_MIN_SILENCE_MS", VadSettings.min_silence_ms),
             padding_ms=reader.integer("AGENTCH_VAD_PADDING_MS", VadSettings.padding_ms),
@@ -160,7 +171,7 @@ class Settings:
         )
         language = source.get("AGENTCH_TRANSCRIPTION_LANGUAGE", "ja").strip()
         return cls(
-            data_dir=Path(source.get("AGENTCH_DATA_DIR", "data")).expanduser().resolve(),
+            data_dir=data_dir.resolve() if resolve_data_dir else data_dir.absolute(),
             transcription_provider=reader.optional_text("AGENTCH_TRANSCRIPTION_PROVIDER"),
             openai_model=reader.optional_text("AGENTCH_OPENAI_MODEL"),
             openai_base_url=source.get("AGENTCH_OPENAI_BASE_URL", cls.openai_base_url),
@@ -175,6 +186,7 @@ class Settings:
             job_lease_seconds=reader.integer("AGENTCH_JOB_LEASE_SECONDS", cls.job_lease_seconds),
             worker_poll_seconds=reader.number("AGENTCH_WORKER_POLL_SECONDS", cls.worker_poll_seconds),
             purge_interval_seconds=reader.number("AGENTCH_PURGE_INTERVAL_SECONDS", cls.purge_interval_seconds),
+            retention_mode=source.get("AGENTCH_RETENTION_MODE", "").strip() or cls.retention_mode,
             timezone=source.get("AGENTCH_TIMEZONE", "UTC"),
             ffmpeg_path=source.get("AGENTCH_FFMPEG_PATH", "ffmpeg"),
             ffmpeg_timeout_seconds=reader.number("AGENTCH_FFMPEG_TIMEOUT_SECONDS", cls.ffmpeg_timeout_seconds),
