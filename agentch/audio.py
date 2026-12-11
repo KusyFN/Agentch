@@ -51,6 +51,10 @@ FFMPEG_PROTOCOL_WHITELIST = "file"
 # Demuxers for the audio containers accepted at intake (agentch.intake.ALLOWED_EXTENSIONS).
 # "mov" covers m4a/mp4/3gp, "matroska" covers webm, "ogg" covers opus.
 FFMPEG_FORMAT_WHITELIST = "wav,mp3,flac,ogg,matroska,webm,mov,mp4,m4a,3gp,aac,caf,amr"
+# Audio decoding is cheap; ffmpeg would otherwise size its decoder and filter thread pools
+# from the host's CPU count (which a container CPU quota does not hide). One thread each
+# keeps the worker's pid and memory footprint predictable under a Compose pids/memory cap.
+FFMPEG_THREADS = 1
 
 
 class FfmpegDecoder:
@@ -72,11 +76,18 @@ class FfmpegDecoder:
     def command(self, path: Path) -> list[str]:
         return [
             self._ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
+            # Global: threads for simple (-af/-ar resample) and complex filter graphs.
+            "-filter_threads", str(FFMPEG_THREADS),
+            "-filter_complex_threads", str(FFMPEG_THREADS),
             "-protocol_whitelist", FFMPEG_PROTOCOL_WHITELIST,
             "-format_whitelist", FFMPEG_FORMAT_WHITELIST,
+            # Input option (before -i): decoder threads.
+            "-threads", str(FFMPEG_THREADS),
             "-i", f"file:{path}",
             "-vn", "-sn", "-dn",
             "-t", str(self._max_duration_seconds + 1),
+            # Output option: encoder threads (pcm_s16le is single-threaded; this is explicit).
+            "-threads", str(FFMPEG_THREADS),
             "-ac", "1", "-ar", str(TARGET_SAMPLE_RATE), "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1",
         ]
 
