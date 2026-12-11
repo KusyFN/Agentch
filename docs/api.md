@@ -58,6 +58,20 @@ Every response that contains transcript or task text includes `content_notice`. 
 | `speaker_label` | `A`-`Z`, or `unknown` for segments without a label. |
 | `speaker_name` | Exact admin-assigned name (after NFKC normalization). |
 | `limit` (≤100), `offset` | Paging. `next_offset` is null on the last page. |
+| `order` | `time` (default): newest trusted recording first, unchanged. `relevance` (opt-in): the same matching segments, ranked by literal evidence (see below). Any other value is 422. |
+
+#### Opt-in literal relevance (`order=relevance`)
+
+`GET /v1/search?q=見積書 送付&order=relevance`, or the MCP tool `search_transcripts` with `{"query": "見積書 送付", "order": "relevance"}`.
+
+The candidate set is exactly the default one (all terms, escaped NFKC/casefold substring, date/speaker filters, erasure, `text_source`). Only the order changes. Rank keys, in order, computed in SQL on the normalized text that matched (current or explicitly requested original):
+
+1. `phrase`: a multi-term query appears contiguously (terms joined with nothing or one space). Always false for one term.
+2. `window_chars`: characters spanned by the **first** occurrence of each term (smaller first). For one term it is the term length.
+3. `match_permille`: share of the segment's characters covered by term occurrences, 0–1000 (higher first; overlapping terms can count twice and the value is capped).
+4. Ties: the default time order, then start offset and segment id, so `offset` pages are stable.
+
+These keys are returned per result as `"relevance": {"phrase": true, "window_chars": 5, "match_permille": 555}`, and the response gains `"order": "relevance"`. Default responses are unchanged. Limits: this is literal, not semantic. There is no morphology, reading (kana/kanji) or synonym equivalence, and negation is not understood. Dense fillers such as `えー` can outrank content words for one-character queries. Later occurrences don't tighten the window. Ranking still scans the matched rows linearly, with no index. The labeled synthetic comparison is in `tests/search_relevance_cases.py` and `tests/test_search_relevance.py`. That fixture is small and deliberately adversarial to the default order (each focused segment is older than its distractor), so its top-one result (time 0, relevance all non-limitation cases) holds by construction. It is a regression check of the rank keys, not a representative benchmark, and it says nothing about quality on real conversations.
 
 Each result contains:
 
@@ -229,6 +243,6 @@ Admin scope only (401 without a token, 403 for `ingest`/`read`). It reads stored
 
 ## MCP (`agentch mcp`)
 
-`agentch mcp` runs a stdio JSON-RPC server that implements `initialize`, `ping`, `tools/list` and `tools/call`. It advertises protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Its tools include `search_transcripts`, `list_recordings`, `get_transcript`, `get_segment_context`, `list_task_candidates` and `list_follow_ups`. All of them are read-only and call the HTTP read API with `AGENTCH_READ_TOKEN`.
+`agentch mcp` runs a stdio JSON-RPC server that implements `initialize`, `ping`, `tools/list` and `tools/call`. It advertises protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Its tools include `search_transcripts`, `list_recordings`, `get_transcript`, `get_segment_context`, `list_task_candidates` and `list_follow_ups`. All of them are read-only and call the HTTP read API with `AGENTCH_READ_TOKEN`. `search_transcripts` accepts `order` (`time` by default, or `relevance`), which is passed through to `GET /v1/search`.
 
 Display-name search can match the same name in different recordings; it is not an identity lookup. Reassigning a source segment can also reassign a first-person candidate derived from that segment.

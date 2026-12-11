@@ -63,6 +63,13 @@ def search(
         default="current",
         description="current: human correction where one is in force; original: the machine transcript only.",
     ),
+    order: Literal["time", "relevance"] = Query(
+        default="time",
+        description=(
+            "time (default): newest trusted recording first. relevance: same matches, ranked by literal "
+            "evidence (contiguous phrase, then tight term window, then match share); ties keep time order."
+        ),
+    ),
     conn: sqlite3.Connection = Depends(get_connection),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
@@ -79,16 +86,24 @@ def search(
         limit=limit + 1,
         offset=offset,
         text_source=text_source,
+        order=order,
     )
     rows, next_offset = _page(queries.search_segments(conn, filters), limit, offset)
     original = text_source == queries.TEXT_SOURCE_ORIGINAL
-    return {
-        "content_notice": UNTRUSTED_CONTENT_NOTICE,
-        "terms": terms,
-        "text_source": text_source,
-        "results": [segment_view(row, terms, original=original) for row in rows],
-        "next_offset": next_offset,
-    }
+    results = [segment_view(row, terms, original=original) for row in rows]
+    body: dict[str, Any] = {"content_notice": UNTRUSTED_CONTENT_NOTICE, "terms": terms, "text_source": text_source}
+    if order == queries.ORDER_RELEVANCE:
+        # Only added on opt-in, so the default response shape is unchanged.
+        body["order"] = order
+        for result, row in zip(results, rows):
+            result["relevance"] = {
+                "phrase": bool(row["rank_phrase"]),
+                "window_chars": row["rank_window_chars"],
+                "match_permille": row["rank_match_permille"],
+            }
+    body["results"] = results
+    body["next_offset"] = next_offset
+    return body
 
 
 @router.get("/v1/recordings")

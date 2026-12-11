@@ -36,7 +36,7 @@ This page lists what has **not** been verified. All automated tests use syntheti
 
 ## Japanese text processing
 
-- Search is substring matching on NFKC-normalized text. There is no morphological analysis, no reading (kana/kanji) equivalence, no synonym handling and no relevance ranking (results are ordered by time).
+- Search is substring matching on NFKC-normalized text. There is no morphological analysis, no reading (kana/kanji) equivalence, and no synonym handling. Results are ordered by time by default. Opt-in `order=relevance` is a literal ranking based on phrase, term window and match share. It has only been evaluated on a small synthetic labeled fixture that is deliberately adversarial to time order (so its top-one result holds by construction and is not a representative benchmark), not on real conversations, and it makes no semantic claim. No timing benchmark has been measured.
 - Task extraction uses fixed Japanese and English patterns. It will miss many phrasings and will produce some false positives. Year inference for dates like "12月15日" is a heuristic, and its basis is reported.
 
 ## Not covered by automated tests
