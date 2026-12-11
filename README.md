@@ -36,6 +36,8 @@ AGENTCH_INGEST_TOKEN=... agentch ingest ./synthetic.wav --recorded-at 2026-12-01
 curl -H "Authorization: Bearer $READ_TOKEN" 'http://127.0.0.1:8080/v1/search?q=見積書'
 ```
 
+Fallback for an Auday batch-export ZIP (one M4A per hour): `AGENTCH_INGEST_TOKEN=... agentch import-auday export.zip`. Recording times stay unknown unless you pass an authoritative `--timestamps` mapping; see [docs/operations.md](docs/operations.md#auday-batch-export-import-fallback). It is not proof of unattended or physical-device compatibility.
+
 ffmpeg must be on `PATH` for the worker (the Docker image includes it).
 
 ### Docker
