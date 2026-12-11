@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from conftest import Harness, standard_wav, texts_script
 
-from agentch.db import init_db
+from agentch.db import SCHEMA_VERSION, init_db
 from agentch.due_recheck import recheck_legacy_due_dates
 from agentch.mcp_server import McpServer
 from agentch.providers import FakeTranscriptionProvider
@@ -255,7 +255,7 @@ def test_version_3_archive_upgrades_without_changing_data_and_gates_legacy_relat
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION
         assert _row_dict(conn, recording_id) == version_3_archive["recording_before"]  # nothing rewritten
         assert conn.execute(
             "SELECT COUNT(*) FROM task_candidates WHERE due_date_reference IS NOT NULL"

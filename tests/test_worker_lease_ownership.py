@@ -16,7 +16,7 @@ from conftest import Harness, WaveDecoder, standard_wav
 
 from agentch.audio import AudioDecodeError, PcmAudio
 from agentch.config import ConfigError, Settings
-from agentch.db import connect, init_db
+from agentch.db import SCHEMA_VERSION, connect, init_db
 from agentch.jobs import INFLIGHT_UNCERTAIN_REASON
 from agentch.providers import (
     ChunkContext,
@@ -193,6 +193,6 @@ def test_version_1_database_gains_lease_columns(tmp_path: Path) -> None:
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)")}
         assert {"lease_generation", "inflight_chunk_id"} <= columns
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 5
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION
     finally:
         conn.close()

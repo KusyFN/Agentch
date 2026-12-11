@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -50,6 +50,11 @@ _MIGRATION_4_TO_5 = (
 _BACKFILL_SPEAKER_IDS = (
     "UPDATE recording_speakers SET speaker_id = 'spk_' || lower(hex(randomblob(16))) WHERE speaker_id IS NULL"
 )
+
+# Version 5 -> 6 adds the append-only segment_revisions history (admin transcript
+# corrections) and triggers that keep it and the transcribed segment text immutable.
+# No existing row is changed: the new table and triggers are created by SCHEMA, so the
+# step only records the new version.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -218,6 +223,37 @@ CREATE TABLE IF NOT EXISTS task_candidates (
     due_date_reference TEXT
 );
 CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
+
+-- Append-only history of human transcript corrections. The machine transcript stays in
+-- segments.text; the latest event per segment decides the current text: 'correct' uses
+-- this row's text, 'clear' falls back to the original. Normal API operations only append.
+-- Explicit archive erasure is a separate operation and must be able to delete sensitive text.
+CREATE TABLE IF NOT EXISTS segment_revisions (
+    id INTEGER PRIMARY KEY,
+    segment_id INTEGER NOT NULL REFERENCES segments(id),
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    -- 1, 2, ... per segment, in event order.
+    version INTEGER NOT NULL CHECK (version >= 1),
+    action TEXT NOT NULL CHECK (action IN ('correct', 'clear')),
+    text TEXT,
+    text_norm TEXT,
+    note TEXT,
+    created_at_ms INTEGER NOT NULL,
+    -- Admin token that recorded the event (provenance only).
+    created_by_token_id INTEGER REFERENCES api_tokens(id),
+    CHECK ((action = 'correct' AND text IS NOT NULL AND text_norm IS NOT NULL)
+           OR (action = 'clear' AND text IS NULL AND text_norm IS NULL)),
+    UNIQUE (segment_id, version)
+);
+
+CREATE TRIGGER IF NOT EXISTS segment_revisions_no_update BEFORE UPDATE ON segment_revisions
+BEGIN SELECT RAISE(ABORT, 'segment_revisions is append-only'); END;
+-- The transcribed text and its citation offsets never change after insert.
+CREATE TRIGGER IF NOT EXISTS segments_source_immutable
+BEFORE UPDATE OF text, text_norm, start_ms, end_ms, recording_id, chunk_id ON segments
+WHEN NEW.text IS NOT OLD.text OR NEW.text_norm IS NOT OLD.text_norm OR NEW.start_ms IS NOT OLD.start_ms
+     OR NEW.end_ms IS NOT OLD.end_ms OR NEW.recording_id IS NOT OLD.recording_id OR NEW.chunk_id IS NOT OLD.chunk_id
+BEGIN SELECT RAISE(ABORT, 'segment source text and offsets are immutable; append a revision instead'); END;
 """
 
 
@@ -256,7 +292,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -4 database in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -5 database in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -289,6 +325,8 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                     conn.execute(statement)
                 conn.execute(_BACKFILL_SPEAKER_IDS)
             version = 5
+        if version == 5:
+            version = 6  # segment_revisions and its triggers are created by SCHEMA
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

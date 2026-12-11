@@ -52,6 +52,10 @@ def search(
     speaker_name: str | None = Query(default=None, min_length=1, max_length=64),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10_000),
+    text_source: Literal["current", "original"] = Query(
+        default="current",
+        description="current: human correction where one is in force; original: the machine transcript only.",
+    ),
     conn: sqlite3.Connection = Depends(get_connection),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
@@ -67,12 +71,15 @@ def search(
         speaker_name_norm=normalize_for_search(clean_text(speaker_name)) if speaker_name else None,
         limit=limit + 1,
         offset=offset,
+        text_source=text_source,
     )
     rows, next_offset = _page(queries.search_segments(conn, filters), limit, offset)
+    original = text_source == queries.TEXT_SOURCE_ORIGINAL
     return {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "terms": terms,
-        "results": [segment_view(row, terms) for row in rows],
+        "text_source": text_source,
+        "results": [segment_view(row, terms, original=original) for row in rows],
         "next_offset": next_offset,
     }
 
@@ -118,6 +125,39 @@ def list_segments(
         "recording_id": recording_id,
         "segments": [segment_view(row) for row in rows],
         "next_offset": next_offset,
+    }
+
+
+MAX_CONTEXT_SEGMENTS = 3
+
+
+@router.get("/v1/recordings/{recording_id}/segments/{segment_id}")
+def get_segment_context(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    before: int = Query(default=1, ge=0, le=MAX_CONTEXT_SEGMENTS),
+    after: int = Query(default=1, ge=0, le=MAX_CONTEXT_SEGMENTS),
+    include_original: bool = Query(
+        default=False, description="Also return the superseded machine text of the cited segment as a distinct field."
+    ),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """One cited segment's text with a small, capped window of neighbouring segments. Text only."""
+    row = queries.get_segment(conn, recording_id, segment_id)
+    if row is None:
+        raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
+    earlier, more_before, later, more_after = queries.segment_neighbors(conn, row, before=before, after=after)
+    return {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE,
+        "recording_id": recording_id,
+        "segment": segment_view(row, include_original=include_original),
+        "context": {
+            "max_per_side": MAX_CONTEXT_SEGMENTS,
+            "before": [segment_view(r) for r in earlier],
+            "after": [segment_view(r) for r in later],
+            "more_before": more_before,
+            "more_after": more_after,
+        },
     }
 
 

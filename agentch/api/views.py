@@ -137,7 +137,47 @@ def citation_view(recording_id: str, segment_id: int, start_ms: int, end_ms: int
     }
 
 
-def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, Any]:
+TEXT_KIND_MACHINE = "machine_transcript"
+TEXT_KIND_HUMAN = "human_correction"
+
+
+def revision_ref(recording_id: str, segment_id: int, version: int) -> str:
+    return f"agentch:{recording_id}/segments/{segment_id}/revisions/{version}"
+
+
+def correction_in_force(row: sqlite3.Row) -> bool:
+    return row["revision_action"] == "correct"
+
+
+def transcript_view(row: sqlite3.Row, *, original: bool = False) -> dict[str, Any]:
+    """Which text is shown and why. No confidence score is reported; none is known.
+
+    kind is 'human_correction' when an admin correction is in force (and the original was
+    not explicitly requested), else 'machine_transcript'. history_version is the latest
+    revision event (correction or clear) or null when the segment was never revised.
+    """
+    corrected = correction_in_force(row)
+    shows_correction = corrected and not original
+    version = row["revision_version"]
+    return {
+        "kind": TEXT_KIND_HUMAN if shows_correction else TEXT_KIND_MACHINE,
+        "source": "original" if original else "current",
+        "version": version if shows_correction else None,
+        "corrected_at": iso_from_ms(row["revision_created_at_ms"]) if shows_correction else None,
+        "evidence_ref": (
+            revision_ref(row["recording_id"], row["segment_id"], version) if shows_correction else None
+        ),
+        # True when this is original text that a correction currently supersedes.
+        "superseded": original and corrected,
+        "history_version": version,
+    }
+
+
+def segment_view(
+    row: sqlite3.Row, terms: list[str] | None = None, *, original: bool = False, include_original: bool = False
+) -> dict[str, Any]:
+    """original=True shows the immutable machine text (a distinct source); otherwise the current text."""
+    text = row["original_text"] if original else row["text"]
     view: dict[str, Any] = {
         "citation": citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
         **speech_time_view(row),
@@ -145,11 +185,14 @@ def segment_view(row: sqlite3.Row, terms: list[str] | None = None) -> dict[str, 
             row["speaker_label"], row["speaker_display_name"], row["speaker_id"],
             speaker_relation(row["speaker_label"], row["speaker_is_self"], row["self_label"]),
         ),
+        "transcript": transcript_view(row, original=original),
     }
+    if include_original and not original and correction_in_force(row):
+        view["original"] = {"kind": TEXT_KIND_MACHINE, "superseded": True, "text": row["original_text"]}
     if terms is None:
-        view["text"] = row["text"]
+        view["text"] = text
     else:
-        snippet, truncated = build_snippet(row["text"], terms)
+        snippet, truncated = build_snippet(text, terms)
         view["snippet"] = snippet
         view["snippet_truncated"] = truncated
     return view
@@ -226,6 +269,18 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
         "source": {
             **citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
             **speech_time_view(row),
+            # Tasks were extracted from the machine transcript and are never regenerated. When
+            # an admin correction is now in force for the source segment, it is flagged here
+            # (with its evidence ref) instead of silently rewriting the task text.
+            "evidence": {
+                "extracted_from": TEXT_KIND_MACHINE,
+                "segment_corrected": correction_in_force(row),
+                "correction_version": row["revision_version"] if correction_in_force(row) else None,
+                "correction_ref": (
+                    revision_ref(row["recording_id"], row["segment_id"], row["revision_version"])
+                    if correction_in_force(row) else None
+                ),
+            },
         },
         "review": {
             "state": row["review_state"],

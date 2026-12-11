@@ -31,7 +31,7 @@ def test_initialize_and_list_read_only_tools(harness: Harness) -> None:
     tools = _call(server, 2, "tools/list")["result"]["tools"]
     assert {tool["name"] for tool in tools} == {
         "search_transcripts", "list_recordings", "get_transcript", "list_task_candidates",
-        "list_follow_ups",
+        "list_follow_ups", "get_segment_context",
     }
     assert all(tool["annotations"]["readOnlyHint"] is True for tool in tools)
 
