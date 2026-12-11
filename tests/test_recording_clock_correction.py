@@ -432,6 +432,17 @@ def _rewind(conn: sqlite3.Connection, table: str, ddl: str) -> None:
     conn.execute(f"ALTER TABLE {table}_v7 RENAME TO {table}")
 
 
+def _drop_schema_11_objects(conn: sqlite3.Connection) -> None:
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'streaming\\_analysis\\_checkpoints\\_%' ESCAPE '\\'"
+    )]
+    assert len(names) == 6  # guard + five cleanup triggers; fails loudly if schema 11 changes
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM streaming_analysis_checkpoints").fetchone()[0] == 0
+    conn.execute("DROP TABLE streaming_analysis_checkpoints")
+
+
 def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Harness) -> None:
     trusted = _transcribed(harness, ["明日までに送ります。", "2026-12-03までに提出します。"], seed=409, recorded_at=_START)
     unknown = _transcribed(harness, ["明日までに確認します。"], seed=410)
@@ -446,6 +457,8 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
         # did not have these cross-table triggers on the task table being rebuilt.
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_insert")
         conn.execute("DROP TRIGGER IF EXISTS task_due_revalidations_mutation_delete")
+        # Nor the schema 11 checkpoint table and its triggers (whose bodies reference recordings).
+        _drop_schema_11_objects(conn)
         _rewind(conn, "recordings", _V7_RECORDINGS_DDL)
         _rewind(conn, "task_candidates", _V7_TASKS_DDL)
         for name in ("recording_clock_revisions", "task_due_revalidations"):
@@ -460,13 +473,14 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 10
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 11
         assert _snapshot(conn) == before
         assert conn.execute(
             "SELECT clock_revision, clock_start_at_ms, clock_end_at_ms, audio_expiry_clock_revision FROM recordings"
         ).fetchall() == [(0, None, None, None)] * 2
         assert {r[0] for r in conn.execute("SELECT due_clock_revision FROM task_candidates")} == {0}
         assert conn.execute("SELECT COUNT(*) FROM recording_clock_revisions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM streaming_analysis_checkpoints").fetchone()[0] == 0
     finally:
         conn.close()
     for recording_id, view in views_before.items():

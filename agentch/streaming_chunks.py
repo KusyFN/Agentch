@@ -19,6 +19,10 @@ Decoding twice costs CPU, not memory. Pass 2 must reproduce pass 1 exactly
 (same sample count and CRC-32 of the PCM), otherwise the chunks would not match
 what VAD analysed and :class:`DecodeMismatchError` is raised.
 
+The worker may store a completed pass 1 as a small validated checkpoint
+(:mod:`agentch.analysis_checkpoint`) so a retry during pass 2 skips it; pass 2 itself
+always runs from the first sample and still verifies the stored count and CRC-32.
+
 All sample/ms conversions are integer: a chunk [start_ms, end_ms) covers samples
 [start_ms * rate // 1000, end_ms * rate // 1000), the same as ``write_wav_slice``.
 """
@@ -26,6 +30,8 @@ All sample/ms conversions are integer: a chunk [start_ms, end_ms) covers samples
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -74,7 +80,11 @@ class BlockStream(Protocol):
 
 
 class PcmBlockSource(Protocol):
-    """Opens a fresh (not yet started) decoder stream over a stored original; called once per pass."""
+    """Opens a fresh (not yet started) decoder stream over a stored original; called once per pass.
+
+    A source may also define ``checkpoint_fingerprint() -> str`` describing its decode semantics.
+    Only such sources get a durable pass-1 checkpoint; without it both passes always run.
+    """
 
     def open(self, path: Path) -> BlockStream: ...
 
@@ -95,6 +105,22 @@ class FfmpegBlockSource:
             self._decoder, path, max_samples=self._max_samples,
             idle_timeout_seconds=self._idle, absolute_timeout_seconds=self._absolute,
         )
+
+    def checkpoint_fingerprint(self) -> str:
+        """Identity of the decode semantics, for reusing a stored pass-1 result (agentch.analysis_checkpoint).
+
+        Covers the exact ffmpeg argv (binary path, thread counts, whitelists, -t cap, output format and
+        rate) with a fixed placeholder input, plus the stream's sample cap and this module's version.
+        Timeouts are excluded: they bound a run but do not change its output. An ffmpeg binary upgraded
+        in place at the same path is not visible here; pass 2's sample-count and CRC-32 check against the
+        stored analysis catches any output change and discards the checkpoint.
+        """
+        payload = {
+            "source": "ffmpeg-block-stream/1",
+            "argv": self._decoder.command(Path("<original>")),
+            "max_samples": self._max_samples,
+        }
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
 
 class DecodeMismatchError(DecoderUnavailableError):

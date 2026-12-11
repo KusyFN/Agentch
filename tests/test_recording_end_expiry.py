@@ -179,6 +179,17 @@ def _snapshot(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
     return snapshot
 
 
+def _drop_schema_11_objects(conn: sqlite3.Connection) -> None:
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'streaming\\_analysis\\_checkpoints\\_%' ESCAPE '\\'"
+    )]
+    assert len(names) == 6  # guard + five cleanup triggers; fails loudly if schema 11 changes
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM streaming_analysis_checkpoints").fetchone()[0] == 0
+    conn.execute("DROP TABLE streaming_analysis_checkpoints")
+
+
 def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: Harness) -> None:
     texts: dict[str, list[str]] = {}
     worker = harness.make_worker(FakeTranscriptionProvider(script=texts_script(texts)))
@@ -193,6 +204,9 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
+        # A version 6 archive predates schema 11: remove its checkpoint table and the triggers
+        # whose bodies reference recordings before the table is rebuilt (init_db recreates them).
+        _drop_schema_11_objects(conn)
         conn.execute(_V6_RECORDINGS_DDL)
         columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(recordings_v6)"))
         conn.execute(f"INSERT INTO recordings_v6 ({columns}) SELECT {columns} FROM recordings")
@@ -208,7 +222,7 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 10
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 11
         assert _snapshot(conn) == before
         new_values = conn.execute(f"SELECT {', '.join(_SCHEMA_7_COLUMNS)} FROM recordings").fetchall()
         assert new_values == [(None, None, None, None)] * 2
@@ -220,6 +234,7 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
         assert v8_values == [(0, None, None, None, None)] * 2
         assert conn.execute("SELECT COUNT(*) FROM recording_clock_revisions").fetchone()[0] == 0
         assert {r[0] for r in conn.execute("SELECT due_clock_revision FROM task_candidates")} <= {0}
+        assert conn.execute("SELECT COUNT(*) FROM streaming_analysis_checkpoints").fetchone()[0] == 0
     finally:
         conn.close()
     for recording_id, view in views_before.items():

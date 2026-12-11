@@ -85,6 +85,8 @@ def _purge_one(
     complete = _delete_chunk_dir(store, recording_id) and complete
     newly_purged = False
     with transaction(conn):
+        # Expired audio: its pass-1 analysis checkpoint goes too, even if a file deletion failed.
+        conn.execute("DELETE FROM streaming_analysis_checkpoints WHERE recording_id = ?", (recording_id,))
         if complete:
             newly_purged = conn.execute(
                 "UPDATE recordings SET audio_purged_at_ms = ? WHERE id = ? AND audio_purged_at_ms IS NULL",
@@ -100,6 +102,8 @@ def _purge_one(
 
 def _clean_purged_stragglers(conn: sqlite3.Connection, store: AudioStore, now_ms: int) -> int:
     """Removes audio that reappeared for already purged recordings. Returns registered files deleted."""
+    # Pass-1 checkpoints need no sweep here: the schema 11 triggers drop them on purge, expiry
+    # shortening, original deletion and erasure, and _purge_one drops them for every expired recording.
     deleted = 0
     late_rows = conn.execute(
         """SELECT DISTINCT f.recording_id FROM audio_files f JOIN recordings r ON r.id = f.recording_id

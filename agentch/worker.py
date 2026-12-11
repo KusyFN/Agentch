@@ -25,6 +25,10 @@ Re-billing is avoided per chunk: a chunk's segments, its 'transcribed' status
 and its usage event are written in one transaction, and retries skip chunks
 that are already transcribed. Speaker labels and task candidates are written
 together with the final status, so they are produced exactly once.
+
+Streaming pass-1 checkpoint (agentch.analysis_checkpoint): written, reused-and-rejected and
+deleted only through the same lease-fenced transactions; deleted together with chunk
+registration and with every failure. It never changes when or how often a provider is called.
 """
 
 from __future__ import annotations
@@ -51,10 +55,23 @@ from agentch.audio import (
     plan_chunks,
     write_wav_slice,
 )
+from agentch.analysis_checkpoint import (
+    CheckpointRejected,
+    SourceIdentity,
+    analysis_fingerprint,
+    current_source_identity,
+    delete_checkpoint,
+    file_sha256,
+    insert_checkpoint,
+    load_checkpoint_row,
+    validate_checkpoint,
+)
 from agentch.streaming_chunks import (
     ChunkBudgetExceededError,
+    DecodeMismatchError,
     InsufficientStorageError,
     PcmBlockSource,
+    StreamAnalysis,
     analyze_pcm_stream,
     plan_files,
     reserve_chunk_files,
@@ -298,6 +315,7 @@ class Worker:
                     job, "status = 'failed', lease_expires_at_ms = NULL, last_error = :reason, updated_at_ms = :now",
                     reason=reason[:_MAX_ERROR_LENGTH], now=now_ms,
                 )
+                delete_checkpoint(self._conn, job.recording_id)  # a failed job keeps no pass-1 checkpoint
                 self._conn.execute(
                     "UPDATE recordings SET status = 'failed', failure_reason = ? WHERE id = ? AND status != 'transcribed'",
                     (reason[:_MAX_ERROR_LENGTH], job.recording_id),
@@ -417,6 +435,11 @@ class Worker:
         derived bytes, and free disk space (reserved per file). The lease is renewed
         before each pass and, throttled, while blocks arrive; each pass is also bounded
         by the decoder's idle and absolute timeouts.
+
+        After a verified pass 1 whose plan fits the budgets, its small result is stored as a
+        lease-fenced checkpoint. A later attempt for the same original, decoder and analysis
+        configuration skips pass 1; pass 2 always runs from the start into a fresh generation
+        directory, and a pass-2 decode mismatch deletes the checkpoint.
         """
         recording_id = job.recording_id
         assert self._block_source is not None
@@ -424,10 +447,19 @@ class Worker:
         heartbeat = self._lease_heartbeat(job)
 
         self._renew_lease(job)
-        analysis = analyze_pcm_stream(
-            self._block_source.open(path), self._settings.vad,
-            max_samples=max_samples, sample_rate=TARGET_SAMPLE_RATE, progress=heartbeat,
-        )
+        # Durable pass-1 boundary (agentch.analysis_checkpoint): only a completed, validated pass 1 of
+        # the same original, decoder and analysis configuration is reused. Pass 2 always restarts at 0.
+        fingerprints = self._checkpoint_fingerprints(max_samples)
+        identity = self._checkpoint_identity(recording_id, path) if fingerprints is not None else None
+        analysis: StreamAnalysis | None = None
+        if fingerprints is not None and identity is not None:
+            analysis = self._load_checkpoint(job, path, identity, fingerprints, max_samples)
+        reused = analysis is not None
+        if analysis is None:
+            analysis = analyze_pcm_stream(
+                self._block_source.open(path), self._settings.vad,
+                max_samples=max_samples, sample_rate=TARGET_SAMPLE_RATE, progress=heartbeat,
+            )
         vad = analysis.vad
         plans = plan_chunks(vad.regions, self._settings.vad.max_chunk_ms)
         files = plan_files(
@@ -439,6 +471,10 @@ class Worker:
         # Confirm ownership before touching storage. Files go only into this claim's own
         # generation directory, so a stale or newer worker can never delete or clobber them.
         self._renew_lease(job)
+        # No checkpoint for an empty plan (no speech, no provider work): a resumed empty result would
+        # register no chunks and so skip the pass-2 decode verification entirely.
+        if fingerprints is not None and identity is not None and not reused and files:
+            self._save_checkpoint(job, identity, fingerprints, analysis)
         generation = job.lease_generation
         self._cleanup_older_generations(job)
         written: list[tuple[int, int, int, str, int]] = []
@@ -453,7 +489,18 @@ class Worker:
             paths = [directory / relative_path.rsplit("/", 1)[1] for relative_path in relative_paths]
             reserve_chunk_files(paths, files, min_free_bytes=self._settings.min_free_disk_bytes)
             if files:
-                sizes = write_planned_chunks(self._block_source.open(path), files, paths, analysis, progress=heartbeat)
+                try:
+                    sizes = write_planned_chunks(
+                        self._block_source.open(path), files, paths, analysis, progress=heartbeat
+                    )
+                except DecodeMismatchError:
+                    # The decode no longer reproduces the stored (or just computed) analysis: never
+                    # reuse it. The retry reruns pass 1.
+                    try:
+                        self._clear_checkpoint(job)
+                    except LeaseLostError:
+                        pass  # the newer owner decides; the mismatch is reported below
+                    raise
                 written = [
                     (item.plan.index, item.plan.start_ms, item.plan.end_ms, relative_path, size)
                     for item, relative_path, size in zip(files, relative_paths, sizes, strict=True)
@@ -468,11 +515,99 @@ class Worker:
                 self._discard_generation(recording_id, generation)
         if registered:
             logger.info(
-                "recording %s: %d speech chunks (%d bytes), %d of %d ms kept (threshold %.1f dBFS), streamed",
+                "recording %s: %d speech chunks (%d bytes), %d of %d ms kept (threshold %.1f dBFS), streamed%s",
                 recording_id, len(files), sum(item[4] for item in written), vad.speech_ms, analysis.duration_ms,
-                vad.threshold_dbfs,
+                vad.threshold_dbfs, " (pass 1 reused from checkpoint)" if reused else "",
             )
         return self._load_chunks(recording_id)
+
+    # --- pass-1 checkpoint (agentch.analysis_checkpoint) -------------------------------------
+
+    def _checkpoint_fingerprints(self, max_samples: int) -> tuple[str, str] | None:
+        """(decoder, analysis) fingerprints, or None when the block source cannot describe its decode."""
+        fingerprint = getattr(self._block_source, "checkpoint_fingerprint", None)
+        if not callable(fingerprint):
+            return None
+        decoder_fp = fingerprint()
+        if not isinstance(decoder_fp, str) or not decoder_fp:
+            return None
+        return decoder_fp, analysis_fingerprint(
+            self._settings.vad, sample_rate=TARGET_SAMPLE_RATE, max_samples=max_samples
+        )
+
+    def _checkpoint_identity(self, recording_id: str, path: Path) -> SourceIdentity | None:
+        identity = current_source_identity(self._conn, recording_id)
+        if identity is None or self._store.resolve(identity.relative_path) != path:
+            return None
+        return identity
+
+    def _load_checkpoint(
+        self, job: ClaimedJob, path: Path, identity: SourceIdentity, fingerprints: tuple[str, str], max_samples: int
+    ) -> StreamAnalysis | None:
+        """Returns a validated stored pass-1 result, or None (after deleting any rejected row)."""
+        row = load_checkpoint_row(self._conn, job.recording_id)
+        if row is None:
+            return None
+        try:
+            analysis = validate_checkpoint(
+                row, identity=identity, decoder_fingerprint=fingerprints[0], analysis_fp=fingerprints[1],
+                lease_generation=job.lease_generation, sample_rate=TARGET_SAMPLE_RATE, max_samples=max_samples,
+                max_regions=self._settings.max_chunks_per_recording, vad=self._settings.vad,
+            )
+            try:
+                if path.stat().st_size != identity.byte_size:
+                    raise CheckpointRejected("original_size")
+                if file_sha256(path) != identity.content_sha256:
+                    raise CheckpointRejected("original_content")
+            except OSError:
+                raise CheckpointRejected("original_unreadable") from None
+        except CheckpointRejected as exc:
+            logger.warning(
+                "recording %s: discarded pass-1 checkpoint (%s); rerunning the analysis", job.recording_id, exc.reason
+            )
+            self._clear_checkpoint(job)
+            return None
+        logger.info(
+            "recording %s: reusing completed pass-1 analysis of generation %d; pass 2 starts from the beginning",
+            job.recording_id, row["lease_generation"],
+        )
+        return analysis
+
+    def _save_checkpoint(
+        self, job: ClaimedJob, identity: SourceIdentity, fingerprints: tuple[str, str], analysis: StreamAnalysis
+    ) -> None:
+        """Stores the verified pass-1 result in one fenced transaction, after a retention re-check."""
+        recording_id = job.recording_id
+        now_ms = self._now_ms()
+        with transaction(self._conn):
+            self._update_owned_job(job, "updated_at_ms = :now", now=now_ms)
+            recording = self._conn.execute(
+                "SELECT audio_expires_at_ms, audio_purged_at_ms FROM recordings WHERE id = ?", (recording_id,)
+            ).fetchone()
+            if recording is None:
+                raise PermanentJobError("recording no longer exists")
+            if recording["audio_purged_at_ms"] is not None or recording["audio_expires_at_ms"] <= now_ms:
+                raise PermanentJobError(AUDIO_EXPIRED_REASON)
+            if current_source_identity(self._conn, recording_id) != identity:
+                return  # the stored original changed during pass 1; keep nothing
+            blocked = self._conn.execute(
+                """SELECT 1 WHERE EXISTS (SELECT 1 FROM chunks WHERE recording_id = :r)
+                       OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = :r)
+                       OR EXISTS (SELECT 1 FROM segment_erasures WHERE recording_id = :r)""",
+                {"r": recording_id},
+            ).fetchone()
+            if blocked is not None:
+                return
+            insert_checkpoint(
+                self._conn, recording_id, lease_generation=job.lease_generation, identity=identity,
+                decoder_fingerprint=fingerprints[0], analysis_fp=fingerprints[1], analysis=analysis, now_ms=now_ms,
+            )
+
+    def _clear_checkpoint(self, job: ClaimedJob) -> None:
+        """Deletes the recording's pass-1 checkpoint in a fenced transaction (LeaseLostError if replaced)."""
+        with transaction(self._conn):
+            self._update_owned_job(job, "updated_at_ms = :now", now=self._now_ms())
+            delete_checkpoint(self._conn, job.recording_id)
 
     def _generation_referenced(self, recording_id: str, generation: int) -> bool:
         """True if any audio_files row (deleted or not) points into this generation directory."""
@@ -546,6 +681,8 @@ class Worker:
         now_ms = self._now_ms()
         with transaction(self._conn):
             self._update_owned_job(job, "updated_at_ms = :now", now=now_ms)
+            # Publishing chunks ends the pass-1 checkpoint's purpose; it goes in this same transaction.
+            delete_checkpoint(self._conn, recording_id)
             if self._conn.execute("SELECT 1 FROM chunks WHERE recording_id = ?", (recording_id,)).fetchone():
                 # Another worker registered identical (deterministic) chunks meanwhile.
                 return False
