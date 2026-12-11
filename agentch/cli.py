@@ -29,9 +29,10 @@ from agentch.auday_import import (
 )
 from agentch.auth import SCOPES, create_token, list_tokens, revoke_token
 from agentch.config import ConfigError, Settings
-from agentch.db import connect, init_db
+from agentch.db import connect, init_db, transaction
 from agentch.due_recheck import recheck_legacy_due_dates
 from agentch.retention import purge_expired_audio
+from agentch.segment_erasure import MAX_MANIFEST_BYTES, ManifestError, apply_manifest, export_manifest
 from agentch.storage import AudioStore
 from agentch.timeutil import iso_from_ms, to_ms, utc_now
 
@@ -127,6 +128,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES, help="max decompressed bytes for the archive"
     )
     auday.set_defaults(handler=_import_auday)
+
+    manifest = commands.add_parser(
+        "erasure-manifest",
+        help="export or re-apply transcript erasures (offline; for restoring backups)",
+        description=(
+            "Identity-only list of recording-wide and per-segment transcript erasures plus id high-water marks "
+            "(no text, notes or names). Run with the API, worker and every agent client stopped. 'apply' is all "
+            "or nothing: any entry that does not match exactly is reported and nothing is changed."
+        ),
+    )
+    manifest_commands = manifest.add_subparsers(required=True, metavar="action")
+    manifest_export = manifest_commands.add_parser("export", help="write the manifest of this database (mode 0600)")
+    manifest_export.add_argument("output", type=Path)
+    manifest_export.set_defaults(handler=_manifest_export)
+    manifest_apply = manifest_commands.add_parser("apply", help="re-apply a manifest to a restored database")
+    manifest_apply.add_argument("input", type=Path)
+    apply_mode = manifest_apply.add_mutually_exclusive_group()
+    apply_mode.add_argument("--dry-run", action="store_true", help="report only; always rolls back (the default)")
+    apply_mode.add_argument(
+        "--confirm-to-apply", action="store_true", help="actually change the database (otherwise a dry run)"
+    )
+    manifest_apply.set_defaults(handler=_manifest_apply)
 
     mcp = commands.add_parser("mcp", help="run the read-only MCP server on stdio")
     mcp.set_defaults(handler=_mcp)
@@ -248,6 +271,48 @@ def _import_auday(args: argparse.Namespace, transport: httpx.BaseTransport | Non
         report = import_auday_zip(args.zip_path, client, token, limits=limits, timestamps=timestamps)
     print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
     return 0 if report.ok else 1
+
+
+class _DryRun(Exception):
+    pass
+
+
+def _manifest_export(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    with transaction(conn):  # one consistent snapshot
+        document = export_manifest(conn)
+    fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(document, out, indent=2, sort_keys=True)
+    print(json.dumps({"recordings": len(document["recordings"]), "segments": len(document["segments"])}))
+    return 0
+
+
+def _manifest_apply(args: argparse.Namespace) -> int:
+    dry_run = not args.confirm_to_apply
+    try:
+        with args.input.open("rb") as f:
+            raw = f.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise ValueError("manifest too large")
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"erasure-manifest: cannot read manifest: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    _, conn = _open_db()
+    try:
+        with transaction(conn):
+            report = apply_manifest(conn, document, now_ms=to_ms(utc_now()))
+            if dry_run:
+                raise _DryRun
+    except _DryRun:
+        print(json.dumps({"dry_run": True, "applied": False, **report}, indent=2))
+        return 0
+    except ManifestError as exc:
+        print(json.dumps({"applied": False, "problems": exc.problems}, indent=2))
+        return 1
+    print(json.dumps({"dry_run": False, "applied": True, **report}, indent=2))
+    return 0
 
 
 def _mcp(args: argparse.Namespace) -> int:

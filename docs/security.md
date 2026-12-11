@@ -44,6 +44,30 @@ An admin can delete all transcript text of one recording. This is text deletion 
 - **Marker**: `transcript_erasures` stores erasure id, time, counts and token id only. Read views show `transcript_erasure` on the recording; segments, search, tasks, follow-ups, revisions and MCP return nothing for it.
 - **No repopulation**: triggers refuse inserts into segments, segment_revisions, task_candidates and recording_speakers for an erased recording, refuse status changes of it, and refuse updating or deleting the marker. Ingest dedup returns the existing recording, and job retry refuses transcribed recordings.
 
+## Transcript erasure (FR-07, per segment)
+
+`POST /v1/admin/recordings/{id}/segments/{segment_id}/erasure/preview` and `.../erasure` (see [api.md](api.md)) work like the recording-wide pair, for one exact recording id + segment id repeated in the body. Same eligibility (`transcribed`, succeeded job), same `transcript_mutations` counter: any transcript change of the recording — a sibling or a note-only edit too — makes the preview stale. The token (`tse_…`) and the tombstone never contain text, notes or names.
+
+- **Deleted**: the segment (machine `text`/`text_norm`), its revisions (corrections, admin notes), its tasks (task text, review/completion notes), their due revalidations, and a speaker slot (label + admin display name) only when no surviving segment or task of the recording uses its label.
+- **Kept**: audio, files and their deadline, chunks, jobs, usage_events, clock revisions, every other segment with unchanged offsets, its revisions/tasks, and speaker slots survivors use.
+- **Tombstone** (`segment_erasures`): recording id, segment id, erasure id, original chunk index and offsets, counts, token id. Append-only. A later recording-wide erasure still works and keeps tombstones; a late segment confirm retry then returns the tombstone with `changed: false`.
+- **No id reuse**: schema 10 rebuilds `segments`, `segment_revisions`, `task_candidates` and `task_due_revalidations` with `AUTOINCREMENT` (every row and id kept), so a deleted id is never allocated again and a stale citation, evidence ref or task id can never resolve to another row. Ids deleted by a schema 9 recording-wide erasure of the highest ids before this upgrade may already have been reused, or may be reused once; that cannot be detected.
+- **No reprocessing**: triggers refuse a new segment for a recording with a tombstone, and any insert or re-link citing a tombstoned segment id. The worker fails such a job instead of claiming it (`last_error` names the hold), and job retry returns `409 segment_erasure_hold`. These guards never fire on normal id allocation.
+- Shortening or deleting a span of characters inside a segment is not supported.
+
+### Erasure manifest for restored backups
+
+`agentch erasure-manifest export <file>` writes (mode 0600, refusing to overwrite) a JSON manifest (`format: agentch-erasure-manifest`, `version: 1`): recording erasures (`recording_id`, `erasure_id`, audio `content_sha256`), segment erasures (`recording_id`, `segment_id`, `erasure_id`, `chunk_index`, `start_ms`, `end_ms`) and the AUTOINCREMENT high-water marks. No text, notes or names. Unknown versions and unexpected fields are refused.
+
+`agentch erasure-manifest apply <file> [--dry-run | --confirm-to-apply]` re-applies it offline, in one transaction, all or nothing. Without `--confirm-to-apply` it is always a dry run: it reports and rolls back. The manifest is capped at 64 MiB and 1,000,000 entries per list, ids and offsets must be in the SQLite integer range, and duplicate ids are refused. Run it with the API, worker and every agent client stopped, on a restored database prepared as in the procedure below (a backup older than schema 10 is upgraded first by `init_db`). It:
+
+1. raises the id high-water marks, so no erased id is allocated again;
+2. erases a segment only when the row with that id has exactly the same recording, chunk index and offsets; any difference is reported (`segment_identity_mismatch`) and nothing is applied — another segment is never guessed, also not one at the same offsets under another id;
+3. for a segment absent from the backup (taken before it was transcribed) stores a `manifest_reservation` tombstone, which reserves the id and holds the recording from transcription — but only for an id above this database's segment high-water mark; an id this database already allocated that is missing without an erasure means the manifest is from another database and is refused (`segment_id_allocated_here_but_missing`);
+4. erases a recording only when its `content_sha256` matches; a recording absent from the backup is reported in `recordings_absent` (re-uploading the same audio later would create a new recording and transcribe it again; check the report).
+
+It prints a JSON report of ids and counts and exits 1 with the problems when anything does not match. The procedure is tested with synthetic databases only; it is not verified on a production archive.
+
 ### Physical data and backups
 
 Deleting rows does not guarantee the bytes are gone. Free pages, the WAL file, filesystem snapshots, copies, backups, agents that already read the text and the transcription provider are all outside this operation. Agentch does not scrub backups and does not make or verify backups itself, so it cannot know which copies exist. Agentch does not enable `secure_delete` (it is a per-connection setting, so setting it in a separate `sqlite3` shell does not affect the API's delete). Recommended hygiene after erasing, with the API and worker stopped: `sqlite3 agentch.sqlite3 "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"` (VACUUM rewrites the file without free pages; the checkpoint then empties the WAL that VACUUM wrote through). Even then, SSD wear levelling, filesystem snapshots and earlier copies may keep old data.
@@ -51,14 +75,14 @@ Deleting rows does not guarantee the bytes are gone. Free pages, the WAL file, f
 **Backup restore procedure.** Keep an erasure manifest outside the backups (a secure list of erased `recording_id`s and `erasure_id`s, e.g. copied from the confirm responses). Restoring a backup taken before an erasure brings the text back, and the restored database still contains its read tokens. Until every manifest entry is erased again, treat the restored file as containing the erased text:
 
 1. Stop the API, the worker and every MCP/agent client. Restore into an empty data directory that no running process uses, and remove any `agentch.sqlite3-wal` / `-shm` files left from another database before placing the restored file (a foreign WAL must never be replayed onto it).
-2. Start only the API, bound to `127.0.0.1` on a port no agent is configured for, without the worker. A backup made before schema 9 is upgraded on start. For every recording id in the manifest call preview and confirm. A restored recording whose job was still queued/running/failed at backup time is refused (`409 recording_not_erasable`); without the worker it stays in that state, and this slice has no way to erase it — keep the API private and do not start the worker until you have dealt with it (for example by restoring a later backup).
+2. Preferred: with nothing running, dry-run `agentch erasure-manifest apply <file>` with a manifest exported after the latest erasure, resolve every reported problem, then repeat with `--confirm-to-apply`. Otherwise: start only the API, bound to `127.0.0.1` on a port no agent is configured for, without the worker. A backup made before schema 9 is upgraded on start. For every recording id in the manifest call preview and confirm. A restored recording whose job was still queued/running/failed at backup time is refused (`409 recording_not_erasable`); without the worker it stays in that state, and this slice has no way to erase it — keep the API private and do not start the worker until you have dealt with it (for example by restoring a later backup).
 3. Check every id shows `transcript_erasure` in `GET /v1/recordings/{id}` and that segments/tasks are empty. Stop the API, run the VACUUM/checkpoint hygiene above, and only then start the worker and expose the API normally. Delete or re-encrypt older backup copies you no longer need.
 
 Without such a manifest there is no way to know which recordings to erase again. These steps are manual and are not tested by the synthetic suite.
 
 ### Remaining gaps
 
-Per-segment deletion and shortening a segment's text are not implemented. Failed recordings cannot be erased. Independent backups, WAL, filesystem copies, logs of agents and provider-side data are not scrubbed. The marker reveals that an erasure happened and how many rows were removed.
+Shortening a segment's text (deleting a character span) is not implemented. Failed recordings cannot be erased. Independent backups, WAL, filesystem copies, logs of agents and provider-side data are not scrubbed. The marker reveals that an erasure happened and how many rows were removed.
 
 ## Transcripts are untrusted
 

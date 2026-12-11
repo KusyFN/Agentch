@@ -8,12 +8,21 @@ and worker processes never interleave partial updates.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+
+# Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
+# INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
+# erasure) is never handed out again: a stale citation, task id or revision reference can never
+# resolve to a later row. Every row keeps its id and every column value; sqlite_sequence starts at
+# the current maximum id. Ids reused before the upgrade (schema 9 recording-wide erasure of the
+# highest ids followed by new rows) cannot be detected or undone.
+AUTOINCREMENT_TABLES = ("segments", "segment_revisions", "task_candidates", "task_due_revalidations")
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -207,7 +216,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(status, next_attempt_at_ms);
 
 CREATE TABLE IF NOT EXISTS segments (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     recording_id TEXT NOT NULL REFERENCES recordings(id),
     chunk_id INTEGER NOT NULL REFERENCES chunks(id),
     start_ms INTEGER NOT NULL,
@@ -255,7 +264,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS usage_events_created ON usage_events(created_at_ms);
 
 CREATE TABLE IF NOT EXISTS task_candidates (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     recording_id TEXT NOT NULL REFERENCES recordings(id),
     segment_id INTEGER NOT NULL REFERENCES segments(id),
     text TEXT NOT NULL,
@@ -313,7 +322,7 @@ CREATE TRIGGER IF NOT EXISTS recording_clock_revisions_no_update BEFORE UPDATE O
 BEGIN SELECT RAISE(ABORT, 'recording_clock_revisions is append-only'); END;
 -- Schema 8: append-only audit of explicit admin due-date revalidations after a clock correction.
 CREATE TABLE IF NOT EXISTS task_due_revalidations (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL REFERENCES task_candidates(id),
     clock_revision INTEGER NOT NULL,
     previous_due_clock_revision INTEGER NOT NULL,
@@ -349,7 +358,7 @@ BEGIN SELECT RAISE(ABORT, 'clock_revision may not decrease and audio expiry may 
 -- this row's text, 'clear' falls back to the original. Normal API operations only append.
 -- Explicit archive erasure is a separate operation and must be able to delete sensitive text.
 CREATE TABLE IF NOT EXISTS segment_revisions (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     segment_id INTEGER NOT NULL REFERENCES segments(id),
     recording_id TEXT NOT NULL REFERENCES recordings(id),
     -- 1, 2, ... per segment, in event order.
@@ -424,6 +433,53 @@ WHEN NEW.counter <= OLD.counter OR NEW.recording_id IS NOT OLD.recording_id
 BEGIN SELECT RAISE(ABORT, 'transcript_mutations counters only increase'); END;
 CREATE TRIGGER IF NOT EXISTS transcript_mutations_no_delete BEFORE DELETE ON transcript_mutations
 BEGIN SELECT RAISE(ABORT, 'transcript_mutations counters are never deleted'); END;
+
+-- Schema 10: one tombstone per erased segment (FR-07 per-segment erasure, see
+-- agentch.segment_erasure). Identity and immutable provenance only (recording, segment id, chunk
+-- index and original offsets), never text, notes or names. No restore: it cannot be updated or
+-- deleted. recording_id has no foreign key so a tombstone from an erasure manifest can also reserve
+-- a segment id of a recording missing from a restored backup. segments ids are AUTOINCREMENT and
+-- never reused; the triggers below are a backstop, never an allocation blocker.
+CREATE TABLE IF NOT EXISTS segment_erasures (
+    segment_id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL,
+    erasure_id TEXT NOT NULL UNIQUE,
+    -- 'admin_api': erased by the admin API (or an offline manifest apply that found the exact row);
+    -- 'manifest_reservation': the segment was absent from this database when a manifest was applied
+    -- (pre-transcription backup); only the id and recording are reserved, nothing was erased here.
+    origin TEXT NOT NULL CHECK (origin IN ('admin_api', 'manifest_reservation')),
+    chunk_index INTEGER,
+    start_ms INTEGER,
+    end_ms INTEGER,
+    erased_at_ms INTEGER NOT NULL,
+    revisions_erased INTEGER NOT NULL DEFAULT 0,
+    tasks_erased INTEGER NOT NULL DEFAULT 0,
+    due_revalidations_erased INTEGER NOT NULL DEFAULT 0,
+    speakers_erased INTEGER NOT NULL DEFAULT 0,
+    created_by_token_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS segment_erasures_recording ON segment_erasures(recording_id);
+CREATE TRIGGER IF NOT EXISTS segment_erasures_no_update BEFORE UPDATE ON segment_erasures
+BEGIN SELECT RAISE(ABORT, 'segment_erasures is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS segment_erasures_no_delete BEFORE DELETE ON segment_erasures
+BEGIN SELECT RAISE(ABORT, 'segment erasure cannot be undone'); END;
+-- A recording with an erased segment is never transcribed again (no reprocessing path may bring the
+-- segment back), and an erased segment id is never inserted or cited again.
+CREATE TRIGGER IF NOT EXISTS segments_erased_segment BEFORE INSERT ON segments
+WHEN EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.id OR recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'a segment of this recording was erased; it cannot be transcribed again'); END;
+CREATE TRIGGER IF NOT EXISTS segment_revisions_erased_segment BEFORE INSERT ON segment_revisions
+WHEN EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.segment_id)
+BEGIN SELECT RAISE(ABORT, 'this segment was erased'); END;
+CREATE TRIGGER IF NOT EXISTS task_candidates_erased_segment BEFORE INSERT ON task_candidates
+WHEN EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.segment_id)
+BEGIN SELECT RAISE(ABORT, 'this segment was erased'); END;
+CREATE TRIGGER IF NOT EXISTS segments_erased_segment_relink BEFORE UPDATE OF id ON segments
+WHEN EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'this segment was erased'); END;
+CREATE TRIGGER IF NOT EXISTS task_candidates_erased_segment_relink BEFORE UPDATE OF segment_id ON task_candidates
+WHEN EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.segment_id)
+BEGIN SELECT RAISE(ABORT, 'this segment was erased'); END;
 """
 
 
@@ -486,7 +542,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -8 database to 9 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -9 database to 10 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -494,6 +550,22 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
     """
     if not _table_exists(conn, "schema_meta"):
         return
+    peek = conn.execute("SELECT version FROM schema_meta").fetchone()
+    if peek is None:
+        return
+    rebuild = peek["version"] < 10
+    if rebuild:
+        # The 9 -> 10 table rebuild drops and renames tables that others reference; foreign key
+        # enforcement can only be switched outside a transaction. Rows are copied verbatim.
+        conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        _migrate_steps(conn)
+    finally:
+        if rebuild:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_steps(conn: sqlite3.Connection) -> None:
     with transaction(conn):
         row = conn.execute("SELECT version FROM schema_meta").fetchone()
         if row is None:
@@ -546,8 +618,81 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
             # existing row is changed and no recording is marked erased. transcript_mutations starts
             # empty (counter 0) and only counts changes made after the upgrade.
             version = 9
+        if version == 9:
+            # 9 -> 10: AUTOINCREMENT ids (see AUTOINCREMENT_TABLES). Every trigger and view is dropped
+            # first so no body names a table mid-rebuild, then every trigger, view and index (app or
+            # custom) is recreated verbatim from its stored DDL in this same transaction: the commit
+            # never leaves protections absent. segment_erasures is new and starts empty: no existing
+            # segment is treated as erased.
+            saved = conn.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view', 'index') "
+                "AND sql IS NOT NULL ORDER BY CASE type WHEN 'index' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, rowid"
+            ).fetchall()
+            for kind, name, _ in saved:
+                if kind in ("trigger", "view"):
+                    identifier = '"' + name.replace('"', '""') + '"'
+                    conn.execute(f"DROP {kind.upper()} {identifier}")
+            for table in AUTOINCREMENT_TABLES:
+                _rebuild_with_autoincrement(conn, table)
+            for kind, name, sql in saved:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?", (kind, name)
+                ).fetchone()
+                if exists is None:
+                    conn.execute(sql)
+            restored = {(r[0], r[1]) for r in conn.execute("SELECT type, name FROM sqlite_master")}
+            if any((kind, name) not in restored for kind, name, _ in saved):
+                raise RuntimeError("schema 10 upgrade could not restore every trigger, view and index")
+            # Unlike executescript(), execute each complete definition without implicitly
+            # committing. New schema and protections become visible with the version update.
+            statement = ""
+            for line in SCHEMA.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    conn.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise RuntimeError("incomplete schema 10 definition")
+            if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("schema 10 upgrade found foreign key violations; database left unchanged")
+            version = 10
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
+
+
+def _rebuild_with_autoincrement(conn: sqlite3.Connection, table: str) -> None:
+    """Recreates `table` from its own stored DDL with AUTOINCREMENT, keeping every row and rowid."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+    if row is None:
+        return  # SCHEMA creates it with AUTOINCREMENT
+    sql = row["sql"]
+    if re.search(r"\bAUTOINCREMENT\b", sql, re.IGNORECASE):
+        return
+    header = re.compile(
+        r"^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?" + re.escape(table) + r"[\"`\]]?\s*\(", re.IGNORECASE
+    )
+    new_sql, headers = header.subn(f"CREATE TABLE {table}__v10 (", sql, count=1)
+    new_sql, keys = re.subn(
+        r"\bid\s+INTEGER\s+PRIMARY\s+KEY\b", "id INTEGER PRIMARY KEY AUTOINCREMENT", new_sql, count=1,
+        flags=re.IGNORECASE,
+    )
+    if headers != 1 or keys != 1:
+        raise RuntimeError(f"cannot upgrade table {table} to schema 10: unexpected definition")
+    before = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    conn.execute(new_sql)
+    old_cols = [(r[1], r[2], r[3], r[4], r[5]) for r in conn.execute(f"PRAGMA table_info({table})")]
+    new_cols = [(r[1], r[2], r[3], r[4], r[5]) for r in conn.execute(f"PRAGMA table_info({table}__v10)")]
+    if old_cols != new_cols:
+        raise RuntimeError(f"cannot upgrade table {table} to schema 10: column definitions differ")
+    conn.execute(f"INSERT INTO {table}__v10 SELECT * FROM {table}")  # same column order: same DDL
+    copied = conn.execute(f"SELECT COUNT(*) FROM {table}__v10").fetchone()[0]
+    differing = conn.execute(
+        f"SELECT COUNT(*) FROM (SELECT rowid, * FROM {table} EXCEPT SELECT rowid, * FROM {table}__v10)"
+    ).fetchone()[0]
+    if copied != before or differing:
+        raise RuntimeError(f"schema 10 upgrade of {table} did not copy every row verbatim")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {table}__v10 RENAME TO {table}")
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:

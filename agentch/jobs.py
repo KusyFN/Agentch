@@ -12,6 +12,9 @@ INFLIGHT_UNCERTAIN_REASON = (
     "worker stopped while a transcription request may have been in flight; "
     "not retried automatically, requeue manually if appropriate"
 )
+# Set when a job's recording has a segment tombstone (FR-07 per-segment erasure). Transcribing it
+# again could republish the erased text, so it is never processed; retry refuses it too.
+SEGMENT_ERASURE_HOLD_REASON = "a segment of this recording was erased; it is never transcribed again"
 _MAX_ERROR_LENGTH = 500
 
 

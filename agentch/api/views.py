@@ -330,6 +330,9 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
             }
             if row["transcript_erasure_id"] is not None else None
         ),
+        # Number of segments an admin erased individually (FR-07 per-segment erasure). A count only:
+        # erased segment ids, offsets and text are never shown to read scope.
+        "segments_erased_individually": row["segments_erased_individually"],
         "diarization_status": row["diarization_status"],
         "transcription": {
             "provider": row["transcription_provider"],

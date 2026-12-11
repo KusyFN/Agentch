@@ -15,7 +15,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from agentch import queries, recording_clock, transcript_erasure
+from agentch import queries, recording_clock, segment_erasure, transcript_erasure
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -614,6 +614,97 @@ def confirm_transcript_erasure(
     return {"recording_id": recording_id, "changed": changed, "erasure": transcript_erasure.marker_view(marker)}
 
 
+class SegmentErasurePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Both must repeat the path exactly, so a mistyped or copied URL alone cannot select a segment.
+    recording_id: str = Field(pattern=RECORDING_ID_PATTERN)
+    segment_id: int = Field(ge=1, strict=True)
+
+
+class SegmentErasureConfirm(SegmentErasurePreview):
+    preview_token: str = Field(pattern=r"^tse_[0-9a-f]{64}$")
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def require_json_true(cls, value: object) -> object:
+        if value is not True:
+            raise ValueError("confirm must be the JSON boolean true")
+        return value
+
+
+def _require_same_segment(recording_id: str, segment_id: int, body: SegmentErasurePreview) -> None:
+    _require_same_recording(recording_id, body.recording_id)
+    if body.segment_id != segment_id:
+        raise api_error(422, "segment_id_mismatch", "segment_id in the body must equal the segment in the path.")
+
+
+@router.post("/recordings/{recording_id}/segments/{segment_id}/erasure/preview")
+def preview_segment_erasure(
+    body: SegmentErasurePreview,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Read-only: counts what erasing this one segment would delete; opaque preview_token (no text)."""
+    _require_same_segment(recording_id, segment_id, body)
+    try:
+        with transaction(conn):  # one consistent snapshot; nothing is written
+            existing = segment_erasure.tombstone(conn, segment_id)
+            if existing is not None and existing["recording_id"] == recording_id:
+                return {"recording_id": recording_id, "segment_id": segment_id, "already_erased": True,
+                        "erasure": segment_erasure.tombstone_view(existing)}
+            plan = segment_erasure.build_plan(conn, recording_id, segment_id)
+    except transcript_erasure.ErasureError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {
+        "recording_id": recording_id,
+        "segment_id": segment_id,
+        "already_erased": False,
+        "preview_token": plan.preview_token,
+        "would_erase": plan.counts(),
+        "kept": ["recording", "audio_files", "audio_retention_deadline", "chunks", "jobs", "usage_events",
+                 "recording_clock_revisions", "other_segments", "speaker_slots_used_by_other_segments"],
+    }
+
+
+@router.post("/recordings/{recording_id}/segments/{segment_id}/erasure")
+def confirm_segment_erasure(
+    body: SegmentErasureConfirm,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Erases one segment's text and derivatives atomically (see agentch.segment_erasure).
+
+    409 stale_preview when anything in the recording's transcript changed since the preview. A repeat
+    after success returns the same tombstone with changed: false. Nothing else is deleted.
+    """
+    _require_same_segment(recording_id, segment_id, body)
+    try:
+        with transaction(conn):
+            row, changed = segment_erasure.confirm(
+                conn, recording_id, segment_id, body.preview_token, now_ms=to_ms(clock()), token_id=principal.token_id
+            )
+    except transcript_erasure.ErasureError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {"recording_id": recording_id, "segment_id": segment_id, "changed": changed,
+            "erasure": segment_erasure.tombstone_view(row)}
+
+
+@router.get("/recordings/{recording_id}/segment-erasures")
+def list_segment_erasures(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Read-only list of this recording's segment tombstones (ids, offsets, counts; never text)."""
+    _require_recording(conn, recording_id)
+    rows = segment_erasure.list_tombstones(conn, recording_id)
+    return {"recording_id": recording_id, "segment_erasures": [segment_erasure.tombstone_view(r) for r in rows]}
+
+
 @router.get("/jobs")
 def list_jobs(
     status: Literal["queued", "running", "succeeded", "failed"] | None = None,
@@ -673,6 +764,13 @@ def retry_job(
         if row["recording_status"] == "transcribed":
             raise api_error(
                 409, "recording_already_transcribed", "The recording is already transcribed; the job cannot be retried."
+            )
+        if conn.execute(
+            "SELECT 1 FROM segment_erasures WHERE recording_id = ? LIMIT 1", (row["recording_id"],)
+        ).fetchone() is not None:
+            raise api_error(
+                409, "segment_erasure_hold",
+                "A segment of this recording was erased; it is never transcribed again.",
             )
         if row["audio_purged_at_ms"] is not None or row["audio_expires_at_ms"] <= now_ms:
             raise api_error(409, "audio_expired", "The audio has expired; the job cannot be retried.")
