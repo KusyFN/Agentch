@@ -258,6 +258,8 @@ def list_follow_ups(
         "t.commitment = 'explicit'",
         "t.review_state IN ('pending', 'accepted')",
         "t.completed_at_ms IS NULL",
+        # Existing candidates cite the original, not a human-corrected source.
+        "(rv.action IS NULL OR rv.action <> 'correct')",
         "t.due_date IS NOT NULL",
         f"t.due_date_basis IN ({', '.join('?' for _ in TRUSTED_DUE_BASES)})",
         # A relative date counts only when it was anchored on one chunk's local date.

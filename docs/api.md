@@ -142,7 +142,7 @@ Every segment view carries `transcript`: `kind` (`human_correction` or `machine_
 
 ### Follow-up queue
 
-`GET /v1/follow-ups?due_within_days&overdue_days&cursor&limit` (MCP tool `list_follow_ups`) returns the urgent subset of task candidates. It is read-only: it does not record what a client has already seen, does not send notifications and does not need a scheduler.
+`GET /v1/follow-ups?due_within_days&overdue_days&cursor&limit` (MCP tool `list_follow_ups`) returns the urgent subset of task candidates. If a source segment has an active human correction, the original-derived task remains in `GET /v1/tasks` for review but is held out of this feed; clearing the correction restores normal eligibility. It is read-only: it does not record what a client has already seen, does not send notifications and does not need a scheduler.
 
 - A task is included only when all of these hold: `commitment` is `explicit`, `review.state` is `pending` or `accepted` (never `dismissed`), `completion.status` is `open`, and `due.date` is set with `due.basis` of `explicit_date` or `relative_to_recording_time`. `month_day_year_inferred` is excluded because its year is a guess. A `relative_to_recording_time` date is included only when `due.reference` is `chunk_local_date`, so legacy dates wait for `agentch recheck-due-dates`.
 - "Today" is the current time from the server clock, converted to `AGENTCH_TIMEZONE`. The window is `today - overdue_days` to `today + due_within_days`, both inclusive. Both default to 7 and are capped at 30, so an old overdue task leaves the queue instead of repeating forever.

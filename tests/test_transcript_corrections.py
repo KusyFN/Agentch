@@ -300,3 +300,21 @@ def test_version_5_archive_migrates_and_accepts_corrections(version_5_database: 
     assert task["text"] == "見積書を送ります" and task["source"]["evidence"]["segment_corrected"] is True
     for key in ("task_id", "due", "review", "completion", "owner"):
         assert task[key] == task_before[key]
+
+
+def test_correction_holds_stale_followup_without_discarding_accepted_task(harness: Harness) -> None:
+    recording_id = _process(harness, seed=97)
+    first = _segments(harness, recording_id)[0]
+    segment_id = first["citation"]["segment_id"]
+    initial = harness.get("/v1/follow-ups").json()["follow_ups"]
+    assert len(initial) == 1
+    task_id = initial[0]["task_id"]
+    response = harness.client.patch(f"/v1/admin/tasks/{task_id}", json={"review_state": "accepted"},
+                                    headers=harness.auth("admin"))
+    assert response.status_code == 200
+    assert _correct(harness, recording_id, segment_id, CORRECTED).status_code == 200
+    assert harness.get("/v1/follow-ups").json()["follow_ups"] == []
+    kept = next(t for t in harness.get("/v1/tasks").json()["tasks"] if t["task_id"] == task_id)
+    assert kept["review"]["state"] == "accepted" and kept["source"]["evidence"]["segment_corrected"]
+    assert _clear(harness, recording_id, segment_id).status_code == 200
+    assert [t["task_id"] for t in harness.get("/v1/follow-ups").json()["follow_ups"]] == [task_id]
