@@ -11,9 +11,22 @@
 | `agentch token create --scope {ingest,read,admin} --name NAME` | Prints a new token once. |
 | `agentch token list` / `agentch token revoke ID` | Lists tokens or revokes one. |
 | `agentch ingest FILE [--recorded-at TS] [--idempotency-key K]` | Manual intake through the ingest API (reads `AGENTCH_INGEST_TOKEN`). |
+| `agentch import-auday ZIP [--timestamps MAP.json] [--max-members N] [--max-member-bytes N] [--max-total-bytes N]` | Fallback import of an Auday batch-export ZIP (reads `AGENTCH_INGEST_TOKEN`). See below. |
 | `agentch mcp` | Runs the MCP stdio server (reads `AGENTCH_READ_TOKEN`). |
 
 The API and the worker share the SQLite file (WAL mode) and the audio directory, so they must run on the same host or volume.
+
+## Auday batch-export import (fallback)
+
+Auday documents a batch export as a ZIP with one M4A file per hour. It documents no filename or metadata contract, so `agentch import-auday` treats every recording time as **unknown**: it never parses dates or times from member names, and the server falls back to its receive time (`time_basis: server_received_at`). To attach authoritative times, pass `--timestamps MAP.json`, a JSON object mapping exact member names to ISO 8601 timestamps with a UTC offset (`{"<member>": "2026-12-01T10:00:00+09:00"}`). Entries without an offset are refused; mapping keys that match no member are listed in `unused_mapping_keys`.
+
+- Each `.m4a` member is uploaded through `POST /v1/audio/transcriptions` with `source=auday`, the ingest token and `Idempotency-Key: auday-zip:sha256:<hex>`. Re-importing the same export reports `duplicate`; identical bytes inside one archive report `duplicate_in_archive`.
+- Other members, directories, symlinks, encrypted and empty members are skipped.
+- Limits: `--max-members` (default 500 entries; exceeded means nothing is uploaded), `--max-member-bytes` (default 512 MiB) and `--max-total-bytes` (default 8 GiB) of decompressed data. Sizes are enforced on the bytes actually read, not just the ZIP headers.
+- Members are streamed one at a time into a private (0700) temporary directory under a generated name, then removed. Archive paths are never used on disk.
+- The command prints a JSON receipt (sanitized member names, status, reason, SHA-256, `recording_id`, `time_basis`) and exits 1 if any member failed or was rejected, or 2 if the mapping file is invalid. A 401/403 stops the import.
+
+This is a manual fallback. It does not show that Auday works unattended or that a physical device is compatible (see [auday-validation.md](auday-validation.md)).
 
 ## Configuration
 

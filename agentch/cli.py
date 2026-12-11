@@ -18,6 +18,15 @@ from pathlib import Path
 
 import httpx
 
+from agentch.auday_import import (
+    DEFAULT_MAX_MEMBER_BYTES,
+    DEFAULT_MAX_MEMBERS,
+    DEFAULT_MAX_TOTAL_BYTES,
+    ImportAborted,
+    ImportLimits,
+    import_auday_zip,
+    load_timestamp_mapping,
+)
 from agentch.auth import SCOPES, create_token, list_tokens, revoke_token
 from agentch.config import ConfigError, Settings
 from agentch.db import connect, init_db
@@ -72,6 +81,35 @@ def _build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--recorded-at", help="ISO 8601 timestamp with UTC offset, e.g. 2026-12-01T10:00:00+09:00")
     ingest.add_argument("--idempotency-key")
     ingest.set_defaults(handler=_ingest)
+
+    auday = commands.add_parser(
+        "import-auday",
+        help="fallback: upload M4A files from an Auday batch-export ZIP as source=auday",
+        description=(
+            "Uploads each .m4a member of an Auday batch-export ZIP through the ingest API (source=auday), "
+            "using AGENTCH_INGEST_TOKEN and AGENTCH_API_URL. Members are streamed into a private temporary "
+            "directory under generated names; archive paths are never used on disk. Non-M4A, symlink and "
+            "encrypted members are skipped. Recording times are UNKNOWN (server receive time is used) unless "
+            "--timestamps supplies an authoritative mapping; dates are never inferred from filenames. "
+            "Duplicates are detected by SHA-256 (Idempotency-Key). Prints a JSON receipt; exit 1 if any "
+            "member failed or was rejected. Manual fallback only: not proof of unattended or device compatibility."
+        ),
+    )
+    auday.add_argument("zip_path", type=Path, metavar="ZIP")
+    auday.add_argument(
+        "--timestamps",
+        type=Path,
+        metavar="JSON",
+        help='authoritative mapping file {"<exact member name>": "2026-12-01T10:00:00+09:00", ...}',
+    )
+    auday.add_argument("--max-members", type=int, default=DEFAULT_MAX_MEMBERS, help="max ZIP entries (default %(default)s)")
+    auday.add_argument(
+        "--max-member-bytes", type=int, default=DEFAULT_MAX_MEMBER_BYTES, help="max decompressed bytes per member"
+    )
+    auday.add_argument(
+        "--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES, help="max decompressed bytes for the archive"
+    )
+    auday.set_defaults(handler=_import_auday)
 
     mcp = commands.add_parser("mcp", help="run the read-only MCP server on stdio")
     mcp.set_defaults(handler=_mcp)
@@ -164,6 +202,26 @@ def _ingest(args: argparse.Namespace) -> int:
         )
     print(response.status_code, response.text)
     return 0 if response.is_success else 1
+
+
+def _import_auday(args: argparse.Namespace, transport: httpx.BaseTransport | None = None) -> int:
+    token = os.environ.get("AGENTCH_INGEST_TOKEN", "").strip()
+    if not token:
+        raise ConfigError("AGENTCH_INGEST_TOKEN must hold an ingest-scope token")
+    try:
+        limits = ImportLimits(args.max_members, args.max_member_bytes, args.max_total_bytes)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    try:
+        timestamps = load_timestamp_mapping(args.timestamps) if args.timestamps else {}
+    except ImportAborted as exc:
+        print(f"import-auday: {exc}", file=sys.stderr)
+        return 2
+    api_url = os.environ.get("AGENTCH_API_URL", DEFAULT_API_URL).rstrip("/")
+    with httpx.Client(base_url=api_url, timeout=600.0, transport=transport) as client:
+        report = import_auday_zip(args.zip_path, client, token, limits=limits, timestamps=timestamps)
+    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    return 0 if report.ok else 1
 
 
 def _mcp(args: argparse.Namespace) -> int:
