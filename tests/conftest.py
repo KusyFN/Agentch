@@ -131,11 +131,11 @@ class Harness:
         assert response.status_code == 202, response.text
         return response.json()["agentch"]["recording_id"]
 
-    def make_worker(self, provider: Any = None, diarizer: Diarizer | None = None) -> Worker:
+    def make_worker(self, provider: Any = None, diarizer: Diarizer | None = None, decoder: Any = None) -> Worker:
         worker = Worker(
             settings=self.settings,
             store=AudioStore(self.settings.audio_dir),
-            decoder=WaveDecoder(),
+            decoder=decoder if decoder is not None else WaveDecoder(),
             provider=provider if provider is not None else FakeTranscriptionProvider(),
             diarizer=diarizer,
             clock=self.clock,

@@ -19,6 +19,10 @@ DEFAULT_OPENAI_MODEL = "gpt-transcribe"
 DIARIZERS = ("none",)
 # Product policy: audio (original and every derivative) is never kept longer than this.
 MAX_AUDIO_RETENTION_DAYS = 10
+# Headroom between the longest single external call (ffmpeg run or provider request
+# timeout) and the job lease, covering DB writes and scheduling delay around the call.
+# The lease is renewed right before each such call, so one call must fit in one lease.
+JOB_LEASE_MARGIN_SECONDS = 120
 
 
 class ConfigError(ValueError):
@@ -74,7 +78,8 @@ class Settings:
     max_job_attempts: int = 5
     retry_base_seconds: float = 30.0
     retry_max_seconds: float = 3600.0
-    job_lease_seconds: int = 900
+    # Must cover ffmpeg_timeout_seconds and openai_timeout_seconds plus JOB_LEASE_MARGIN_SECONDS.
+    job_lease_seconds: int = 1200
     worker_poll_seconds: float = 5.0
     purge_interval_seconds: float = 600.0
     # A device timestamp further in the future than this is treated as untrustworthy.
@@ -103,6 +108,13 @@ class Settings:
             )
         if self.max_upload_bytes <= 0 or self.max_job_attempts < 1 or self.job_lease_seconds <= 0:
             raise ConfigError("upload limit, job attempts and job lease must be positive")
+        longest_external_call_seconds = max(self.ffmpeg_timeout_seconds, self.openai_timeout_seconds)
+        if self.job_lease_seconds < longest_external_call_seconds + JOB_LEASE_MARGIN_SECONDS:
+            raise ConfigError(
+                "AGENTCH_JOB_LEASE_SECONDS must be at least the larger of AGENTCH_FFMPEG_TIMEOUT_SECONDS and "
+                f"AGENTCH_OPENAI_TIMEOUT_SECONDS plus {JOB_LEASE_MARGIN_SECONDS}s "
+                f"(got lease {self.job_lease_seconds}s, longest call timeout {longest_external_call_seconds:.0f}s)"
+            )
         if self.max_audio_duration_seconds <= 0:
             raise ConfigError("AGENTCH_MAX_AUDIO_DURATION_SECONDS must be positive")
         if self.retry_base_seconds <= 0 or self.retry_max_seconds < self.retry_base_seconds:

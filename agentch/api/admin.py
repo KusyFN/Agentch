@@ -153,11 +153,17 @@ def retry_job(
     conn: sqlite3.Connection = Depends(get_connection),
     clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
-    """Requeues a failed job with a fresh attempt budget, if its audio is still retained."""
+    """Requeues a failed job with a fresh attempt budget, if its audio is still retained.
+
+    A job whose recording is already transcribed is refused, so a finished
+    transcript is never processed (and billed) again. Requeueing clears the
+    in-flight marker: the admin accepts that a possibly sent request is resent.
+    """
     now_ms = to_ms(clock())
     with transaction(conn):
         row = conn.execute(
-            """SELECT j.status, j.recording_id, r.audio_purged_at_ms, r.audio_expires_at_ms
+            """SELECT j.status, j.recording_id, r.status AS recording_status, r.audio_purged_at_ms,
+                      r.audio_expires_at_ms
                FROM jobs AS j JOIN recordings AS r ON r.id = j.recording_id WHERE j.id = ?""",
             (job_id,),
         ).fetchone()
@@ -165,11 +171,15 @@ def retry_job(
             raise api_error(404, "job_not_found", "No job with this id.")
         if row["status"] != "failed":
             raise api_error(409, "job_not_failed", "Only failed jobs can be retried.")
+        if row["recording_status"] == "transcribed":
+            raise api_error(
+                409, "recording_already_transcribed", "The recording is already transcribed; the job cannot be retried."
+            )
         if row["audio_purged_at_ms"] is not None or row["audio_expires_at_ms"] <= now_ms:
             raise api_error(409, "audio_expired", "The audio has expired; the job cannot be retried.")
         conn.execute(
             """UPDATE jobs SET status = 'queued', attempts = 0, next_attempt_at_ms = ?, lease_expires_at_ms = NULL,
-                   updated_at_ms = ? WHERE id = ?""",
+                   inflight_chunk_id = NULL, updated_at_ms = ? WHERE id = ?""",
             (now_ms, now_ms, job_id),
         )
         conn.execute(

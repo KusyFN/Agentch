@@ -33,7 +33,7 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | `7200` | Longest decoded audio the worker accepts. It bounds decoder memory, and longer recordings fail before any provider call. |
 | `AGENTCH_MAX_JOB_ATTEMPTS` | `5` | |
 | `AGENTCH_RETRY_BASE_SECONDS` / `_MAX_SECONDS` | `30` / `3600` | Backoff range for retries. |
-| `AGENTCH_JOB_LEASE_SECONDS` | `900` | Renewed after each chunk. |
+| `AGENTCH_JOB_LEASE_SECONDS` | `1200` | Renewed right before each ffmpeg run and each provider request. It must be at least the larger of `AGENTCH_FFMPEG_TIMEOUT_SECONDS` and `AGENTCH_OPENAI_TIMEOUT_SECONDS` plus 120 seconds, or the worker refuses to start. |
 | `AGENTCH_PURGE_INTERVAL_SECONDS` | `600` | |
 | `AGENTCH_VAD_MIN_SILENCE_MS`, `_PADDING_MS`, `_MARGIN_DB`, `_MAX_CHUNK_MS` | `1500`, `400`, `8`, `600000` | Silence-detection tuning. |
 | `AGENTCH_FFMPEG_PATH`, `AGENTCH_FFMPEG_TIMEOUT_SECONDS` | `ffmpeg`, `900` | |

@@ -32,7 +32,9 @@ device / manual upload
 ## Pipeline
 
 1. **Intake.** The upload is streamed to `audio/incoming/*.part` (mode 0600) with a size limit while it is hashed. A transaction then checks idempotency, rejects audio whose retention window has already closed, moves the file to `audio/originals/<recording_id><ext>` and inserts the `recordings`, `audio_files` and `jobs` rows.
-2. **Claim.** The worker selects a queued job whose `next_attempt_at_ms` has passed, or a running job whose lease expired after a worker crash. It increments `attempts` and sets a lease. A job that already used all its attempts is marked failed instead of being started again.
+2. **Claim.** The worker selects a queued job whose `next_attempt_at_ms` has passed, or a running job whose lease expired after a worker crash. It increments `attempts` and `lease_generation` and sets a lease. A job that already used all its attempts is marked failed instead of being started again. If the lost worker may have had a provider request in flight (`inflight_chunk_id` is set), the job fails for admin review instead of being resent.
+
+   Every later write by the worker first updates its job row on the condition `status = 'running' AND lease_generation = <claimed value>`, in the same transaction as any recording or chunk change. A replaced worker therefore cannot requeue, fail or finish a job that a newer claim owns; it rolls back and stops quietly. This holds for the supported single worker and for an accidental second worker.
 3. **Decode and detect speech.** ffmpeg converts the audio to 16 kHz mono PCM. Frames of 30 ms are measured in dBFS, and the threshold is `clamp(p10_noise_floor + 8 dB, -60, -38)` dBFS. Pauses shorter than 1.5 s stay inside a region, blips shorter than 120 ms are dropped after merging (so fragmented soft speech survives), and 400 ms of padding is added. Each region becomes one or more contiguous chunks of at most 10 minutes.
 4. **Transcribe chunks.** Each chunk is sent once. Its segments are mapped back with `original_ms = chunk.start_ms + chunk_relative_ms`, clamped to the chunk. The segments, the `transcribed` status and a usage event are written in one transaction, so a retry skips finished chunks and never pays for them twice.
 5. **Finalize.** Diarization runs if a diarizer is configured, task candidates are extracted, and the speaker labels, tasks and final status are written in one transaction. Labels are never rewritten afterwards.
@@ -47,9 +49,10 @@ device / manual upload
 | Provider HTTP 4xx, 429 `insufficient_quota`, malformed response | Permanent failure |
 | ffmpeg cannot decode the file, or decoded audio exceeds `AGENTCH_MAX_AUDIO_DURATION_SECONDS` | Permanent failure before any chunk is sent to the provider |
 | ffmpeg missing or timed out, unexpected exceptions | Retryable, still bounded by `max_attempts` |
+| Unexpected exception raised by the provider call, or worker lost while a provider request may be in flight | Permanent failure for admin review, because the request may have been billed |
 | Audio expired | Permanent failure |
 
-An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while its audio is retained.
+An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while its audio is retained and its recording is not already transcribed.
 
 ## Data model (SQLite)
 

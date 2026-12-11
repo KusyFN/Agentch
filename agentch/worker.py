@@ -7,7 +7,19 @@ Job lifecycle (jobs.status):
 A provider error whose outcome is uncertain (the request may have been received
 and billed) is non-retryable: the job fails and an admin decides whether to
 requeue it with POST /v1/admin/jobs/{id}/retry.
-A running job whose lease expired (worker crash) is claimed again.
+A running job whose lease expired (worker crash) is claimed again, unless the
+lost worker may have had a provider request in flight (jobs.inflight_chunk_id
+is set): that job fails for admin review instead of being resent.
+
+Lease ownership: every claim increments jobs.lease_generation. Every write a
+worker makes for its job (lease renewal, chunk results, retry, failure,
+success) runs in a transaction that first updates the job row WHERE
+status = 'running' AND lease_generation = <claimed generation>, and recording
+or chunk rows are changed only after that update matched. A worker whose
+update matches nothing has been replaced (or its job was failed by the purge or
+requeued by an admin); it raises LeaseLostError, rolls back and stops without
+further writes. This keeps a stale worker harmless even when an accidental
+second worker runs next to the supported single worker.
 
 Re-billing is avoided per chunk: a chunk's segments, its 'transcribed' status
 and its usage event are written in one transaction, and retries skip chunks
@@ -39,7 +51,7 @@ from agentch.audio import (
 from agentch.config import Settings
 from agentch.db import connect, transaction
 from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels
-from agentch.jobs import AUDIO_EXPIRED_REASON, mark_job_failed
+from agentch.jobs import AUDIO_EXPIRED_REASON, INFLIGHT_UNCERTAIN_REASON, mark_job_failed
 from agentch.providers import ChunkContext, TranscriptionError, TranscriptionProvider, TranscriptionResult
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
@@ -58,12 +70,22 @@ class PermanentJobError(Exception):
     """Retrying cannot fix this job (audio expired, file missing, ...)."""
 
 
+class LeaseLostError(Exception):
+    """This worker no longer owns the job. It must stop and write nothing more for it."""
+
+
+_MAX_ERROR_LENGTH = 500
+# Ownership condition for every worker write to its job row; see the module docstring.
+_OWNED_BY_CLAIM = "id = :job_id AND status = 'running' AND lease_generation = :lease_generation"
+
+
 @dataclass(frozen=True)
 class ClaimedJob:
     id: str
     recording_id: str
     attempts: int  # including the attempt that is starting now
     max_attempts: int
+    lease_generation: int  # fencing token: this worker owns the job only while the row still has it
 
 
 @dataclass(frozen=True)
@@ -108,6 +130,8 @@ class Worker:
         logger.info("job %s attempt %d/%d started for recording %s", job.id, job.attempts, job.max_attempts, job.recording_id)
         try:
             self._process(job)
+        except LeaseLostError:
+            self._log_lease_lost(job)
         except TranscriptionError as exc:
             if exc.retryable:
                 self._retry_or_fail(job, str(exc))
@@ -139,7 +163,7 @@ class Worker:
         with transaction(self._conn):
             while True:
                 row = self._conn.execute(
-                    """SELECT id, recording_id, attempts, max_attempts FROM jobs
+                    """SELECT id, recording_id, attempts, max_attempts, lease_generation, inflight_chunk_id FROM jobs
                        WHERE (status = 'queued' AND next_attempt_at_ms <= :now)
                           OR (status = 'running' AND lease_expires_at_ms <= :now)
                        ORDER BY next_attempt_at_ms, created_at_ms LIMIT 1""",
@@ -147,49 +171,120 @@ class Worker:
                 ).fetchone()
                 if row is None:
                     return None
+                if row["inflight_chunk_id"] is not None:
+                    # The previous owner was lost after it may have sent a provider request.
+                    # Resending could bill the chunk twice, so an admin decides instead.
+                    mark_job_failed(self._conn, row["id"], row["recording_id"], INFLIGHT_UNCERTAIN_REASON, now_ms)
+                    logger.warning("job %s needs admin review: %s", row["id"], INFLIGHT_UNCERTAIN_REASON)
+                    continue
                 if row["attempts"] >= row["max_attempts"]:
                     # The last allowed attempt was interrupted (lease expired); do not exceed the bound.
                     mark_job_failed(self._conn, row["id"], row["recording_id"], "attempt limit reached", now_ms)
                     continue
+                lease_generation = row["lease_generation"] + 1
+                # Incrementing the generation fences out any previous owner that is still running.
                 self._conn.execute(
-                    """UPDATE jobs SET status = 'running', attempts = attempts + 1,
+                    """UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_generation = ?,
                            lease_expires_at_ms = ?, updated_at_ms = ? WHERE id = ?""",
-                    (now_ms + self._settings.job_lease_seconds * 1000, now_ms, row["id"]),
+                    (lease_generation, now_ms + self._settings.job_lease_seconds * 1000, now_ms, row["id"]),
                 )
                 self._conn.execute(
                     "UPDATE recordings SET status = 'processing', failure_reason = NULL WHERE id = ?",
                     (row["recording_id"],),
                 )
-                return ClaimedJob(row["id"], row["recording_id"], row["attempts"] + 1, row["max_attempts"])
+                return ClaimedJob(
+                    row["id"], row["recording_id"], row["attempts"] + 1, row["max_attempts"], lease_generation
+                )
+
+    def _update_owned_job(self, job: ClaimedJob, assignments: str, **params: object) -> None:
+        """Updates this worker's job row, or raises LeaseLostError if another claim replaced it.
+
+        The caller must hold a transaction and must run this before changing any
+        recording or chunk row, so the transaction rolls back when ownership is lost.
+        """
+        cursor = self._conn.execute(
+            f"UPDATE jobs SET {assignments} WHERE {_OWNED_BY_CLAIM}",
+            {**params, "job_id": job.id, "lease_generation": job.lease_generation},
+        )
+        if cursor.rowcount == 0:
+            raise LeaseLostError(job.id)
 
     def _renew_lease(self, job: ClaimedJob) -> None:
+        """Extends the lease by a full period. Called right before every long external call."""
         now_ms = self._now_ms()
         with transaction(self._conn):
-            self._conn.execute(
-                "UPDATE jobs SET lease_expires_at_ms = ?, updated_at_ms = ? WHERE id = ? AND status = 'running'",
-                (now_ms + self._settings.job_lease_seconds * 1000, now_ms, job.id),
+            self._update_owned_job(
+                job, "lease_expires_at_ms = :lease_until, updated_at_ms = :now",
+                lease_until=now_ms + self._settings.job_lease_seconds * 1000, now=now_ms,
+            )
+
+    def _begin_provider_call(self, job: ClaimedJob, chunk: ChunkRow) -> None:
+        """Renews the lease and records that a request for `chunk` may be in flight from now on."""
+        now_ms = self._now_ms()
+        with transaction(self._conn):
+            self._update_owned_job(
+                job, "lease_expires_at_ms = :lease_until, inflight_chunk_id = :chunk_id, updated_at_ms = :now",
+                lease_until=now_ms + self._settings.job_lease_seconds * 1000, chunk_id=chunk.id, now=now_ms,
             )
 
     def _retry_or_fail(self, job: ClaimedJob, reason: str) -> None:
         if job.attempts >= job.max_attempts:
             self._fail(job, f"{reason}; attempt limit reached")
             return
+        if self._has_inflight_call(job):
+            self._fail(job, f"{reason}; {INFLIGHT_UNCERTAIN_REASON}")
+            return
         exponential = self._settings.retry_base_seconds * (2 ** (job.attempts - 1))
         delay_seconds = min(exponential, self._settings.retry_max_seconds) * (0.5 + 0.5 * self._random_fraction())
         now_ms = self._now_ms()
-        with transaction(self._conn):
-            self._conn.execute(
-                """UPDATE jobs SET status = 'queued', next_attempt_at_ms = ?, lease_expires_at_ms = NULL,
-                       last_error = ?, updated_at_ms = ? WHERE id = ? AND status = 'running'""",
-                (now_ms + int(delay_seconds * 1000), reason[:500], now_ms, job.id),
-            )
-            self._conn.execute("UPDATE recordings SET status = 'queued' WHERE id = ?", (job.recording_id,))
+        try:
+            with transaction(self._conn):
+                self._update_owned_job(
+                    job,
+                    """status = 'queued', next_attempt_at_ms = :next_attempt, lease_expires_at_ms = NULL,
+                       last_error = :reason, updated_at_ms = :now""",
+                    next_attempt=now_ms + int(delay_seconds * 1000), reason=reason[:_MAX_ERROR_LENGTH], now=now_ms,
+                )
+                self._conn.execute("UPDATE recordings SET status = 'queued' WHERE id = ?", (job.recording_id,))
+        except LeaseLostError:
+            self._log_lease_lost(job)
+            return
         logger.warning("job %s will retry in %.0fs: %s", job.id, delay_seconds, reason)
 
     def _fail(self, job: ClaimedJob, reason: str) -> None:
-        with transaction(self._conn):
-            mark_job_failed(self._conn, job.id, job.recording_id, reason, self._now_ms())
+        now_ms = self._now_ms()
+        try:
+            with transaction(self._conn):
+                self._update_owned_job(
+                    job, "status = 'failed', lease_expires_at_ms = NULL, last_error = :reason, updated_at_ms = :now",
+                    reason=reason[:_MAX_ERROR_LENGTH], now=now_ms,
+                )
+                self._conn.execute(
+                    "UPDATE recordings SET status = 'failed', failure_reason = ? WHERE id = ? AND status != 'transcribed'",
+                    (reason[:_MAX_ERROR_LENGTH], job.recording_id),
+                )
+        except LeaseLostError:
+            self._log_lease_lost(job)
+            return
         logger.warning("job %s failed permanently: %s", job.id, reason)
+
+    def _has_inflight_call(self, job: ClaimedJob) -> bool:
+        """True if a provider call raised something other than TranscriptionError, so its outcome is unknown.
+
+        Only the owner sets or clears the marker, so reading it outside the
+        retry transaction is safe; the retry update itself is still fenced.
+        """
+        row = self._conn.execute(
+            f"SELECT inflight_chunk_id FROM jobs WHERE {_OWNED_BY_CLAIM}",
+            {"job_id": job.id, "lease_generation": job.lease_generation},
+        ).fetchone()
+        return row is not None and row["inflight_chunk_id"] is not None
+
+    def _log_lease_lost(self, job: ClaimedJob) -> None:
+        logger.info(
+            "job %s attempt %d no longer owns its lease (generation %d); stopped without further writes",
+            job.id, job.attempts, job.lease_generation,
+        )
 
     # --- processing ----------------------------------------------------------------------
 
@@ -198,17 +293,18 @@ class Worker:
         chunks = self._load_chunks(job.recording_id)
         pcm: PcmAudio | None = None
         if not chunks:
+            self._renew_lease(job)  # the decode may run up to ffmpeg_timeout_seconds
             pcm = self._decoder.decode(self._original_path(job.recording_id))
             # Checked here as well as in FfmpegDecoder so every decoder is bounded,
             # and before chunk planning so an over-long recording is never billed.
             ensure_duration_within_limit(pcm, self._settings.max_audio_duration_seconds)
-            chunks = self._create_chunks(job.recording_id, pcm)
+            chunks = self._create_chunks(job, pcm)
         for chunk in chunks:
             if chunk.status == "transcribed":
                 continue
             self._ensure_audio_retained(job.recording_id)
             self._transcribe_chunk(job, chunk)
-            self._renew_lease(job)
+        self._renew_lease(job)  # diarization may decode the original again
         self._finalize(job, pcm)
 
     def _ensure_audio_retained(self, recording_id: str) -> None:
@@ -242,9 +338,13 @@ class Worker:
         ).fetchall()
         return [ChunkRow(**dict(row)) for row in rows]
 
-    def _create_chunks(self, recording_id: str, pcm: PcmAudio) -> list[ChunkRow]:
+    def _create_chunks(self, job: ClaimedJob, pcm: PcmAudio) -> list[ChunkRow]:
+        recording_id = job.recording_id
         vad = detect_speech_regions(pcm, self._settings.vad)
         plans = plan_chunks(vad.regions, self._settings.vad.max_chunk_ms)
+        # Confirm ownership right before touching the chunk directory, so a worker
+        # replaced during the decode does not delete files of the current owner.
+        self._renew_lease(job)
         # Files from an attempt that crashed before registering its rows are untracked; start clean.
         self._store.delete_chunk_dir(recording_id)
         written: list[tuple[int, int, int, str, int]] = []
@@ -255,6 +355,7 @@ class Worker:
                 written.append((plan.index, plan.start_ms, plan.end_ms, relative_path, size))
             now_ms = self._now_ms()
             with transaction(self._conn):
+                self._update_owned_job(job, "updated_at_ms = :now", now=now_ms)
                 if self._conn.execute("SELECT 1 FROM chunks WHERE recording_id = ?", (recording_id,)).fetchone():
                     # Another worker registered identical (deterministic) chunks meanwhile.
                     return self._load_chunks(recording_id)
@@ -276,6 +377,9 @@ class Worker:
                            VALUES (?, ?, ?, ?, ?, 'pending')""",
                         (recording_id, index, start_ms, end_ms, cursor.lastrowid),
                     )
+        except LeaseLostError:
+            # The directory may already hold the new owner's files; leave it to that owner.
+            raise
         except BaseException:
             self._store.delete_chunk_dir(recording_id)
             raise
@@ -291,15 +395,20 @@ class Worker:
             raise PermanentJobError(f"chunk {chunk.chunk_index} audio is missing from storage")
         request_bytes = path.stat().st_size
         context = ChunkContext(job.recording_id, chunk.chunk_index, chunk.end_ms - chunk.start_ms)
+        self._begin_provider_call(job, chunk)
+        # From here until the marker is cleared, losing this worker leaves the job for admin review.
+        # Any exception other than TranscriptionError keeps the marker set for the same reason.
         try:
             result = self._provider.transcribe(path, context, self._settings.transcription_language)
         except TranscriptionError as exc:
             outcome = "retryable_error" if exc.retryable else "permanent_error"
             with transaction(self._conn):
+                self._update_owned_job(job, "inflight_chunk_id = NULL, updated_at_ms = :now", now=self._now_ms())
                 self._insert_usage(job.recording_id, chunk, outcome, request_bytes, None)
             raise
         now_ms = self._now_ms()
         with transaction(self._conn):
+            self._update_owned_job(job, "inflight_chunk_id = NULL, updated_at_ms = :now", now=now_ms)
             updated = self._conn.execute(
                 "UPDATE chunks SET status = 'transcribed', transcribed_at_ms = ? WHERE id = ? AND status = 'pending'",
                 (now_ms, chunk.id),
@@ -344,11 +453,17 @@ class Worker:
         )
         now_ms = self._now_ms()
         with transaction(self._conn):
+            self._update_owned_job(
+                job,
+                """status = 'succeeded', lease_expires_at_ms = NULL, last_error = NULL, inflight_chunk_id = NULL,
+                   updated_at_ms = :now""",
+                now=now_ms,
+            )
             status = self._conn.execute(
                 "SELECT status FROM recordings WHERE id = ?", (job.recording_id,)
             ).fetchone()["status"]
             if status == "transcribed":
-                return  # finalized by another worker; labels are immutable, so do not touch them
+                return  # finalized earlier; labels are immutable, so do not touch them
             for row, label in zip(segments, labels):
                 if label is not None:
                     self._conn.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (label, row["id"]))
@@ -371,11 +486,6 @@ class Worker:
                 """UPDATE recordings SET status = 'transcribed', failure_reason = NULL, diarization_status = ?,
                        transcription_provider = ?, transcription_model = ?, transcribed_at_ms = ? WHERE id = ?""",
                 (diarization_status, self._provider.name, self._provider.model, now_ms, job.recording_id),
-            )
-            self._conn.execute(
-                """UPDATE jobs SET status = 'succeeded', lease_expires_at_ms = NULL, last_error = NULL,
-                       updated_at_ms = ? WHERE id = ?""",
-                (now_ms, job.id),
             )
         logger.info(
             "job %s succeeded: %d segments, %d task candidates, diarization %s",

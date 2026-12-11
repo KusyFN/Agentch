@@ -13,7 +13,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
+# generation 0 and no in-flight marker; their old worker is fenced out once a new
+# claim increments the generation.
+_MIGRATION_1_TO_2 = (
+    "ALTER TABLE jobs ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE jobs ADD COLUMN inflight_chunk_id INTEGER",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -97,6 +105,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     max_attempts INTEGER NOT NULL,
     next_attempt_at_ms INTEGER NOT NULL,
     lease_expires_at_ms INTEGER,
+    -- Incremented on every claim, never reset. A worker owns the job only while
+    -- status = 'running' and lease_generation equals the value it claimed.
+    lease_generation INTEGER NOT NULL DEFAULT 0,
+    -- Chunk whose provider request the owner may have sent and not yet recorded.
+    -- A lost worker leaving this set means the call may have been billed.
+    inflight_chunk_id INTEGER,
     last_error TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -179,6 +193,7 @@ def init_db(db_path: Path) -> None:
     conn = connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode = WAL")
+        _migrate_existing(conn)
         conn.executescript(SCHEMA)
         with transaction(conn):
             row = conn.execute("SELECT version FROM schema_meta").fetchone()
@@ -192,6 +207,19 @@ def init_db(db_path: Path) -> None:
     finally:
         conn.close()
     os.chmod(db_path, 0o600)
+
+
+def _migrate_existing(conn: sqlite3.Connection) -> None:
+    """Upgrades a version-1 database in place. Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'").fetchone() is None:
+        return
+    with transaction(conn):
+        row = conn.execute("SELECT version FROM schema_meta").fetchone()
+        if row is None or row["version"] != 1:
+            return
+        for statement in _MIGRATION_1_TO_2:
+            conn.execute(statement)
+        conn.execute("UPDATE schema_meta SET version = 2")
 
 
 @contextmanager
