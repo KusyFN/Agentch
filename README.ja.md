@@ -1,0 +1,82 @@
+# Agentch
+
+[English](README.md) · **日本語**
+
+ウェアラブル端末で録音した会話を、AIエージェントから検索・参照できるセルフホスト型のアーカイブです。
+
+Agentchはウェアラブル端末の録音を受け取るか、手動アップロードで音声を取り込みます。小さい声をなるべく残しながら長い無音を取り除いて文字起こしし、音声の保存期限が切れた後もテキストを検索できます。**Web画面や音声再生機能はありません。** エージェントは読み取り専用のHTTP APIまたはMCPサーバーを使います。
+
+> **開発状況：v0.1、初期開発段階。** Apple WatchとAudayの互換性、実際の文字起こしAPIの動作、自動話者分離は未検証です。合成データを使ったClaude CodeからのMCP検索は確認済みです。[未検証項目](docs/validation-gaps.md)と[v0.2の受入条件一覧](docs/requirements-v0.2.md)を参照してください。
+
+## v0.1でできること
+
+- **取り込み**：OpenAIの文字起こしAPIと似た形式の認証付きマルチパートエンドポイント、`POST /v1/audio/transcriptions` をAuday連携の候補として用意しています。手動アップロードも同じエンドポイントに `source=manual` を指定します。同じ `Idempotency-Key` や同じ内容の音声を再送しても、録音は重複登録されません。
+- **ジョブの永続化**：文字起こしジョブはSQLiteに保存され、再起動しても残ります。リトライ回数に上限があり、再試行間隔は指数的に延びます。すでに成功した音声区間は再送しません。
+- **無音のカット**：ffmpegで音声をデコードし、小声をなるべく残すよう調整した音量検出で発話区間を見つけます。文字起こしサービスに送るのは発話区間だけです。時刻の位置はすべて元の録音を基準にします。
+- **文字起こし**：ローカルのクイックスタートとテストでは、同じ入力に対して一定の結果を返す模擬プロバイダーを使います。OpenAIを使う場合、既存の `OPENAI_API_KEY` を読み取るのはワーカーだけです。**利用量は記録しますが、Agentchは上限を設けません。**
+- **保存期間**：元音声とそれから生成した音声は、信頼できる録音開始時刻とサーバー受信時刻のうち早い方から10日で削除されます。録音時刻が不明なら受信時刻から10日です。文字起こし、話者ラベル、タスク、出典情報は残ります。
+- **エージェントAPI（読み取り権限）**：日本語・英語の部分一致検索、日付・話者での絞り込み、出典付きの抜粋、文字起こし、タスク候補の参照ができます。音声URLは返しません。
+- **話者**：話者分離の仕組みは差し替え可能です。v0.1には自動話者分離モデルがないため、割り当て前の話者は `unknown` です。管理者は話者を手動で割り当てられます。ラベル `A`、`B` などは各録音内で固定されます。管理者だけが名前を設定・変更・解除でき、録音者本人も明示できます。名前や本人かどうかは推測しません。
+- **タスク候補**：ローカルのルールで候補を抽出し、出典の区間、担当の話者ラベル、期限、約束が明確か不確かかを記録します。レビュー状態はローカルで管理し、外部への通知や更新は行いません。
+- **信頼できないテキストの扱い**：文字起こしは命令ではなくデータとして扱います。制御文字とテキストの表示方向を制御する文字を除去し、各応答に注意書きを付けます。Agentchは保存済みの文字起こしを別のLLMへ送りません。
+
+## クイックスタート（ローカル、模擬プロバイダー）
+
+```sh
+python -m venv .venv && . .venv/bin/activate
+pip install -e '.[dev]'
+pytest
+
+export AGENTCH_DATA_DIR=./data AGENTCH_TIMEZONE=Asia/Tokyo
+agentch token create --scope ingest --name my-watch   # トークンは一度だけ表示
+agentch token create --scope read --name my-agent
+agentch token create --scope admin --name me
+agentch serve &                                       # http://127.0.0.1:8080
+AGENTCH_TRANSCRIPTION_PROVIDER=fake agentch worker &
+
+export READ_TOKEN=...                                  # 発行した読み取りトークンを指定
+AGENTCH_INGEST_TOKEN=... agentch ingest ./synthetic.wav --recorded-at 2026-12-01T10:00:00+09:00
+curl -H "Authorization: Bearer $READ_TOKEN" 'http://127.0.0.1:8080/v1/search?q=見積書'
+```
+
+Audayの一括エクスポートZIP（1時間につき1個のM4A）を手動で取り込む場合は、`AGENTCH_INGEST_TOKEN=... agentch import-auday export.zip` を使います。信頼できる時刻の対応表を `--timestamps` で渡さない限り、録音時刻は不明のままです。詳しくは[運用ガイド](docs/operations.md#auday-batch-export-import-fallback)を参照してください。この方法は、無人での取り込みや実機の互換性を確認したものではありません。
+
+ワーカーを動かすには、`PATH` にffmpegが必要です。Dockerイメージには含まれています。
+
+### Docker
+
+```sh
+cp .env.example .env    # AGENTCH_TRANSCRIPTION_PROVIDER などを設定
+docker compose up -d --build
+docker compose exec api agentch token create --scope read --name my-agent
+```
+
+APIは `127.0.0.1:8080` で待ち受けます。端末からネットワーク経由で音声を送る前に、TLS対応のリバースプロキシを設置してください。
+
+### OpenAIで文字起こしする
+
+`AGENTCH_TRANSCRIPTION_PROVIDER=openai` を設定します。既定モデルは `gpt-transcribe` です。別のモデルを使う場合は `AGENTCH_OPENAI_MODEL` を設定してください。ワーカーは**自身の環境**から `OPENAI_API_KEY` または `OPENAI_API_KEY_FILE` を読み取ります。APIプロセスにキーは不要です。Agentchは費用に上限を設けないので、必要ならプロバイダーのアカウントで設定してください。[運用ガイド](docs/operations.md)も参照してください。
+
+### MCP
+
+```sh
+AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
+```
+
+標準入出力（stdio）で動くMCPサーバーが起動します。検索、録音情報・文字起こしの取得、タスク候補、期限のフォローアップを読み取り専用で利用できます。[MCPツール一覧](docs/api.md#mcp-agentch-mcp)を参照してください。
+
+## ドキュメント
+
+- [アーキテクチャ](docs/architecture.md)：構成要素、データモデル、処理の流れ、設計判断
+- [API](docs/api.md)：HTTPエンドポイント、権限、Auday連携の候補となるエンドポイント
+- [セキュリティ](docs/security.md)：脅威モデル、認証情報、データの経路、文字起こしの扱い
+- [運用](docs/operations.md)：設定、トークン、保存期間、利用量の記録
+- [未検証項目](docs/validation-gaps.md)：確認できていないこと
+
+## 参考にした取り組み
+
+ウェアラブルでの録音、会話の記憶、スマートフォンとWatchからのアップロードなど、課題を整理する際にBoswell、Omi、Audayを参考にしました。Agentchにはこれらのプロジェクトのコードは含まれていません。また、[未検証項目](docs/validation-gaps.md)に記載された範囲を超えて、各プロジェクトの端末やソフトウェアとの互換性を保証しません。
+
+## ライセンス
+
+Apache License 2.0。[LICENSE](LICENSE)を参照してください。
