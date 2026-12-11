@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
 
 from agentch import queries
-from agentch.api.deps import RECORDING_ID_PATTERN, api_error, get_connection, get_settings, require_read
-from agentch.api.views import recording_view, segment_view, task_view
+from agentch.api.deps import (
+    RECORDING_ID_PATTERN,
+    api_error,
+    get_clock,
+    get_connection,
+    get_settings,
+    require_read,
+)
+from agentch.api.views import follow_up_view, recording_view, segment_view, task_view
 from agentch.config import Settings
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, clean_text, normalize_for_search, search_terms
-from agentch.timeutil import local_day_bounds_ms
+from agentch.timeutil import Clock, local_day_bounds_ms
 
 router = APIRouter(dependencies=[Depends(require_read)])
 SPEAKER_FILTER_PATTERN = r"^([A-Z]|unknown)$"
@@ -109,6 +117,50 @@ def list_segments(
         "recording_id": recording_id,
         "segments": [segment_view(row) for row in rows],
         "next_offset": next_offset,
+    }
+
+
+_FOLLOW_UP_CURSOR = re.compile(r"^(\d{4}-\d{2}-\d{2})~(\d{1,18})$")
+
+
+def _parse_follow_up_cursor(cursor: str | None) -> tuple[str, int] | None:
+    """Cursor is '<due_date>~<task_id>' of the last item returned; opaque to clients."""
+    if cursor is None:
+        return None
+    match = _FOLLOW_UP_CURSOR.match(cursor)
+    if match is None:
+        raise api_error(422, "invalid_cursor", "cursor must be a next_cursor value returned by this endpoint")
+    return match.group(1), int(match.group(2))
+
+
+@router.get("/v1/follow-ups")
+def list_follow_ups(
+    due_within_days: int = Query(default=7, ge=0, le=30, description="Include tasks due today .. today+N."),
+    overdue_days: int = Query(default=7, ge=0, le=30, description="Include overdue tasks at most N days late."),
+    cursor: str | None = Query(default=None, max_length=40),
+    limit: int = Query(default=20, ge=1, le=100),
+    conn: sqlite3.Connection = Depends(get_connection),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Urgent follow-up queue for polling agents. Read-only: it never records what was delivered."""
+    after = _parse_follow_up_cursor(cursor)
+    today = clock().astimezone(settings.tz).date()
+    earliest = today - timedelta(days=overdue_days)
+    latest = today + timedelta(days=due_within_days)
+    rows = queries.list_follow_ups(
+        conn, earliest_due=earliest.isoformat(), latest_due=latest.isoformat(), after=after, limit=limit + 1
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    next_cursor = f"{rows[-1]['due_date']}~{rows[-1]['id']}" if has_more else None
+    return {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE,
+        "today": today.isoformat(),
+        "timezone": settings.timezone,
+        "window": {"earliest_due": earliest.isoformat(), "latest_due": latest.isoformat()},
+        "follow_ups": [follow_up_view(row, today) for row in rows],
+        "next_cursor": next_cursor,
     }
 
 

@@ -125,6 +125,26 @@ TOOLS = (
         },
         to_request=lambda a: ("/v1/tasks", _pick(a, "review_state", "commitment", "recording_id", "limit", "offset")),
     ),
+    ToolSpec(
+        name="list_follow_ups",
+        description=(
+            "List urgent follow-ups: explicit, non-dismissed commitments with a trusted due date that are due "
+            "within due_within_days or overdue by at most overdue_days (server timezone). Ordered by due date; "
+            "each item has a stable task_id, change_key for dedupe, owner and source citation. Read-only; "
+            "it sends no notifications."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "due_within_days": {"type": "integer", "minimum": 0, "maximum": 30},
+                "overdue_days": {"type": "integer", "minimum": 0, "maximum": 30},
+                "cursor": {"type": "string", "description": "next_cursor from the previous page"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+        to_request=lambda a: ("/v1/follow-ups", _pick(a, "due_within_days", "overdue_days", "cursor", "limit")),
+    ),
 )
 _TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
 

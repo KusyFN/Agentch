@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from typing import Any
 
 from agentch.textutil import build_snippet
@@ -101,4 +102,25 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
             "note": row["review_note"],
             "reviewed_at": iso_from_ms(row["reviewed_at_ms"]),
         },
+    }
+
+
+def follow_up_view(row: sqlite3.Row, today: date) -> dict[str, Any]:
+    """A task_view plus urgency relative to `today` (server timezone).
+
+    change_key changes only when the due date or review state changes, so a polling
+    adapter can dedupe on it and re-notify only on a real change.
+    """
+    days_until_due = (date.fromisoformat(row["due_date"]) - today).days
+    if days_until_due < 0:
+        urgency = "overdue"
+    elif days_until_due == 0:
+        urgency = "due_today"
+    else:
+        urgency = "upcoming"
+    return {
+        **task_view(row),
+        "urgency": urgency,
+        "days_until_due": days_until_due,
+        "change_key": f"task-{row['id']}:{row['due_date']}:{row['review_state']}",
     }
