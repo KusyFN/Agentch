@@ -161,9 +161,45 @@ A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<rev
 | `GET /v1/admin/jobs?status` | Lists jobs with attempts, next attempt and last error. |
 | `POST /v1/admin/jobs/{job_id}/retry` | Requeues a failed job. Returns 409 Conflict if the job is not failed, its recording is already transcribed, or its audio expired. |
 | `GET /v1/admin/usage?from_date&to_date` | Returns per-day provider usage. `budget_cap_enforced` is always `false`. |
+| `GET /v1/admin/usage/report?from_date&to_date[&rate_provider&rate_model&rate_per_audio_minute&currency]` | Read-only usage and savings report, grouped by `months` (`YYYY-MM`) and `days` (`YYYY-MM-DD`) in `AGENTCH_TIMEZONE`. See [Usage report](#usage-report-get-v1adminusagereport). |
 | `POST /v1/admin/retention/purge` | Runs the audio purge now. The worker also runs it periodically. |
 
 Tokens are created and revoked only with the `agentch token` CLI, never over HTTP.
+
+### Usage report (`GET /v1/admin/usage/report`)
+
+Admin scope only (401 without a token, 403 for `ingest`/`read`). It reads stored rows and changes nothing. It is not a quota: `budget_cap_enforced` and `is_quota` are always `false`, and nothing is limited, alerted on or blocked. `GET /v1/admin/usage` is unchanged.
+
+**Parameters.** `from_date` and `to_date` are required, inclusive local dates spanning at most 366 days. Errors (422): `invalid_date_range` (from after to), `date_range_too_long`, `date_out_of_range` (0001-01-01 or 9999-12-31, whose day bounds cannot be computed), `incomplete_rate` (only some of the four rate parameters). `rate_per_audio_minute` is a plain non-negative decimal (up to 12 integer and 12 fractional digits; no sign, exponent, NaN or Infinity). `currency` is three uppercase letters. The rate is not stored; it is echoed back in `rate` with `"source": "request_parameter"`.
+
+**Each period** has a `source` object and a `providers` list (one entry per provider/model).
+
+`source` is grouped by server receive time:
+
+| Field | Meaning |
+| --- | --- |
+| `recordings_received` | Recordings received in the period. |
+| `recordings_duration_measured` / `recordings_duration_unknown` | Whether the worker has decoded the duration yet. Unknown ones are counted but not summed. |
+| `source_decoded_ms` | Sum of decoded original durations. |
+| `recordings_speech_measured`, `speech_kept_ms` | Speech that voice-activity detection kept, where measured. |
+| `silence_removed_ms` | Decoded duration minus kept speech, only for recordings where both are known. |
+
+`providers[]` is grouped by the time each call's outcome was recorded:
+
+| Field | Meaning |
+| --- | --- |
+| `attempts_recorded`, `audio_ms_attempted` | Every recorded provider call (success or error) and its audio. |
+| `succeeded`, `audio_ms_succeeded` | Calls with outcome `success`. Only this audio is priced. |
+| `retryable_errors`, `permanent_errors` | Error outcomes. |
+| `audio_ms_error_billing_unknown` | Audio of error calls. It is uncertain whether the provider received or billed it, so it is never priced and never added to the estimate. |
+| `request_bytes`, `input_tokens`, `output_tokens` | Totals as reported; missing tokens count as 0. |
+| `chunks_with_repeated_attempts`, `repeated_chunk_attempts`, `recordings_with_repeated_attempts` | Chunks with more than one recorded call in this period (normally retries after an error) and the extra calls. Retries are not reprocessing of finished work. |
+| `chunks_succeeded_more_than_once` | Chunks with more than one successful call in this period, i.e. real reprocessing. Expected to be 0. |
+| `estimated_cost`, `cost_status` | See below. |
+
+**Cost.** `estimated_cost` is `{"amount": "<decimal string, 6 places, half-up>", "currency": "XXX"}` = successful audio minutes × the given rate, computed with exact decimal arithmetic. It is only produced for the exact `rate_provider`/`rate_model` pair (`cost_status: "estimate_successful_audio_only_not_actual_billing"`). Otherwise it is `null` with `cost_status` `unknown_no_rate_supplied`, or `not_billable_offline_provider` for the offline `fake` provider. It is an estimate, not actual billing.
+
+**Limitations** (also returned in `limitations`): one recording can fall in different periods for `source` and `providers`; a call whose worker was lost before recording its outcome has no usage row and is not counted; repeated attempts are detected only when all rows for a chunk fall inside the requested range.
 
 ## MCP (`agentch mcp`)
 

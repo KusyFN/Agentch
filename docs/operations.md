@@ -184,7 +184,7 @@ It removes only its own project (`down --volumes --rmi local`). It shows the def
 
 ## Usage metering (not a budget cap)
 
-Each provider call records the audio milliseconds and bytes sent, the outcome and any token counts in the response. `GET /v1/admin/usage` aggregates the events per day. Agentch **never blocks work because of spend**. To cap cost, set limits in the provider account. Failed calls are recorded too, because some providers may bill for them.
+Each provider call records the audio milliseconds and bytes sent, the outcome and any token counts in the response. `GET /v1/admin/usage` aggregates the events per day. `GET /v1/admin/usage/report` adds a monthly/daily view of original, kept and removed audio, separates error audio whose billing is unknown, and can estimate cost from a rate you pass with the request (see [api.md](api.md#usage-report-get-v1adminusagereport)). Agentch **never blocks work because of spend**. To cap cost, set limits in the provider account. Failed calls are recorded too, because some providers may bill for them.
 
 ## Retention checks
 

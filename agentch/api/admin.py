@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
@@ -35,6 +36,7 @@ from agentch.storage import AudioStore
 from agentch.task_extraction import speaker_owns_sentence
 from agentch.textutil import clean_text, normalize_for_search
 from agentch.timeutil import Clock, from_ms, iso_from_ms, to_ms
+from agentch.usage_report import MAX_REPORT_DAYS, AudioMinuteRate, build_usage_report
 
 router = APIRouter(prefix="/v1/admin", dependencies=[Depends(require_admin)])
 _USAGE_OUTCOME_COUNTERS = {
@@ -389,6 +391,42 @@ def usage_summary(
             for (day, provider, model), values in sorted(buckets.items())
         ],
     }
+
+
+@router.get("/usage/report")
+def usage_report(
+    from_date: date,
+    to_date: date,
+    rate_provider: str | None = Query(default=None, min_length=1, max_length=64),
+    rate_model: str | None = Query(default=None, min_length=1, max_length=128),
+    rate_per_audio_minute: str | None = Query(default=None, max_length=32, pattern=r"^[0-9]{1,12}(\.[0-9]{1,12})?$"),
+    currency: str | None = Query(default=None, pattern=r"^[A-Z]{3}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Bounded monthly/daily usage and savings view. Read-only: not a quota, no budget cap, no alerts.
+
+    Both dates are required, inclusive, in AGENTCH_TIMEZONE, and span at most MAX_REPORT_DAYS.
+    A cost estimate is produced only when all four rate_* / currency parameters are given.
+    """
+    if from_date > to_date:
+        raise api_error(422, "invalid_date_range", "from_date must not be after to_date")
+    # The exclusive end bound is the local midnight after to_date and any zone offset can shift a
+    # bound by a day, so the calendar's first and last days cannot be converted without overflow.
+    if from_date <= date.min or to_date >= date.max:
+        raise api_error(422, "date_out_of_range", "Dates must lie strictly between 0001-01-01 and 9999-12-31.")
+    if (to_date - from_date).days + 1 > MAX_REPORT_DAYS:
+        raise api_error(422, "date_range_too_long", f"The range may cover at most {MAX_REPORT_DAYS} days.")
+    rate_parts = (rate_provider, rate_model, rate_per_audio_minute, currency)
+    if any(part is not None for part in rate_parts) and any(part is None for part in rate_parts):
+        raise api_error(
+            422, "incomplete_rate",
+            "rate_provider, rate_model, rate_per_audio_minute and currency must be given together.",
+        )
+    rate = None
+    if rate_per_audio_minute is not None:
+        rate = AudioMinuteRate(rate_provider, rate_model, Decimal(rate_per_audio_minute), currency)  # type: ignore[arg-type]
+    return build_usage_report(conn, settings.tz, settings.timezone, from_date, to_date, rate)
 
 
 @router.post("/retention/purge")
