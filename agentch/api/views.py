@@ -6,20 +6,33 @@ import sqlite3
 from datetime import date
 from typing import Any
 
+from agentch.recording_clock import CLOCK_BASIS_ADMIN, due_depends_on_clock, due_needs_revalidation
 from agentch.textutil import build_snippet
 from agentch.timeutil import iso_from_ms, utc_offset_of
 
 # recordings.occurred_at_ms holds the server receive time when the source time was not
 # trusted. Views must therefore read recording/speech instants only through the helpers
 # below, which return None for an unknown time instead of the receive time.
+#
+# Rows come from queries.* / recording_clock.CLOCK_COLUMNS, where occurred_at_ms and
+# recorded_at_trusted are the EFFECTIVE clock (an admin correction when one is in force) and
+# ingest_* hold the immutable ingest clock.
 TIME_BASIS_SOURCE = "device_recorded_at"
+TIME_BASIS_ADMIN = CLOCK_BASIS_ADMIN
 TIME_BASIS_UNKNOWN = "unknown"
 # Absolute speech times are known only to the window of the transcription chunk.
 SPEECH_TIME_PRECISION = "chunk"
 
 
-def time_basis(recorded_at_trusted: int) -> str:
-    return TIME_BASIS_SOURCE if recorded_at_trusted else TIME_BASIS_UNKNOWN
+def clock_corrected(row: sqlite3.Row) -> bool:
+    return row["clock_start_at_ms"] is not None
+
+
+def time_basis(row: sqlite3.Row) -> str:
+    """Admin trust is reported separately from source (device/manual intake) trust."""
+    if clock_corrected(row):
+        return TIME_BASIS_ADMIN
+    return TIME_BASIS_SOURCE if row["recorded_at_trusted"] else TIME_BASIS_UNKNOWN
 
 
 def trusted_start_ms(row: sqlite3.Row) -> int | None:
@@ -39,15 +52,15 @@ def speech_time_view(row: sqlite3.Row) -> dict[str, Any]:
     chunk_end = start_ms + row["chunk_end_ms"] if chunk_known else None
     return {
         "spoken_at": iso_from_ms(chunk_start),
-        "time_basis": time_basis(row["recorded_at_trusted"]),
+        "time_basis": time_basis(row),
         "time_precision": SPEECH_TIME_PRECISION,
         "spoken_within": {"start": iso_from_ms(chunk_start), "end": iso_from_ms(chunk_end)},
     }
 
 
-def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
-    """Independent source start/end, receipt time and their basis. Receipt never stands in for start/end."""
-    start_ms = trusted_start_ms(row)
+def _ingest_time_view(row: sqlite3.Row) -> dict[str, Any]:
+    """The immutable clock decided at intake, independent of any admin correction."""
+    start_ms = row["ingest_occurred_at_ms"] if row["ingest_recorded_at_trusted"] else None
     duration_ms = row["duration_ms"]
     # A trusted explicit source end (schema 7, manual intake) wins. Otherwise the end is derived
     # only from a trusted start plus the measured duration. Filenames and receipt are never used.
@@ -70,6 +83,46 @@ def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def recording_time_view(row: sqlite3.Row) -> dict[str, Any]:
+    """Effective start/end, receipt time and their basis. Receipt never stands in for start/end.
+
+    Without an admin correction this is exactly the ingest clock. With one, start/end come from
+    the correction and trust/basis say 'admin_corrected'/'admin_clock_correction', never the
+    source's; an end not given by the admin is derived from the corrected start + duration.
+    """
+    if not clock_corrected(row):
+        return _ingest_time_view(row)
+    start_ms = row["clock_start_at_ms"]
+    duration_ms = row["duration_ms"]
+    end_ms, end_basis = row["clock_end_at_ms"], CLOCK_BASIS_ADMIN
+    if end_ms is None:
+        end_basis = None
+        if duration_ms is not None:
+            end_ms, end_basis = start_ms + duration_ms, "corrected_start_plus_measured_duration"
+    return {
+        "source_start": iso_from_ms(start_ms),
+        "source_end": iso_from_ms(end_ms),
+        "source_end_basis": end_basis,
+        "end_input_basis": row["recorded_end_basis"],
+        "source_utc_offset": utc_offset_of(row["clock_start_input"]),
+        "trust": "admin_corrected",
+        "basis": CLOCK_BASIS_ADMIN,
+        "received_at": iso_from_ms(row["received_at_ms"]),
+        "measured_duration_ms": duration_ms,
+    }
+
+
+def recording_clock_view(row: sqlite3.Row) -> dict[str, Any]:
+    """Clock revision state (read scope). Never contains the admin's private reason."""
+    return {
+        "revision": row["clock_revision"],
+        "effective_basis": time_basis(row),
+        "corrected": clock_corrected(row),
+        "ingest": _ingest_time_view(row),
+        "audio_expiry_shortened_by_revision": row["audio_expiry_clock_revision"],
+    }
+
+
 def retention_basis(row: sqlite3.Row) -> str:
     """The basis stored at intake (schema 7); legacy rows mirror the schema 6 rule
     min(trusted source start, receipt).
@@ -79,7 +132,7 @@ def retention_basis(row: sqlite3.Row) -> str:
     """
     if row["retention_basis"] is not None:
         return row["retention_basis"]
-    if row["recorded_at_trusted"] and row["occurred_at_ms"] <= row["received_at_ms"]:
+    if row["ingest_recorded_at_trusted"] and row["ingest_occurred_at_ms"] <= row["received_at_ms"]:
         return "source_start"
     return "server_received_at_fallback"
 
@@ -259,9 +312,10 @@ def recording_view(row: sqlite3.Row, speakers: list[sqlite3.Row] | None = None) 
         "status": row["status"],
         # Kept for compatibility: equals recording_time.source_start (null when unknown).
         "occurred_at": iso_from_ms(trusted_start_ms(row)),
-        "time_basis": time_basis(row["recorded_at_trusted"]),
+        "time_basis": time_basis(row),
         "received_at": iso_from_ms(row["received_at_ms"]),
         "recording_time": recording_time_view(row),
+        "recording_clock": recording_clock_view(row),
         "duration_ms": row["duration_ms"],
         "speech_ms": row["speech_ms"],
         "segment_count": row["segment_count"],
@@ -319,6 +373,15 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
             "date": row["due_date"],
             "basis": row["due_date_basis"],
             "reference": _due_reference(row),
+        },
+        # A recording-date-dependent due date is tied to the clock revision it was derived under.
+        # After a clock correction it is held from follow-ups (and its date left unchanged) until
+        # an admin revalidates it explicitly.
+        "due_revalidation": {
+            "depends_on_recording_clock": due_depends_on_clock(row),
+            "derived_at_clock_revision": row["due_clock_revision"],
+            "current_clock_revision": row["clock_revision"],
+            "needs_revalidation": due_needs_revalidation(row),
         },
         "source": {
             **citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),

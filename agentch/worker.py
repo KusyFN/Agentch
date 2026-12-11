@@ -65,6 +65,7 @@ from agentch.db import connect, transaction
 from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels, new_speaker_id
 from agentch.jobs import AUDIO_EXPIRED_REASON, INFLIGHT_UNCERTAIN_REASON, mark_job_failed
 from agentch.providers import ChunkContext, TranscriptionError, TranscriptionProvider, TranscriptionResult
+from agentch.recording_clock import CLOCK_COLUMNS
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
 from agentch.task_extraction import DueReference, SegmentText, extract_task_candidates
@@ -606,8 +607,10 @@ class Worker:
         )
 
     def _finalize(self, job: ClaimedJob, pcm: PcmAudio | None) -> None:
+        # Effective clock plus its revision. An admin correction committed after this read is
+        # caught by the follow-up gate: the tasks are stamped with the revision read here.
         recording = self._conn.execute(
-            "SELECT occurred_at_ms, recorded_at_trusted FROM recordings WHERE id = ?", (job.recording_id,)
+            f"SELECT {CLOCK_COLUMNS} FROM recordings AS r WHERE r.id = ?", (job.recording_id,)
         ).fetchone()
         segments = self._conn.execute(
             """SELECT s.id, s.start_ms, s.end_ms, s.text, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms
@@ -647,12 +650,12 @@ class Worker:
             for draft in drafts:
                 self._conn.execute(
                     """INSERT INTO task_candidates (recording_id, segment_id, text, kind, commitment, owner_label,
-                           due_text, due_date, due_date_basis, due_date_reference, created_at_ms)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           due_text, due_date, due_date_basis, due_date_reference, created_at_ms, due_clock_revision)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         job.recording_id, draft.segment_id, draft.text, draft.kind, draft.commitment, draft.owner_label,
                         draft.due.text, draft.due.date.isoformat() if draft.due.date else None, draft.due.basis,
-                        draft.due.reference, now_ms,
+                        draft.due.reference, now_ms, recording["clock_revision"],
                     ),
                 )
             self._conn.execute(

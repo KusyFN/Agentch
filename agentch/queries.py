@@ -5,7 +5,11 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from agentch.recording_clock import CLOCK_COLUMNS, DUE_CLOCK_CURRENT_SQL, EFFECTIVE_START_SQL, EFFECTIVE_TRUSTED_SQL
 from agentch.textutil import escape_like
+
+# Every date window and ordering below uses the effective (admin-corrected or ingest) clock.
+_EFFECTIVE_ORDER = f"{EFFECTIVE_TRUSTED_SQL} DESC, {EFFECTIVE_START_SQL} DESC"
 
 # The latest revision event of a segment (NULL when it was never corrected). Its action
 # decides the current text: 'correct' -> the human correction, 'clear' -> the original.
@@ -24,7 +28,7 @@ SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label
        CASE WHEN rv.action = 'correct' THEN rv.text ELSE s.text END AS text,
        s.text AS original_text, {_REVISION_COLUMNS},
        c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
-       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name,
+       {CLOCK_COLUMNS}, sp.display_name AS speaker_display_name,
        sp.speaker_id AS speaker_id, sp.is_self AS speaker_is_self,
        (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = s.recording_id AND x.is_self = 1)
            AS self_label
@@ -35,11 +39,12 @@ LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.la
 {_LATEST_REVISION_JOIN}
 """
 
-_RECORDING_SELECT = """
-SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, r.recorded_at_trusted,
-       r.recorded_at_basis, r.client_recorded_at, r.occurred_at_ms, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
+_RECORDING_SELECT = f"""
+SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, {CLOCK_COLUMNS},
+       r.recorded_at_basis, r.client_recorded_at, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
        r.duration_ms, r.speech_ms, r.diarization_status, r.transcription_provider, r.transcription_model,
        r.transcribed_at_ms, r.client_recorded_end_at, r.recorded_end_basis, r.source_end_at_ms, r.retention_basis,
+       r.audio_expiry_clock_revision,
        (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count
 FROM recordings AS r
 """
@@ -47,9 +52,9 @@ FROM recordings AS r
 _TASK_SELECT = f"""
 SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
-       t.completed_at_ms, t.completion_note, t.due_date_reference, t.review_evidence_version,
+       t.completed_at_ms, t.completion_note, t.due_date_reference, t.review_evidence_version, t.due_clock_revision,
        s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
-       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name,
+       {CLOCK_COLUMNS}, sp.display_name AS owner_display_name,
        sp.speaker_id AS owner_speaker_id, sp.is_self AS owner_is_self,
        s.speaker_label AS source_speaker_label, ssp.display_name AS source_speaker_display_name,
        ssp.speaker_id AS source_speaker_id, ssp.is_self AS source_speaker_is_self,
@@ -102,12 +107,12 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
         clauses.append(f"({norm_column}) LIKE ? ESCAPE '\\'")
         params.append(f"%{escape_like(term)}%")
     if filters.start_ms is not None or filters.end_ms is not None:
-        clauses.append("r.recorded_at_trusted = 1")
+        clauses.append(f"{EFFECTIVE_TRUSTED_SQL} = 1")
     if filters.start_ms is not None:
-        clauses.append("r.occurred_at_ms + c.start_ms >= ?")
+        clauses.append(f"{EFFECTIVE_START_SQL} + c.start_ms >= ?")
         params.append(filters.start_ms)
     if filters.end_ms is not None:
-        clauses.append("r.occurred_at_ms + c.start_ms < ?")
+        clauses.append(f"{EFFECTIVE_START_SQL} + c.start_ms < ?")
         params.append(filters.end_ms)
     if filters.speaker_label == SPEAKER_UNKNOWN:
         clauses.append("s.speaker_label IS NULL")
@@ -119,7 +124,7 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
         params.append(filters.speaker_name_norm)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     sql = f"""{_SEGMENT_SELECT} WHERE {where}
-              ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
+              ORDER BY {_EFFECTIVE_ORDER}, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
     return conn.execute(sql, [*params, filters.limit, filters.offset]).fetchall()
 
 
@@ -130,16 +135,16 @@ def list_recordings(
     clauses: list[str] = []
     params: list[object] = []
     if start_ms is not None or end_ms is not None:
-        clauses.append("r.recorded_at_trusted = 1")
+        clauses.append(f"{EFFECTIVE_TRUSTED_SQL} = 1")
     if start_ms is not None:
-        clauses.append("r.occurred_at_ms >= ?")
+        clauses.append(f"{EFFECTIVE_START_SQL} >= ?")
         params.append(start_ms)
     if end_ms is not None:
-        clauses.append("r.occurred_at_ms < ?")
+        clauses.append(f"{EFFECTIVE_START_SQL} < ?")
         params.append(end_ms)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
-        f"{_RECORDING_SELECT} WHERE {where} ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, r.id LIMIT ? OFFSET ?",
+        f"{_RECORDING_SELECT} WHERE {where} ORDER BY {_EFFECTIVE_ORDER}, r.id LIMIT ? OFFSET ?",
         [*params, limit, offset],
     ).fetchall()
 
@@ -257,7 +262,7 @@ def list_tasks(
         clauses.append("t.completed_at_ms IS NOT NULL")
     where = " AND ".join(clauses) if clauses else "1 = 1"
     return conn.execute(
-        f"{_TASK_SELECT} WHERE {where} ORDER BY r.recorded_at_trusted DESC, r.occurred_at_ms DESC, s.start_ms, t.id LIMIT ? OFFSET ?",
+        f"{_TASK_SELECT} WHERE {where} ORDER BY {_EFFECTIVE_ORDER}, s.start_ms, t.id LIMIT ? OFFSET ?",
         [*params, limit, offset],
     ).fetchall()
 
@@ -302,6 +307,9 @@ def list_follow_ups(
         # Pre-schema-4 rows (reference NULL) were anchored on the recording start date and
         # wait for `agentch recheck-due-dates`.
         "(t.due_date_basis <> 'relative_to_recording_time' OR t.due_date_reference = 'chunk_local_date')",
+        # A recording-date-dependent date derived under an older clock revision waits for an
+        # explicit admin revalidation (POST /v1/admin/tasks/{id}/due-revalidation).
+        DUE_CLOCK_CURRENT_SQL,
         "t.due_date >= ?",
         "t.due_date <= ?",
     ]

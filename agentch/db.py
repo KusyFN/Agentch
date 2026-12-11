@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Version 1 -> 2 adds lease ownership fencing to jobs. Existing running jobs get
 # generation 0 and no in-flight marker; their old worker is fenced out once a new
@@ -74,6 +74,22 @@ _MIGRATION_6_TO_7 = (
     "ALTER TABLE recordings ADD COLUMN retention_basis TEXT",
 )
 
+# Version 7 -> 8 adds admin recording clock corrections (FR-01.3). Existing recordings get
+# clock_revision 0 and NULL effective-clock columns ("no correction; the ingest clock is in force"),
+# and existing tasks get due_clock_revision 0, which equals their recording's revision, so no
+# due date, follow-up, expiry or view changes. The history table and the trigger that keeps the
+# ingest clock immutable are created by SCHEMA.
+_MIGRATION_7_TO_8_RECORDINGS = (
+    "ALTER TABLE recordings ADD COLUMN clock_revision INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE recordings ADD COLUMN clock_start_at_ms INTEGER",
+    "ALTER TABLE recordings ADD COLUMN clock_start_input TEXT",
+    "ALTER TABLE recordings ADD COLUMN clock_end_at_ms INTEGER",
+    "ALTER TABLE recordings ADD COLUMN audio_expiry_clock_revision INTEGER",
+)
+_MIGRATION_7_TO_8_TASKS = (
+    "ALTER TABLE task_candidates ADD COLUMN due_clock_revision INTEGER NOT NULL DEFAULT 0",
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER NOT NULL
@@ -125,7 +141,19 @@ CREATE TABLE IF NOT EXISTS recordings (
     source_end_at_ms INTEGER,
     -- How audio_expires_at_ms was anchored at intake: 'source_end', 'source_end_capped_at_receipt',
     -- 'source_start' or 'server_received_at_fallback'. NULL for rows created before schema 7.
-    retention_basis TEXT
+    retention_basis TEXT,
+    -- Schema 8. Latest recording_clock_revisions.revision (0 = never corrected).
+    clock_revision INTEGER NOT NULL DEFAULT 0,
+    -- Effective admin-corrected clock in force (NULL = no correction; the ingest clock above
+    -- applies). The ingest columns occurred_at_ms, recorded_at_trusted, client_recorded_at,
+    -- recorded_at_basis, received_at_ms and the source end columns never change.
+    clock_start_at_ms INTEGER,
+    -- Raw corrected start as entered (only for its UTC offset).
+    clock_start_input TEXT,
+    -- Explicit admin-corrected end, or NULL (end then derived from corrected start + duration).
+    clock_end_at_ms INTEGER,
+    -- Clock revision that last shortened audio_expires_at_ms; NULL when never shortened.
+    audio_expiry_clock_revision INTEGER
 );
 CREATE INDEX IF NOT EXISTS recordings_content ON recordings(content_sha256);
 CREATE INDEX IF NOT EXISTS recordings_occurred ON recordings(occurred_at_ms);
@@ -253,9 +281,68 @@ CREATE TABLE IF NOT EXISTS task_candidates (
     -- admin observed at the last explicit review; NULL when no revision existed then. When
     -- the segment's latest revision version differs, the task needs a human recheck and is
     -- held from follow-ups. Set only by the review endpoint and never lowered.
-    review_evidence_version INTEGER
+    review_evidence_version INTEGER,
+    -- Schema 8. recordings.clock_revision in force when due_date/basis/reference were derived.
+    -- A recording-date-dependent due date whose value differs from the recording's current
+    -- revision is held from follow-ups until an admin revalidates it explicitly.
+    due_clock_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS task_candidates_recording ON task_candidates(recording_id);
+
+-- Schema 8: append-only history of admin recording clock corrections. reason is private admin
+-- text, returned only by admin endpoints. previous_* is the effective clock replaced.
+CREATE TABLE IF NOT EXISTS recording_clock_revisions (
+    id INTEGER PRIMARY KEY,
+    recording_id TEXT NOT NULL REFERENCES recordings(id),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    start_at_ms INTEGER NOT NULL,
+    start_input TEXT NOT NULL,
+    end_at_ms INTEGER,
+    end_input TEXT,
+    reason TEXT NOT NULL,
+    previous_start_at_ms INTEGER,
+    previous_end_at_ms INTEGER,
+    previous_audio_expires_at_ms INTEGER NOT NULL,
+    audio_expires_at_ms INTEGER NOT NULL CHECK (audio_expires_at_ms <= previous_audio_expires_at_ms),
+    created_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id),
+    CHECK (end_at_ms IS NULL OR end_at_ms > start_at_ms),
+    UNIQUE (recording_id, revision)
+);
+CREATE TRIGGER IF NOT EXISTS recording_clock_revisions_no_update BEFORE UPDATE ON recording_clock_revisions
+BEGIN SELECT RAISE(ABORT, 'recording_clock_revisions is append-only'); END;
+-- Schema 8: append-only audit of explicit admin due-date revalidations after a clock correction.
+CREATE TABLE IF NOT EXISTS task_due_revalidations (
+    id INTEGER PRIMARY KEY,
+    task_id INTEGER NOT NULL REFERENCES task_candidates(id),
+    clock_revision INTEGER NOT NULL,
+    previous_due_clock_revision INTEGER NOT NULL,
+    previous_due_date TEXT,
+    previous_due_date_basis TEXT,
+    previous_due_date_reference TEXT,
+    due_date TEXT,
+    due_date_basis TEXT,
+    due_date_reference TEXT,
+    created_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id)
+);
+CREATE TRIGGER IF NOT EXISTS task_due_revalidations_no_update BEFORE UPDATE ON task_due_revalidations
+BEGIN SELECT RAISE(ABORT, 'task_due_revalidations is append-only'); END;
+-- The ingest clock and receipt are provenance; corrections go to the clock_* columns.
+CREATE TRIGGER IF NOT EXISTS recordings_ingest_clock_immutable
+BEFORE UPDATE OF occurred_at_ms, recorded_at_trusted, client_recorded_at, recorded_at_basis, received_at_ms,
+    client_recorded_end_at, recorded_end_basis, source_end_at_ms, retention_basis ON recordings
+WHEN NEW.occurred_at_ms IS NOT OLD.occurred_at_ms OR NEW.recorded_at_trusted IS NOT OLD.recorded_at_trusted
+     OR NEW.client_recorded_at IS NOT OLD.client_recorded_at OR NEW.recorded_at_basis IS NOT OLD.recorded_at_basis
+     OR NEW.received_at_ms IS NOT OLD.received_at_ms OR NEW.client_recorded_end_at IS NOT OLD.client_recorded_end_at
+     OR NEW.recorded_end_basis IS NOT OLD.recorded_end_basis OR NEW.source_end_at_ms IS NOT OLD.source_end_at_ms
+     OR NEW.retention_basis IS NOT OLD.retention_basis
+BEGIN SELECT RAISE(ABORT, 'the ingest recording clock and receipt are immutable; append a clock revision'); END;
+-- Clock revisions only grow and audio expiry is never extended.
+CREATE TRIGGER IF NOT EXISTS recordings_clock_monotonic
+BEFORE UPDATE OF clock_revision, audio_expires_at_ms ON recordings
+WHEN NEW.clock_revision < OLD.clock_revision OR NEW.audio_expires_at_ms > OLD.audio_expires_at_ms
+BEGIN SELECT RAISE(ABORT, 'clock_revision may not decrease and audio expiry may not be extended'); END;
 
 -- Append-only history of human transcript corrections. The machine transcript stays in
 -- segments.text; the latest event per segment decides the current text: 'correct' uses
@@ -325,7 +412,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -6 database to 7 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -7 database to 8 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -370,6 +457,16 @@ def _migrate_existing(conn: sqlite3.Connection) -> None:
                     if statement.split()[5] not in present:  # "ALTER TABLE recordings ADD COLUMN <name> ..."
                         conn.execute(statement)
             version = 7
+        if version == 7:
+            for table, statements in (
+                ("recordings", _MIGRATION_7_TO_8_RECORDINGS), ("task_candidates", _MIGRATION_7_TO_8_TASKS)
+            ):
+                if _table_exists(conn, table):
+                    present = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    for statement in statements:
+                        if statement.split()[5] not in present:  # "ALTER TABLE <t> ADD COLUMN <name> ..."
+                            conn.execute(statement)
+            version = 8  # recording_clock_revisions and the clock triggers are created by SCHEMA
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 
