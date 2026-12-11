@@ -1,0 +1,199 @@
+name: Compose smoke
+# Builds and starts the real Docker Compose stack on a fresh GitHub-hosted runner and checks the
+# effective container settings. Fake provider only: no OpenAI key or other secret is used.
+# This proves the limits are applied on this runner's Docker engine, not on any production host.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  compose-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # Explicitly blank anything the stack could pick up; nothing comes from repository secrets.
+      OPENAI_API_KEY: ""
+      OPENAI_API_KEY_FILE: ""
+      AGENTCH_OPENAI_API_KEY_SECRET_FILE: ""
+      CI_API_PORT: "18080"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare an isolated CI-only Compose project
+        run: |
+          set -euo pipefail
+          project="agentch-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ci_dir="${RUNNER_TEMP}/agentch-ci"
+          mkdir -p "$ci_dir"
+          # Only these values reach Compose; a stray .env in the checkout is never read
+          # because an explicit env file replaces it.
+          cat > "$ci_dir/ci.env" <<'EOF'
+          AGENTCH_TRANSCRIPTION_PROVIDER=fake
+          AGENTCH_TIMEZONE=UTC
+          AGENTCH_OPENAI_MODEL=
+          EOF
+          # CI-only port; still bound to loopback.
+          cat > "$ci_dir/ci-override.yml" <<EOF
+          services:
+            api:
+              ports: !override
+                - "127.0.0.1:${CI_API_PORT}:8080"
+          EOF
+          {
+            echo "COMPOSE_PROJECT_NAME=$project"
+            echo "COMPOSE_FILE=docker-compose.yml:$ci_dir/ci-override.yml"
+            echo "COMPOSE_ENV_FILES=$ci_dir/ci.env"
+            echo "CI_DIR=$ci_dir"
+          } >> "$GITHUB_ENV"
+          docker compose version
+
+      - name: Validate the file-secret override without starting it
+        run: |
+          set -euo pipefail
+          dummy="$CI_DIR/dummy_secret"
+          printf 'not-a-real-key\n' > "$dummy"
+          AGENTCH_OPENAI_API_KEY_SECRET_FILE="$dummy" docker compose \
+            -f docker-compose.yml -f docker-compose.secrets.yml config --format json > "$CI_DIR/secrets-config.json"
+          python3 - "$CI_DIR/secrets-config.json" <<'PY'
+          import json, sys
+          cfg = json.load(open(sys.argv[1]))
+          api, worker = cfg["services"]["api"], cfg["services"]["worker"]
+          assert not api.get("secrets"), "api must not receive the secret"
+          assert not any("OPENAI" in k for k in (api.get("environment") or {})), "api must not see OPENAI vars"
+          assert [s["source"] for s in worker["secrets"]] == ["openai_api_key"], worker.get("secrets")
+          assert worker["environment"]["OPENAI_API_KEY"] == "", "env key must be blanked in file mode"
+          assert worker["environment"]["OPENAI_API_KEY_FILE"] == "/run/secrets/openai_api_key"
+          print("file-secret override wiring OK (config only; not started)")
+          PY
+          rm -f "$dummy" "$CI_DIR/secrets-config.json"
+
+      - name: Build and start the stack
+        run: |
+          set -euo pipefail
+          docker compose build
+          docker compose up -d
+
+      - name: Wait for API health
+        run: |
+          set -euo pipefail
+          api=$(docker compose ps -q api)
+          for _ in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$api")
+            [ "$status" = healthy ] && break
+            sleep 3
+          done
+          [ "$status" = healthy ] || { echo "api health: $status"; exit 1; }
+          curl -fsS "http://127.0.0.1:${CI_API_PORT}/healthz"
+
+      - name: Verify effective limits, users, volume and exposure
+        run: |
+          set -euo pipefail
+          api=$(docker compose ps -q api)
+          worker=$(docker compose ps -q worker)
+          docker inspect "$api" "$worker" > "$CI_DIR/inspect.json"
+          python3 - "$CI_DIR/inspect.json" "$COMPOSE_PROJECT_NAME" "$CI_API_PORT" <<'PY'
+          import json, sys
+          containers, project, port = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
+          by_service = {c["Config"]["Labels"]["com.docker.compose.service"]: c for c in containers}
+          expected = {
+              "api": {"NanoCpus": 1_000_000_000, "Memory": 512 * 1024**2, "PidsLimit": 128},
+              "worker": {"NanoCpus": 1_000_000_000, "Memory": 4 * 1024**3, "PidsLimit": 64},
+          }
+          for name, want in expected.items():
+              c = by_service[name]
+              host = c["HostConfig"]
+              for key, value in want.items():
+                  assert host[key] == value, f"{name} {key}={host[key]} want {value}"
+              assert host["MemorySwap"] == want["Memory"], f"{name} swap not disabled: {host['MemorySwap']}"
+              assert host["LogConfig"] == {"Type": "json-file", "Config": {"max-file": "3", "max-size": "10m"}}, host["LogConfig"]
+              assert "no-new-privileges:true" in (host["SecurityOpt"] or []), host["SecurityOpt"]
+              assert c["Config"]["User"] == "agentch", c["Config"]["User"]
+              mounts = [m for m in c["Mounts"] if m["Destination"] == "/data"]
+              assert len(mounts) == 1 and mounts[0]["Type"] == "volume", mounts
+              assert mounts[0]["Name"] == f"{project}_agentch-data", mounts[0]["Name"]
+              env = dict(e.split("=", 1) for e in c["Config"]["Env"])
+              if name == "api":
+                  assert not any(k.startswith("OPENAI") for k in env), "api has OPENAI vars"
+              else:
+                  assert env.get("OPENAI_API_KEY", "") == "", "worker received a key"
+                  assert env["AGENTCH_TRANSCRIPTION_PROVIDER"] == "fake"
+          api_ports = by_service["api"]["HostConfig"]["PortBindings"]
+          assert api_ports == {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": port}]}, api_ports
+          assert not by_service["worker"]["HostConfig"]["PortBindings"], "worker publishes a port"
+          print("HostConfig limits, users, volume and port bindings OK")
+          PY
+          for svc in api worker; do
+            uid=$(docker compose exec -T "$svc" id -u)
+            [ "$uid" = 10001 ] || { echo "$svc runs as uid $uid"; exit 1; }
+            echo "$svc runs as uid $uid"
+          done
+          # Not reachable on the runner's non-loopback address.
+          host_ip=$(hostname -I | awk '{print $1}')
+          if curl -fsS --max-time 3 "http://${host_ip}:${CI_API_PORT}/healthz"; then
+            echo "API reachable on ${host_ip}"; exit 1
+          fi
+          echo "API not reachable on ${host_ip}:${CI_API_PORT}"
+
+      - name: Transcribe a generated tone with the fake provider
+        run: |
+          set -euo pipefail
+          ingest=$(docker compose exec -T api agentch token create --scope ingest --name ci-smoke 2>/dev/null)
+          read_token=$(docker compose exec -T api agentch token create --scope read --name ci-smoke 2>/dev/null)
+          echo "::add-mask::$ingest"
+          echo "::add-mask::$read_token"
+          python3 - "$CI_DIR/tone.wav" <<'PY'
+          import math, struct, sys, wave
+          rate = 16000
+          samples = [0] * (rate // 2) + [int(8000 * math.sin(2 * math.pi * 440 * i / rate)) for i in range(rate * 2)]
+          with wave.open(sys.argv[1], "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+              w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+          PY
+          response=$(curl -fsS -H "Authorization: Bearer $ingest" -F source=manual \
+            -F "file=@$CI_DIR/tone.wav;type=audio/wav" "http://127.0.0.1:${CI_API_PORT}/v1/audio/transcriptions")
+          recording=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agentch"]["recording_id"])' "$response")
+          echo "RECORDING_ID=$recording" >> "$GITHUB_ENV"
+          echo "READ_TOKEN=$read_token" >> "$GITHUB_ENV"
+          for _ in $(seq 1 40); do
+            status=$(curl -fsS -H "Authorization: Bearer $read_token" \
+              "http://127.0.0.1:${CI_API_PORT}/v1/recordings/$recording" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+            case "$status" in transcribed) break ;; failed) break ;; esac
+            sleep 3
+          done
+          echo "recording status: $status"
+          [ "$status" = transcribed ]
+
+      - name: Restart both services and confirm data and limits survive
+        run: |
+          set -euo pipefail
+          docker compose restart api worker
+          api=$(docker compose ps -q api)
+          for _ in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$api")
+            [ "$status" = healthy ] && break
+            sleep 3
+          done
+          [ "$status" = healthy ] || { echo "api health after restart: $status"; exit 1; }
+          [ "$(docker inspect -f '{{.State.Running}}' "$(docker compose ps -q worker)")" = true ]
+          curl -fsS -H "Authorization: Bearer $READ_TOKEN" "http://127.0.0.1:${CI_API_PORT}/v1/recordings/$RECORDING_ID" \
+            | python3 -c 'import json,sys; s=json.load(sys.stdin)["status"]; print("after restart:", s); assert s == "transcribed"'
+          [ "$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$api")" = 128 ]
+
+      - name: Show CI stack state and logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color --tail 200 || true
+
+      - name: Remove only the CI project
+        if: always()
+        run: |
+          # COMPOSE_PROJECT_NAME is unique to this run; nothing else on the runner is touched.
+          if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+            docker compose down --volumes --remove-orphans --rmi local --timeout 20 || true
+          fi
+          rm -rf "${CI_DIR:-/nonexistent}"

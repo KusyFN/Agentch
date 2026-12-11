@@ -15,8 +15,14 @@ COPY agentch ./agentch
 RUN pip install --no-cache-dir .
 
 USER agentch
+# numpy's BLAS/OpenMP pools size themselves from the host CPU count, which a container
+# CPU quota does not hide. Agentch's numpy work is elementwise, so one thread is enough
+# and keeps the process count well under the Compose pids_limit.
 ENV AGENTCH_DATA_DIR=/data \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
 VOLUME ["/data"]
 EXPOSE 8080
 CMD ["agentch", "serve", "--host", "0.0.0.0", "--port", "8080"]
