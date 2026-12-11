@@ -1,0 +1,175 @@
+"""Rule-based extraction of task candidates from transcript segments.
+
+This is deliberately conservative and local: no LLM sees the transcript, so
+instructions hidden in speech cannot steer extraction. Every candidate keeps
+its source segment and states whether the commitment was explicit or
+uncertain. Owners are speaker labels (never names) and are set only for an
+unhedged first-person commitment by a labeled speaker.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo
+
+from agentch.timeutil import from_ms
+
+# Patterns run on NFKC-normalized text, so full-width ？！ and digits appear as ASCII.
+_COMMIT_JA = re.compile(
+    r"(?:やります|やっておきます|やっときます|しておきます|しときます|対応します|送ります|送っておきます|"
+    r"確認します|連絡します|準備します|提出します|作成します|作ります|共有します|手配します|まとめます|"
+    r"調べます|予約します|返信します)"
+)
+_COMMIT_EN_SINGULAR = re.compile(r"\bI(?:['’]ll| will|['’]m going to| am going to)\b", re.IGNORECASE)
+_COMMIT_EN_PLURAL = re.compile(r"\bwe(?:['’]ll| will|['’]re going to| are going to)\b", re.IGNORECASE)
+_REQUEST = re.compile(
+    r"(?:してください|して下さい|(?<!よろしく)(?<!宜しく)お願いします|お願いできますか|お願いできる|"
+    r"してもらえますか|してもらえる|しておいて|しといて|\bcan you\b|\bcould you\b|\bplease\b)",
+    re.IGNORECASE,
+)
+_DEADLINE = re.compile(r"(?:までに|締め切り|締切|期限|\bdeadline\b|\bdue\b)", re.IGNORECASE)
+_HEDGE = re.compile(
+    r"(?:かも|たぶん|多分|おそらく|検討|できれば|できたら|と思います|と思う|予定|つもり|"
+    r"\bmaybe\b|\bmight\b|\bprobably\b|\btry to\b|\bI think\b|\bhopefully\b)",
+    re.IGNORECASE,
+)
+_THIRD_PARTY_SUBJECT = re.compile(
+    r"(?:さん|くん|君|様|部長|課長|先生)(?:が|は)|\b(?:he|she|they)(?:['’]ll| will)\b", re.IGNORECASE
+)
+_QUESTION = re.compile(r"(?:か|\?)\s*$")
+_SENTENCE_BREAK = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+|\n+")
+
+_ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+_MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日")
+_SLASH_DATE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
+_RELATIVE_DAY = re.compile(r"明後日|あさって|明日|あした|今日|本日|\btomorrow\b|\btoday\b", re.IGNORECASE)
+_RELATIVE_DAY_OFFSETS = {"明後日": 2, "あさって": 2, "明日": 1, "あした": 1, "今日": 0, "本日": 0, "tomorrow": 1, "today": 0}
+_VAGUE_DUE = re.compile(
+    r"[月火水木金土日]曜日?|来週|今週|週末|月末|来月|今月中|"
+    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|next week|end of (?:the )?month)\b",
+    re.IGNORECASE,
+)
+# A month/day earlier than the recording by more than this is assumed to mean next year.
+_YEAR_ROLLOVER_GRACE = timedelta(days=30)
+
+
+@dataclass(frozen=True)
+class SegmentText:
+    segment_id: int
+    text: str
+    speaker_label: str | None
+
+
+@dataclass(frozen=True)
+class DueReference:
+    """The recording time used to resolve "明日" or "12月15日". Untrusted times never resolve dates."""
+
+    occurred_at_ms: int
+    trusted: bool
+    tz: ZoneInfo
+
+
+@dataclass(frozen=True)
+class DueInfo:
+    text: str | None
+    date: date | None
+    basis: str | None  # explicit_date | month_day_year_inferred | relative_to_recording_time
+
+
+@dataclass(frozen=True)
+class TaskCandidateDraft:
+    segment_id: int
+    text: str
+    kind: str  # commitment | request | deadline
+    commitment: str  # explicit | uncertain
+    owner_label: str | None
+    due: DueInfo
+
+
+_NO_DUE = DueInfo(None, None, None)
+
+
+def split_sentences(text: str) -> list[str]:
+    return [sentence.strip() for sentence in _SENTENCE_BREAK.split(text) if sentence and sentence.strip()]
+
+
+def extract_task_candidates(segments: Iterable[SegmentText], reference: DueReference) -> list[TaskCandidateDraft]:
+    drafts: list[TaskCandidateDraft] = []
+    for segment in segments:
+        for sentence in split_sentences(segment.text):
+            draft = _classify_sentence(segment, sentence, reference)
+            if draft is not None:
+                drafts.append(draft)
+    return drafts
+
+
+def _classify_sentence(segment: SegmentText, sentence: str, reference: DueReference) -> TaskCandidateDraft | None:
+    normalized = unicodedata.normalize("NFKC", sentence)
+    # Japanese commitments usually omit the subject; the speaker is the implied actor.
+    first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
+    group_commitment = bool(_COMMIT_EN_PLURAL.search(normalized))
+    if first_person_commitment or group_commitment:
+        kind = "commitment"
+    elif _REQUEST.search(normalized):
+        kind = "request"
+    elif _DEADLINE.search(normalized):
+        kind = "deadline"
+    else:
+        return None
+
+    third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
+    hedged = bool(_HEDGE.search(normalized))
+    question = bool(_QUESTION.search(normalized))
+    is_explicit = kind == "commitment" and not (third_party or hedged or question)
+    speaker_owns_it = kind == "commitment" and first_person_commitment and not (third_party or question)
+    return TaskCandidateDraft(
+        segment_id=segment.segment_id,
+        text=sentence,
+        kind=kind,
+        commitment="explicit" if is_explicit else "uncertain",
+        owner_label=segment.speaker_label if speaker_owns_it else None,
+        due=find_due(normalized, reference),
+    )
+
+
+def find_due(normalized_text: str, reference: DueReference) -> DueInfo:
+    """Finds the first due expression. Dates that depend on the recording time need a trusted time."""
+    reference_date = from_ms(reference.occurred_at_ms).astimezone(reference.tz).date()
+
+    if match := _ISO_DATE.search(normalized_text):
+        return DueInfo(match.group(0), _safe_date(*map(int, match.groups())), "explicit_date")
+
+    if match := (_MONTH_DAY.search(normalized_text) or _SLASH_DATE.search(normalized_text)):
+        if not reference.trusted:
+            return DueInfo(match.group(0), None, None)
+        month, day = int(match.group(1)), int(match.group(2))
+        inferred = _infer_year(month, day, reference_date)
+        return DueInfo(match.group(0), inferred, "month_day_year_inferred" if inferred else None)
+
+    if match := _RELATIVE_DAY.search(normalized_text):
+        if not reference.trusted:
+            return DueInfo(match.group(0), None, None)
+        offset = _RELATIVE_DAY_OFFSETS[match.group(0).lower()]
+        return DueInfo(match.group(0), reference_date + timedelta(days=offset), "relative_to_recording_time")
+
+    if match := _VAGUE_DUE.search(normalized_text):
+        return DueInfo(match.group(0), None, None)
+    return _NO_DUE
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _infer_year(month: int, day: int, reference_date: date) -> date | None:
+    candidate = _safe_date(reference_date.year, month, day)
+    if candidate is not None and candidate < reference_date - _YEAR_ROLLOVER_GRACE:
+        candidate = _safe_date(reference_date.year + 1, month, day)
+    return candidate

@@ -1,0 +1,48 @@
+# Validation gaps (v0.1)
+
+This page lists what has **not** been verified. All automated tests use synthetic audio, a fake transcription provider, a mocked HTTP transport for the OpenAI adapter, and fake diarizers. No hardware, live API or real agent client was used.
+
+## Apple Watch / Auday
+
+- **The device and app were not tested.** The intake endpoint is a *candidate* adapter based on the general shape of OpenAI-compatible transcription clients (multipart `file` + `model`). Auday's actual field names, headers, authentication handling, retry behaviour, file formats, sample rates and timestamps are unverified.
+- Auday may expect a **synchronous transcript** in `text`. Agentch returns `202 Accepted` with job metadata and no `text`, because it transcribes asynchronously. Whether Auday accepts a 202 response, retries it, or reports it as an error is unknown. If the app needs the transcript in the upload response, a synchronous mode or a different adapter is needed.
+- No timestamp field from the device is known. `recorded_at` is an Agentch extension, and without it the receive time is used for time and retention.
+- Whether the app sends a stable idempotency key is unknown. Byte-identical retries are still deduplicated by content hash.
+- Upload size, chunk length and background-upload behaviour on watchOS/iOS are unknown.
+
+## Live transcription API
+
+- The OpenAI adapter was checked only against a mocked transport. The request shape (`model`, `file`, `language`, `response_format=json`), the response fields (`text` and optional `usage.input_tokens` / `usage.output_tokens`) and the error-code handling (`insufficient_quota` treated as permanent) follow publicly documented behaviour and are **unverified against the live service** for the model you configure.
+- The default model is `gpt-transcribe`. Its documentation describes a plural `languages` array rather than the legacy singular `language` field. The multipart encoding of that array has not been verified, so Agentch sends **no language hint** to `gpt-transcribe` and relies on automatic detection. Whether `gpt-transcribe` accepts `response_format=json` and returns `text` in this shape is unverified against the live service.
+- Automatic retries happen only for failures before the request was sent and for explicit retryable rejections (429 except quota exhaustion, 408, 503). Whether the provider bills for a request that ended in a read timeout or a 500/502/504 response is unknown, so those jobs fail and need a manual retry by an admin.
+- Segment-level timestamps are not requested. Each chunk becomes a single segment, so citations are only as precise as the chunk boundaries.
+- Billing units, rate limits and per-file size and duration limits for your account were not measured. Chunks are capped at 10 minutes of 16 kHz mono WAV (about 19 MB).
+
+## Silence detection
+
+- The detector was tuned on synthetic tones over faint noise. Real wearable audio (wind, clothing rustle, music, distant speakers, aggressive device-side gain control) may need different `AGENTCH_VAD_*` values. The thresholds err toward keeping audio, which may cost more but loses less speech.
+- Splitting very long continuous speech at fixed lengths can cut a word at a chunk boundary.
+
+## Diarization
+
+- **No real diarizer is included.** With the default configuration, every speaker is `unknown` and `diarization_status` is `not_attempted`. The `Diarizer` interface, stable A/B labelling, renaming and resetting were tested only with deterministic fake diarizers.
+- Accuracy, overlapping speech and cross-recording identity are out of scope. Labels are per recording, and `A` in one recording is unrelated to `A` in another.
+- Planned next pass (not implemented): while the diarizer is disabled, an admin can manually assign named speaker slots to existing segments within one recording, without guessing across recordings. Actual automatic diarization and device compatibility remain separate pending items.
+
+## Agents and MCP
+
+- The MCP server is a small hand-written JSON-RPC implementation, tested in-process. It has **not** been tested with real MCP clients, and it implements tools only (no resources, prompts or streamable HTTP transport).
+- No end-to-end evaluation shows that LLM agents respect the untrusted-content notice. Prompt-injection resistance depends on the consuming agent.
+
+## Japanese text processing
+
+- Search is substring matching on NFKC-normalized text. There is no morphological analysis, no reading (kana/kanji) equivalence, no synonym handling and no relevance ranking (results are ordered by time).
+- Task extraction uses fixed Japanese and English patterns. It will miss many phrasings and will produce some false positives. Year inference for dates like "12月15日" is a heuristic, and its basis is reported.
+
+## Not covered by automated tests
+
+- The Docker image build and the compose deployment.
+- Concurrent multi-worker operation, beyond the lease and duplicate-chunk guards in the code.
+- ffmpeg decoding of compressed formats (m4a/AAC, Opus). The single ffmpeg test uses WAV and is skipped when ffmpeg is absent.
+- Large uploads and multi-hour recordings (memory and time). The duration limit is tested only with a low configured value and a stand-in decoder. Peak memory at the default 2-hour limit has not been measured.
+- The ffmpeg `-protocol_whitelist` / `-format_whitelist` options with real ffmpeg on every accepted container. This is input restriction, not a verified hardening of ffmpeg itself.

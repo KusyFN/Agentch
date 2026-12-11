@@ -1,0 +1,189 @@
+"""Immutable speaker labels, later renames and resets, and task candidates with review state."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+from conftest import Harness, standard_wav, texts_script
+
+from agentch.audio import PcmAudio
+from agentch.diarization import DiarizationError, SegmentSpan, assign_stable_labels
+from agentch.providers import FakeTranscriptionProvider
+from agentch.task_extraction import DueReference, SegmentText, extract_task_candidates
+from agentch.timeutil import to_ms
+
+
+class SequenceDiarizer:
+    """Test diarizer that returns fixed anonymous cluster keys in segment order."""
+
+    name = "test-sequence"
+
+    def __init__(self, keys: Sequence[str | None]) -> None:
+        self.keys = keys
+
+    def assign(self, pcm: PcmAudio, segments: Sequence[SegmentSpan]) -> list[str | None]:
+        return [self.keys[i % len(self.keys)] for i in range(len(segments))]
+
+
+@pytest.fixture
+def labeled_recording(harness: Harness) -> str:
+    texts: dict[str, list[str]] = {}
+    worker = harness.make_worker(
+        FakeTranscriptionProvider(script=texts_script(texts)),
+        diarizer=SequenceDiarizer(["cluster-9", "cluster-3"]),
+    )
+    recording_id = harness.upload_ok(standard_wav(seed=50), recorded_at="2026-11-30T10:00:00+09:00")
+    texts[recording_id] = ["資料は明日までに私が送ります。", "よろしくお願いします"]
+    harness.drain(worker)
+    return recording_id
+
+
+def _speakers(harness: Harness, recording_id: str) -> list[dict]:
+    segments = harness.get(f"/v1/recordings/{recording_id}/segments").json()["segments"]
+    return [segment["speaker"] for segment in segments]
+
+
+def _rename(harness: Harness, recording_id: str, label: str, name: str, scope: str = "admin"):
+    return harness.client.put(
+        f"/v1/admin/recordings/{recording_id}/speakers/{label}", headers=harness.auth(scope), json={"display_name": name}
+    )
+
+
+def test_diarized_segments_get_labels_in_order_of_first_appearance_and_no_names(
+    harness: Harness, labeled_recording: str
+) -> None:
+    assert _speakers(harness, labeled_recording) == [
+        {"label": "A", "display_name": None, "status": "labeled"},
+        {"label": "B", "display_name": None, "status": "labeled"},
+    ]
+    recording = harness.get(f"/v1/recordings/{labeled_recording}").json()
+    assert recording["diarization_status"] == "completed"
+    assert [s["label"] for s in recording["speakers"]] == ["A", "B"]
+
+
+def test_later_rename_is_reflected_everywhere_and_reset_keeps_the_label(
+    harness: Harness, labeled_recording: str
+) -> None:
+    assert _rename(harness, labeled_recording, "A", "佐藤", scope="read").status_code == 403
+
+    assert _rename(harness, labeled_recording, "A", "佐藤").status_code == 200
+    (hit,) = harness.search("資料", speaker_name="佐藤")["results"]
+    assert hit["speaker"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+    (task,) = harness.get("/v1/tasks").json()["tasks"]
+    assert task["owner"] == {"label": "A", "display_name": "佐藤", "status": "labeled"}
+
+    assert _rename(harness, labeled_recording, "A", "佐藤 花子").status_code == 200
+    assert harness.search("資料", speaker_name="佐藤")["results"] == []
+    assert len(harness.search("資料", speaker_name="佐藤 花子")["results"]) == 1
+    assert harness.search("資料", speaker_label="A")["results"][0]["speaker"]["display_name"] == "佐藤 花子"
+
+    reset = harness.client.delete(
+        f"/v1/admin/recordings/{labeled_recording}/speakers/A/name", headers=harness.auth("admin")
+    )
+    assert reset.status_code == 200
+    assert _speakers(harness, labeled_recording)[0] == {"label": "A", "display_name": None, "status": "labeled"}
+
+
+def test_rename_rejects_unknown_labels_and_blank_names(harness: Harness, labeled_recording: str) -> None:
+    assert _rename(harness, labeled_recording, "C", "鈴木").status_code == 404
+    assert _rename(harness, labeled_recording, "a", "鈴木").status_code == 422
+    assert _rename(harness, labeled_recording, "B", "​").status_code == 422
+
+
+def test_without_diarizer_speakers_are_unknown_not_guessed(harness: Harness) -> None:
+    recording_id = harness.upload_ok(standard_wav(seed=51))
+    harness.drain(harness.make_worker())
+
+    recording = harness.get(f"/v1/recordings/{recording_id}").json()
+    assert recording["diarization_status"] == "not_attempted"
+    assert recording["speakers"] == []
+    assert all(s == {"label": None, "display_name": None, "status": "unknown"} for s in _speakers(harness, recording_id))
+    assert len(harness.search("合成", speaker_label="unknown")["results"]) == 2
+
+
+def test_failing_diarizer_leaves_speakers_unknown_and_transcript_intact(harness: Harness) -> None:
+    class BrokenDiarizer:
+        name = "broken"
+
+        def assign(self, pcm, segments):
+            raise RuntimeError("model unavailable")
+
+    recording_id = harness.upload_ok(standard_wav(seed=52))
+    harness.drain(harness.make_worker(diarizer=BrokenDiarizer()))
+
+    recording = harness.get(f"/v1/recordings/{recording_id}").json()
+    assert recording["status"] == "transcribed"
+    assert recording["diarization_status"] == "failed"
+    assert recording["speakers"] == []
+
+
+def test_stable_labels_reject_more_than_26_clusters() -> None:
+    assert assign_stable_labels(["x", None, "y", "x"]) == (["A", None, "B", "A"], ["A", "B"])
+    with pytest.raises(DiarizationError):
+        assign_stable_labels([str(i) for i in range(27)])
+
+
+def test_task_candidates_distinguish_explicit_and_uncertain_commitments() -> None:
+    reference = DueReference(
+        occurred_at_ms=to_ms(datetime(2026, 11, 30, 1, 0, tzinfo=timezone.utc)), trusted=True, tz=ZoneInfo("Asia/Tokyo")
+    )
+    drafts = extract_task_candidates(
+        [
+            SegmentText(1, "明日までに見積書を送ります。", "A"),
+            SegmentText(2, "たぶん来週資料を共有します。", "B"),
+            SegmentText(3, "確認してください。", "A"),
+            SegmentText(4, "今日はいい天気ですね。よろしくお願いします。", "B"),
+            SegmentText(5, "12月15日までに田中さんが提出します。", None),
+            SegmentText(6, "I'll send the deck on 2026-12-03.", "B"),
+            SegmentText(7, "送りますか？", "A"),
+        ],
+        reference,
+    )
+    by_segment = {draft.segment_id: draft for draft in drafts}
+
+    assert set(by_segment) == {1, 2, 3, 5, 6, 7}
+    explicit = by_segment[1]
+    assert (explicit.kind, explicit.commitment, explicit.owner_label) == ("commitment", "explicit", "A")
+    assert (explicit.due.text, explicit.due.date.isoformat(), explicit.due.basis) == (
+        "明日", "2026-12-01", "relative_to_recording_time",
+    )
+    hedged = by_segment[2]
+    assert (hedged.commitment, hedged.owner_label, hedged.due.text, hedged.due.date) == ("uncertain", "B", "来週", None)
+    request = by_segment[3]
+    assert (request.kind, request.commitment, request.owner_label) == ("request", "uncertain", None)
+    third_party = by_segment[5]
+    assert (third_party.commitment, third_party.owner_label) == ("uncertain", None)
+    assert (third_party.due.date.isoformat(), third_party.due.basis) == ("2026-12-15", "month_day_year_inferred")
+    english = by_segment[6]
+    assert (english.commitment, english.owner_label, english.due.basis) == ("explicit", "B", "explicit_date")
+    question = by_segment[7]
+    assert (question.commitment, question.owner_label) == ("uncertain", None)
+
+
+def test_relative_due_dates_need_a_trusted_recording_time() -> None:
+    reference = DueReference(occurred_at_ms=0, trusted=False, tz=ZoneInfo("UTC"))
+
+    (draft,) = extract_task_candidates([SegmentText(1, "明日までに送ります。", "A")], reference)
+
+    assert (draft.due.text, draft.due.date, draft.due.basis) == ("明日", None, None)
+
+
+def test_task_review_is_local_admin_state_and_read_only_for_agents(harness: Harness, labeled_recording: str) -> None:
+    (task,) = harness.get("/v1/tasks").json()["tasks"]
+    assert task["source"]["recording_id"] == labeled_recording
+    assert task["commitment"] == "explicit"
+    assert task["review"]["state"] == "pending"
+    path = f"/v1/admin/tasks/{task['task_id']}"
+
+    assert harness.client.patch(path, headers=harness.auth("read"), json={"review_state": "accepted"}).status_code == 403
+    response = harness.client.patch(
+        path, headers=harness.auth("admin"), json={"review_state": "accepted", "note": "今週中に対応"}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["review"]["state"] == "accepted"
+    assert harness.get("/v1/tasks", review_state="accepted").json()["tasks"][0]["review"]["note"] == "今週中に対応"
+    assert harness.get("/v1/tasks", review_state="pending").json()["tasks"] == []

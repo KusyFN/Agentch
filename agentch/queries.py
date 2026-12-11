@@ -1,0 +1,141 @@
+"""Read-only queries behind the agent API. None of these functions modify data."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+
+from agentch.textutil import escape_like
+
+_SEGMENT_SELECT = """
+SELECT s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, s.speaker_label, s.text,
+       r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS speaker_display_name
+FROM segments AS s
+JOIN recordings AS r ON r.id = s.recording_id
+LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
+"""
+
+_RECORDING_SELECT = """
+SELECT r.id, r.source, r.status, r.content_sha256, r.byte_size, r.client_model, r.recorded_at_trusted,
+       r.recorded_at_basis, r.occurred_at_ms, r.received_at_ms, r.audio_expires_at_ms, r.audio_purged_at_ms,
+       r.duration_ms, r.speech_ms, r.diarization_status, r.transcription_provider, r.transcription_model,
+       r.transcribed_at_ms,
+       (SELECT COUNT(*) FROM segments AS s WHERE s.recording_id = r.id) AS segment_count
+FROM recordings AS r
+"""
+
+_TASK_SELECT = """
+SELECT t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
+       t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
+       s.start_ms, s.end_ms, r.occurred_at_ms, r.recorded_at_trusted, sp.display_name AS owner_display_name
+FROM task_candidates AS t
+JOIN segments AS s ON s.id = t.segment_id
+JOIN recordings AS r ON r.id = t.recording_id
+LEFT JOIN recording_speakers AS sp ON sp.recording_id = t.recording_id AND sp.label = t.owner_label
+"""
+
+SPEAKER_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class SearchFilters:
+    terms: list[str]  # normalized; every term must appear (AND)
+    start_ms: int | None = None  # inclusive, absolute time of the segment start
+    end_ms: int | None = None  # exclusive
+    speaker_label: str | None = None  # 'A'..'Z' or 'unknown'
+    speaker_name_norm: str | None = None
+    limit: int = 20
+    offset: int = 0
+
+
+def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sqlite3.Row]:
+    """Substring search on NFKC/casefolded text.
+
+    LIKE with escaped wildcards works for one- and two-character Japanese terms,
+    which token-based full-text indexes miss. It scans segments linearly; see
+    docs/architecture.md for the planned FTS5 trigram index.
+    """
+    clauses: list[str] = []
+    params: list[object] = []
+    for term in filters.terms:
+        clauses.append("s.text_norm LIKE ? ESCAPE '\\'")
+        params.append(f"%{escape_like(term)}%")
+    if filters.start_ms is not None:
+        clauses.append("r.occurred_at_ms + s.start_ms >= ?")
+        params.append(filters.start_ms)
+    if filters.end_ms is not None:
+        clauses.append("r.occurred_at_ms + s.start_ms < ?")
+        params.append(filters.end_ms)
+    if filters.speaker_label == SPEAKER_UNKNOWN:
+        clauses.append("s.speaker_label IS NULL")
+    elif filters.speaker_label is not None:
+        clauses.append("s.speaker_label = ?")
+        params.append(filters.speaker_label)
+    if filters.speaker_name_norm is not None:
+        clauses.append("sp.display_name_norm = ?")
+        params.append(filters.speaker_name_norm)
+    where = " AND ".join(clauses) if clauses else "1 = 1"
+    sql = f"""{_SEGMENT_SELECT} WHERE {where}
+              ORDER BY r.occurred_at_ms DESC, s.start_ms ASC, s.id ASC LIMIT ? OFFSET ?"""
+    return conn.execute(sql, [*params, filters.limit, filters.offset]).fetchall()
+
+
+def list_recordings(
+    conn: sqlite3.Connection, *, start_ms: int | None, end_ms: int | None, limit: int, offset: int
+) -> list[sqlite3.Row]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if start_ms is not None:
+        clauses.append("r.occurred_at_ms >= ?")
+        params.append(start_ms)
+    if end_ms is not None:
+        clauses.append("r.occurred_at_ms < ?")
+        params.append(end_ms)
+    where = " AND ".join(clauses) if clauses else "1 = 1"
+    return conn.execute(
+        f"{_RECORDING_SELECT} WHERE {where} ORDER BY r.occurred_at_ms DESC, r.id LIMIT ? OFFSET ?",
+        [*params, limit, offset],
+    ).fetchall()
+
+
+def get_recording(conn: sqlite3.Connection, recording_id: str) -> sqlite3.Row | None:
+    return conn.execute(f"{_RECORDING_SELECT} WHERE r.id = ?", (recording_id,)).fetchone()
+
+
+def list_speakers(conn: sqlite3.Connection, recording_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT label, display_name FROM recording_speakers WHERE recording_id = ? ORDER BY label", (recording_id,)
+    ).fetchall()
+
+
+def list_segments(conn: sqlite3.Connection, recording_id: str, *, limit: int, offset: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        f"{_SEGMENT_SELECT} WHERE s.recording_id = ? ORDER BY s.start_ms, s.id LIMIT ? OFFSET ?",
+        (recording_id, limit, offset),
+    ).fetchall()
+
+
+def list_tasks(
+    conn: sqlite3.Connection,
+    *,
+    review_state: str | None,
+    commitment: str | None,
+    recording_id: str | None,
+    limit: int,
+    offset: int,
+) -> list[sqlite3.Row]:
+    clauses: list[str] = []
+    params: list[object] = []
+    for column, value in (("t.review_state", review_state), ("t.commitment", commitment), ("t.recording_id", recording_id)):
+        if value is not None:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    where = " AND ".join(clauses) if clauses else "1 = 1"
+    return conn.execute(
+        f"{_TASK_SELECT} WHERE {where} ORDER BY r.occurred_at_ms DESC, s.start_ms, t.id LIMIT ? OFFSET ?",
+        [*params, limit, offset],
+    ).fetchall()
+
+
+def get_task(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:
+    return conn.execute(f"{_TASK_SELECT} WHERE t.id = ?", (task_id,)).fetchone()
