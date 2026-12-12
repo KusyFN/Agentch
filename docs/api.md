@@ -247,6 +247,33 @@ An admin can register **alternate text they obtained elsewhere** for one existin
 
 Each view has `kind: "transcript_comparison"`, `source` (`citation`, the original segment citation; `original` with `kind: "machine_transcript"`; `current` with the usual transcript fields and text) and `candidate` (`kind: "admin_supplied_alternate_text"`, `label`, `text`, `note`, `registered_at`, `source_revision_version`, `source_revision_ref`, `adopted: false`). The candidate has no citation of its own. It also has `stale`, `stale_reason` (`source_revised` once a later correction or clear exists) and `current_revision_version`. A stale comparison is kept as it was; to compare against the new text, register a new one for the new version. Comparisons are immutable and cannot be edited or deleted on their own. They are deleted with their segment by per-segment erasure, recording-wide erasure or an erasure manifest applied to a restored backup. The segment erasure preview reports them as `comparison_artifacts`. Every registration bumps the recording's mutation counter, so an earlier erasure preview becomes stale.
 
+### Re-transcription intents (FR-03.4 intent slice, schema 15, admin only)
+
+An admin can **record an intent** to re-transcribe one existing, intact segment. This is a record only. Agentch still cannot run a second transcription. Recording an intent queues nothing, starts no worker, calls no provider, never opens, reads or writes audio, and changes no recording, segment, revision, comparison, task, ledger entry or job. There is no runnable queue, no retry, no result and no adoption. `execution_supported` and `executed` are always `false`, `recheck_required` is always `true`, and an intent is never an approval.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/admin/recordings/{id}/segments/{segment_id}/retranscription-intents` with header `Idempotency-Key` and body `{"recording_id", "segment_id", "expected_revision": n}` | The body must repeat the path ids (otherwise 422 `recording_id_mismatch` / `segment_id_mismatch`). `expected_revision` is a required strict integer: the segment's latest revision version you saw, 0 if never revised. `Idempotency-Key` is required and must be 32–128 characters of `[A-Za-z0-9_-]`; use a random, client-generated value. An invalid or missing key returns 422 `invalid_idempotency_key` and the key is never echoed. Only a SHA-256 of the key is stored. |
+| `GET /v1/admin/retranscription-intents/{intent_id}` | Read-only recheck of one intent (`rti_…`). Nothing is persisted. 404 `intent_not_found`, also after erasure. |
+
+The POST runs in one write transaction (`BEGIN IMMEDIATE`). The clock is read only **after** the write lock is held, so a request that waited behind another writer past the audio deadline is refused. Checks run in a fixed order and the first failure wins:
+
+1. The key was already used for a different recording, segment or `expected_revision`: 409 `idempotency_key_conflict`.
+2. The recording does not exist: 404 `recording_not_found`.
+3. The [preflight](#re-transcription-preflight-fr-034-first-slice-admin-only) reports blockers, evaluated with the same clock reading: 409 `retranscription_blocked`, with `detail.blockers`. This covers any erasure in the recording, expiry at the exact deadline, purge, job state, an uncertain provider call, and original metadata or storage problems.
+4. The segment does not exist, belongs to another recording, or its chunk is missing or belongs to another recording: 404 `segment_not_found`.
+5. The revision does not match: 409 `revision_conflict`.
+6. The segment's offsets are not supported: 409 `segment_offsets_unsupported`. Supported means 0 ≤ start < end ≤ recording duration, at most 120 000 ms long, and inside the parent chunk's span.
+7. The single live original audio row cannot be pinned: 409 `original_evidence_unavailable`. This fails closed and is normally already a preflight blocker.
+8. **Replay** of the same key and target: all of the checks above are run again first. Then the pinned evidence must equal the current evidence. If it does, the same intent is returned with `changed: false`; if not, 409 `intent_stale`. A replay never returns an intent that is no longer valid.
+9. Any other key for the same segment revision: 409 `intent_exists`. There is at most one intent per segment revision.
+
+The view contains `kind: "retranscription_intent"`, `intent_id`, `recording_id`, `segment_id`, `recorded_at`, `checked_at`, `eligible_now`, `ineligible_reasons`, `execution_supported: false`, `executed: false`, `recheck_required: true`, `notice` and `pinned_source`. `pinned_source` holds `source_revision_version`, `chunk_index`, `start_ms`, `end_ms`, `recording_duration_ms`, `original_audio_file_id`, `original_byte_size`, `content_sha256_at_intake`, `bytes_verified: false` and `audio_expires_at`. The hash is the one computed at intake; this slice never re-reads the bytes. The view never contains text, paths, file names, provider or model names, or the key.
+
+Intents are immutable, inert metadata. After a correction or clear, a sibling segment's erasure, expiry or purge, or any change to the pinned evidence, the row stays. GET then reports `eligible_now: false` with reasons in a fixed order: preflight blockers, then `segment_missing`, `source_revised`, `segment_offsets_unsupported`, `original_evidence_unavailable` or `pinned_evidence_changed`. A new revision can get its own intent, but it needs a new key.
+
+Intents are deleted only with their segment: by per-segment erasure (the preview reports `retranscription_intents`), by recording-wide erasure (the preview reports `retranscription_intents`), or by an erasure manifest applied to a restored backup. Every recorded intent bumps the recording's mutation counter, so an earlier erasure preview becomes stale. After its row is erased, a key can be used again.
+
 ### Local follow-up ledger (schema 13, admin only)
 
 A first, local-only slice of FR-06.6. An admin can intentionally record "this follow-up is staged" in a durable dedupe ledger and inspect it. **Nothing is sent, scheduled or delivered**: there is no adapter, channel, recipient, background job, CLI daemon or "sent" status, and `GET /v1/follow-ups` stays read-only (it only gained the additive `evidence_key` field; `change_key` and its dedupe meaning are unchanged; MCP `list_follow_ups` returns the same). Real delivery (FR-06.7) is not implemented.

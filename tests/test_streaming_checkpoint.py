@@ -501,7 +501,7 @@ def test_version_10_archive_upgrades_to_11_with_an_empty_checkpoint_table(harnes
     conn = connect(db)
     try:
         _migrate_existing(conn)  # the table and triggers exist before SCHEMA runs
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 14
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == 15
         names = sorted(r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'streaming_analysis_checkpoints%'"))
         assert names == CHECKPOINT_TRIGGERS

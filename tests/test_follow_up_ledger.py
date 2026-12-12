@@ -501,7 +501,7 @@ def test_populated_version_12_archive_upgrades_unchanged_then_stages(harness: Ha
 
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 14
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 15
         assert conn.execute("SELECT * FROM task_candidates ORDER BY id").fetchall() == dump
         assert conn.execute("SELECT COUNT(*) FROM follow_up_ledger").fetchone()[0] == 0
     finally:

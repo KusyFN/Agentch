@@ -53,6 +53,15 @@ An admin can delete all transcript text of one recording. This is text deletion 
 - **Tombstone** (`segment_erasures`): recording id, segment id, erasure id, original chunk index and offsets, counts, token id. Append-only. A later recording-wide erasure still works and keeps tombstones; a late segment confirm retry then returns the tombstone with `changed: false`.
 - **No id reuse**: schema 10 rebuilds `segments`, `segment_revisions`, `task_candidates` and `task_due_revalidations` with `AUTOINCREMENT` (every row and id kept), so a deleted id is never allocated again and a stale citation, evidence ref or task id can never resolve to another row. Ids deleted by a schema 9 recording-wide erasure of the highest ids before this upgrade may already have been reused, or may be reused once; that cannot be detected.
 - **Comparison artifacts** (schema 14, `transcript_comparisons`): admin-entered alternate text, labels and notes are deleted together with their segment, both by per-segment erasure (counted as `comparison_artifacts` in the preview) and by recording-wide erasure. An erasure manifest applied to a restored backup deletes them the same way. A trigger refuses new comparison text for a recording after any of its segments have been erased. Registering a comparison bumps `transcript_mutations`, so an earlier preview becomes stale.
+- **Re-transcription intents** (schema 15, `retranscription_intents`): these rows hold only ids, offsets, counters, the intake content hash and a SHA-256 of the admin's `Idempotency-Key`. They hold no text, notes, paths, credentials or raw key, and an invalid key is never echoed in a 422. Intents are deleted explicitly with their segment by per-segment erasure, recording-wide erasure and the erasure manifest (`ON DELETE CASCADE` on `segment_id` is only a backstop). Both erasure previews report them as `retranscription_intents`. Every insert or delete bumps `transcript_mutations`, so an earlier erasure preview becomes stale. `original_audio_file_id` is pinned evidence and is deliberately not a foreign key, because audio rows are only soft-deleted. Rows that outlive expiry, purge or a correction stay as inert metadata and are reported as ineligible. No code path reads intents to run anything: there is no queue, worker hook, provider call, audio read, retry or adoption. A database guard refuses, at insert, any intent for:
+  - an erased recording or segment;
+  - a segment of another recording;
+  - a stale revision;
+  - offsets that differ from the segment or fall outside its chunk, the recording duration or 120 s;
+  - a purged recording, or an insert time at or after the audio deadline;
+  - an original that is not the single live row.
+
+  Rows cannot be updated.
 - **No reprocessing**: triggers refuse a new segment for a recording with a tombstone, and any insert or re-link citing a tombstoned segment id. The worker fails such a job instead of claiming it (`last_error` names the hold), and job retry returns `409 segment_erasure_hold`. These guards never fire on normal id allocation.
 - Shortening or deleting a span of characters inside a segment is not supported.
 
