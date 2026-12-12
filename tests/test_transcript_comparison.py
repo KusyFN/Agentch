@@ -359,12 +359,12 @@ def test_version_13_archive_upgrades_unchanged(harness: Harness, transcribed: An
     init_db(db)  # idempotent reopen
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 15
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 16
         assert conn.execute("SELECT COUNT(*) FROM transcript_comparisons").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM auday_async_tasks").fetchone()[0] == 0
     finally:
         conn.close()
-    added = ("transcript_comparisons", "auday_async_tasks")  # schema 14 and 15 objects, created empty
+    added = ("transcript_comparisons", "auday_async_tasks", "segment_chunk_speakers")  # added empty in schemas 14–16
     after = [line for line in _dump(harness, exclude=("schema_meta",)) if not any(t in line for t in added)]
     assert after == [line for line in before if not any(t in line for t in added)]
     segments = [r[0] for r in _sql(harness, "SELECT id FROM segments WHERE recording_id = ? ORDER BY id", (rid,))]

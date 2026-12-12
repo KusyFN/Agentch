@@ -28,7 +28,8 @@ Deleted per recording: task_due_revalidations and task_cancellation_events (incl
 /restore reasons; schema 12, counted with their tasks) and follow_up_ledger entries (schema 13, ids and
 keys only, counted with their tasks) of its tasks, transcript_comparisons (schema 14; admin-entered
 alternate text and notes, in the fingerprint but not in the reported counts), task_candidates (incl. review and
-completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
+completion notes), segment_revisions (incl. admin notes), segment_chunk_speakers (schema 16; ids and
+chunk-local ordinals, in the fingerprint but not in the reported counts), segments, recording_speakers (labels
 and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
 their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
 (its private reason is clock metadata, not transcript text), api_tokens and segment_erasures
@@ -101,6 +102,10 @@ _FINGERPRINT_QUERIES = (
     ("transcript_comparisons", """SELECT c.id, c.segment_id, c.source_revision_version FROM transcript_comparisons AS c
                                   WHERE c.recording_id = ?1 OR c.segment_id IN
                                       (SELECT id FROM segments WHERE recording_id = ?1) ORDER BY c.id"""),
+    # Schema 16: chunk-local provider speakers (ids/ordinals only) of this recording's segments.
+    ("chunk_speakers", """SELECT k.segment_id, k.chunk_id, k.ordinal FROM segment_chunk_speakers AS k
+                          WHERE k.recording_id = ?1 OR k.segment_id IN
+                              (SELECT id FROM segments WHERE recording_id = ?1) ORDER BY k.segment_id"""),
 )
 
 
@@ -130,6 +135,9 @@ _CROSS_LINK_QUERIES = (
     # Schema 14: a comparison whose copied recording differs from its segment's (the guard prevents it).
     """SELECT 1 FROM transcript_comparisons AS c JOIN segments AS s ON s.id = c.segment_id
        WHERE (c.recording_id = ?1 OR s.recording_id = ?1) AND c.recording_id IS NOT s.recording_id LIMIT 1""",
+    # Schema 16: a chunk speaker whose copied recording differs from its segment's (the guard prevents it).
+    """SELECT 1 FROM segment_chunk_speakers AS k JOIN segments AS s ON s.id = k.segment_id
+       WHERE (k.recording_id = ?1 OR s.recording_id = ?1) AND k.recording_id IS NOT s.recording_id LIMIT 1""",
 )
 
 
@@ -248,6 +256,12 @@ def confirm(
         (recording_id,),
     )
     conn.execute("DELETE FROM segment_revisions WHERE recording_id = ?", (recording_id,))
+    # Schema 16: chunk-local provider speakers go with their segments (explicit; CASCADE is a backstop).
+    conn.execute(
+        """DELETE FROM segment_chunk_speakers WHERE recording_id = ?1 OR segment_id IN
+               (SELECT id FROM segments WHERE recording_id = ?1)""",
+        (recording_id,),
+    )
     # Rows of another recording that point at these segments were refused by build_plan, so a
     # remaining foreign key reference here fails the statement and rolls everything back.
     conn.execute("DELETE FROM segments WHERE recording_id = ?", (recording_id,))

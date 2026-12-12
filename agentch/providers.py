@@ -6,6 +6,7 @@ relative to that chunk. The worker maps them back to the original timeline.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
+
+from agentch.config import OPENAI_DIARIZE_MODEL
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,10 @@ class TranscriptSegment:
     start_ms: int  # relative to the chunk
     end_ms: int
     text: str
+    # Chunk-local anonymous speaker: 1, 2, ... in order of first appearance within THIS chunk's provider
+    # response, or None when the provider did not diarize. Ordinal 1 of one chunk and ordinal 1 of another
+    # chunk (or recording) are unrelated; the value is never a name, identity or recording-level label.
+    chunk_speaker: int | None = None
 
 
 @dataclass(frozen=True)
@@ -94,8 +101,31 @@ _PRE_SEND_TRANSPORT_ERRORS: tuple[type[httpx.TransportError], ...] = (
 # Models whose language-hint field is not verified against official documentation.
 # gpt-transcribe documents a plural `languages` array, not the legacy singular
 # `language`, and its multipart encoding is unverified, so no hint is sent.
+# The diarizing model's language field was not re-verified for this slice either.
 # Remove a prefix here only after the request shape is confirmed.
-_LANGUAGE_HINT_UNVERIFIED_MODEL_PREFIXES = ("gpt-transcribe",)
+_LANGUAGE_HINT_UNVERIFIED_MODEL_PREFIXES = ("gpt-transcribe", OPENAI_DIARIZE_MODEL)
+
+# Documented upload limit of the transcription endpoint. Checked before sending in the diarized mode,
+# so an oversized chunk fails without being uploaded or billed.
+OPENAI_MAX_UPLOAD_BYTES = 25_000_000
+# Bounds on one diarized_json response. More segments or speakers than this for one chunk (at most
+# OPENAI_DIARIZE_MAX_CHUNK_MS long) means a malformed response, not a real conversation.
+MAX_DIARIZED_SEGMENTS_PER_CHUNK = 2000
+MAX_CHUNK_SPEAKERS = 26
+# Provider times are seconds as floats; a segment may end slightly after the chunk (frame rounding).
+DIARIZED_END_TOLERANCE_MS = 500
+# Segments may touch or overlap by this much from rounding alone. A larger overlap is real overlapping
+# speech: it is kept, but unattributed. A segment that starts before the previous one is rejected.
+DIARIZED_OVERLAP_TOLERANCE_MS = 20
+# Any provider time beyond this cannot belong to a chunk (at most OPENAI_DIARIZE_MAX_CHUNK_MS long); the
+# bound is checked before arithmetic so huge numbers cannot overflow.
+_MAX_PROVIDER_SECONDS = 24 * 60 * 60
+# The reported audio duration must match the chunk sent, within this tolerance, or every time in
+# the response is untrustworthy.
+DIARIZED_DURATION_TOLERANCE_MS = 1000
+# Provider speaker labels are only grouping keys within one response ("A", "B", ...). They are
+# validated and then replaced by ordinals; the raw label is never stored or shown.
+_PROVIDER_SPEAKER_LABEL = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 def sends_language_hint(model: str) -> bool:
@@ -105,8 +135,15 @@ def sends_language_hint(model: str) -> bool:
 class OpenAITranscriptionProvider:
     """Calls an OpenAI-compatible POST {base_url}/audio/transcriptions endpoint.
 
-    Only `text` (and `usage` when present) is read from the JSON response, so
-    segments cover the whole chunk. Error messages from the provider are never
+    Default mode (every model except the exact OPENAI_DIARIZE_MODEL): response_format=json; only
+    `text` (and `usage` when present) is read, so one segment covers the whole chunk.
+
+    Diarized mode (model == OPENAI_DIARIZE_MODEL, opt-in): the same single request per chunk with
+    response_format=diarized_json and chunking_strategy=auto. The response is validated strictly
+    (parse_diarized_response) and each segment carries a chunk-local speaker ordinal. Nothing but the
+    chunk audio and these form fields is sent: no known-speaker names or reference clips.
+
+    Both modes share the retry classification below. Error messages from the provider are never
     copied into logs or job errors because they can echo parts of the API key.
     """
 
@@ -125,8 +162,12 @@ class OpenAITranscriptionProvider:
             raise ValueError("api_key must not be empty")
         if not model:
             raise ValueError("model must not be empty")
+        if model != OPENAI_DIARIZE_MODEL and model.startswith(OPENAI_DIARIZE_MODEL):
+            raise ValueError(f"only the exact model {OPENAI_DIARIZE_MODEL!r} is supported for diarized output")
         self._api_key = api_key
         self.model = model
+        # Read by the worker: a provider that returns chunk-local speakers excludes a local diarizer.
+        self.produces_chunk_speakers = model == OPENAI_DIARIZE_MODEL
         self._endpoint = base_url.rstrip("/") + "/audio/transcriptions"
         self._client = http_client or httpx.Client(timeout=httpx.Timeout(timeout_seconds))
 
@@ -134,9 +175,38 @@ class OpenAITranscriptionProvider:
         return f"OpenAITranscriptionProvider(model={self.model!r}, endpoint={self._endpoint!r})"
 
     def transcribe(self, audio_path: Path, context: ChunkContext, language: str | None) -> TranscriptionResult:
+        if self.produces_chunk_speakers:
+            return self._transcribe_diarized(audio_path, context)
         form = {"model": self.model, "response_format": "json"}
         if language and sends_language_hint(self.model):
             form["language"] = language
+        body = self._post(audio_path, form)
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            raise TranscriptionError("provider response has no 'text' string", retryable=False)
+        input_tokens, output_tokens = _usage_tokens(body.get("usage"))
+        segments = (TranscriptSegment(0, context.duration_ms, text),) if text.strip() else ()
+        return TranscriptionResult(segments=segments, input_tokens=input_tokens, output_tokens=output_tokens)
+
+    def _transcribe_diarized(self, audio_path: Path, context: ChunkContext) -> TranscriptionResult:
+        try:
+            size = audio_path.stat().st_size
+        except OSError as exc:
+            raise TranscriptionError("chunk audio file is unreadable; nothing was sent", retryable=False) from exc
+        if size > OPENAI_MAX_UPLOAD_BYTES:
+            raise TranscriptionError(
+                f"chunk is {size} bytes, above the {OPENAI_MAX_UPLOAD_BYTES}-byte upload limit; nothing was sent",
+                retryable=False,
+            )
+        # No language hint (unverified field) and no known_speaker_* fields: no names or voice references leave.
+        form = {"model": self.model, "response_format": "diarized_json", "chunking_strategy": "auto"}
+        body = self._post(audio_path, form)
+        segments = parse_diarized_response(body, context.duration_ms)
+        input_tokens, output_tokens = _usage_tokens(body.get("usage"))
+        return TranscriptionResult(segments=segments, input_tokens=input_tokens, output_tokens=output_tokens)
+
+    def _post(self, audio_path: Path, form: dict[str, str]) -> Any:
+        """Sends one request and returns the decoded JSON body; classifies every failure for retry."""
         try:
             with audio_path.open("rb") as audio:
                 response = self._client.post(
@@ -166,15 +236,113 @@ class OpenAITranscriptionProvider:
             ) or status in _RETRYABLE_REJECTION_STATUSES
             raise TranscriptionError(f"provider returned HTTP {status} ({code})", retryable=retryable)
         try:
-            body = response.json()
+            return response.json()
         except ValueError as exc:
             raise TranscriptionError("provider returned a non-JSON body", retryable=False) from exc
-        text = body.get("text") if isinstance(body, dict) else None
-        if not isinstance(text, str):
-            raise TranscriptionError("provider response has no 'text' string", retryable=False)
-        input_tokens, output_tokens = _usage_tokens(body.get("usage"))
-        segments = (TranscriptSegment(0, context.duration_ms, text),) if text.strip() else ()
-        return TranscriptionResult(segments=segments, input_tokens=input_tokens, output_tokens=output_tokens)
+
+
+def _malformed(reason: str) -> TranscriptionError:
+    # The request was processed (and may be billed), so a malformed answer is never retried automatically.
+    return TranscriptionError(f"provider diarized response is malformed ({reason})", retryable=False)
+
+
+def _seconds_to_ms(value: Any, field_name: str) -> int:
+    """Seconds -> ms. The range is checked by comparison BEFORE any arithmetic or float conversion, so a
+    huge integer (math.isfinite would raise OverflowError) or a huge float (value * 1000 -> inf) is
+    rejected as malformed instead of crashing the worker."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _malformed(f"{field_name} is not a number")
+    if isinstance(value, float) and math.isnan(value):
+        raise _malformed(f"{field_name} is not a finite number")
+    if not 0 <= value <= _MAX_PROVIDER_SECONDS:
+        raise _malformed(f"{field_name} is negative, infinite or far outside the chunk")
+    return round(value * 1000)
+
+
+def parse_diarized_response(body: Any, duration_ms: int) -> tuple[TranscriptSegment, ...]:
+    """Validates a diarized_json body for one chunk of `duration_ms` and returns chunk-relative segments.
+
+    The whole response is rejected (non-retryable TranscriptionError) rather than partially used when:
+    a time is not a number, negative, non-finite or far out of range; a span is reversed; speech text
+    has a zero-length span; a segment starts outside the chunk or ends well after it; a segment starts
+    before the previous one (out of order); a speaker label is not a short plain token; segment or
+    speaker counts exceed their bounds; a reported duration does not match the chunk; or `text` and the
+    segments disagree about whether anything was said (a silent chunk is empty text and no speech).
+
+    Overlapping speech (a segment starting before the previous one ended, beyond rounding) keeps its
+    text and times but BOTH overlapping segments lose their speaker: overlap is stored unattributed
+    rather than guessed. Segments with blank text are dropped after validation. Speaker labels become
+    ordinals 1, 2, ... by first appearance among attributed segments of this response, so nothing
+    provider-chosen is stored and nothing is comparable across chunks.
+    """
+    if not isinstance(body, dict):
+        raise _malformed("body is not an object")
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise _malformed("no 'text' string")
+    raw_segments = body.get("segments")
+    if not isinstance(raw_segments, list):
+        raise _malformed("no 'segments' list")
+    if len(raw_segments) > MAX_DIARIZED_SEGMENTS_PER_CHUNK:
+        raise _malformed(f"more than {MAX_DIARIZED_SEGMENTS_PER_CHUNK} segments")
+    if "duration" in body:
+        reported_ms = _seconds_to_ms(body["duration"], "duration")
+        if reported_ms < 0 or abs(reported_ms - duration_ms) > DIARIZED_DURATION_TOLERANCE_MS:
+            raise _malformed("reported duration does not match the chunk")
+
+    # Pass 1: validate every segment and decide attribution. Entries: [start, end, text, label, attributed].
+    entries: list[list[Any]] = []
+    previous_start_ms = 0
+    latest_end_ms = 0  # furthest end so far; an overlap may reach back past the immediately previous segment
+    latest_end_index: int | None = None
+    for raw in raw_segments:
+        if not isinstance(raw, dict):
+            raise _malformed("segment is not an object")
+        start_ms = _seconds_to_ms(raw.get("start"), "segment start")
+        end_ms = _seconds_to_ms(raw.get("end"), "segment end")
+        segment_text = raw.get("text")
+        label = raw.get("speaker")
+        if not isinstance(segment_text, str):
+            raise _malformed("segment text is not a string")
+        if not isinstance(label, str) or not _PROVIDER_SPEAKER_LABEL.fullmatch(label):
+            raise _malformed("segment speaker label is missing or not a short plain token")
+        if end_ms < start_ms:
+            raise _malformed("segment ends before it starts")
+        has_speech = bool(segment_text.strip())
+        if has_speech and end_ms == start_ms:
+            raise _malformed("speech segment has zero duration")
+        if start_ms >= duration_ms or end_ms > duration_ms + DIARIZED_END_TOLERANCE_MS:
+            raise _malformed("segment lies outside the chunk")
+        if start_ms < previous_start_ms:
+            raise _malformed("segments are out of order")
+        end_ms = min(end_ms, duration_ms)  # absorb frame rounding at the chunk end
+        entry = [start_ms, end_ms, segment_text, label, has_speech]
+        if has_speech and latest_end_index is not None and start_ms < latest_end_ms - DIARIZED_OVERLAP_TOLERANCE_MS:
+            # Overlapping speech: who said which words in the overlap is unclear, so neither side is labeled.
+            entry[4] = False
+            entries[latest_end_index][4] = False
+        entries.append(entry)
+        previous_start_ms = start_ms
+        if has_speech and end_ms >= latest_end_ms:
+            latest_end_ms, latest_end_index = end_ms, len(entries) - 1
+
+    # Pass 2: drop blank segments and number the attributed speakers by first appearance.
+    segments: list[TranscriptSegment] = []
+    ordinal_by_label: dict[str, int] = {}
+    for start_ms, end_ms, segment_text, label, attributed in entries:
+        if not segment_text.strip():
+            continue
+        ordinal: int | None = None
+        if attributed:
+            if label not in ordinal_by_label:
+                if len(ordinal_by_label) >= MAX_CHUNK_SPEAKERS:
+                    raise _malformed(f"more than {MAX_CHUNK_SPEAKERS} speakers in one chunk")
+                ordinal_by_label[label] = len(ordinal_by_label) + 1
+            ordinal = ordinal_by_label[label]
+        segments.append(TranscriptSegment(start_ms, end_ms, segment_text, chunk_speaker=ordinal))
+    if bool(segments) != bool(text.strip()):
+        raise _malformed("'text' and the speech segments disagree about whether anything was said")
+    return tuple(segments)
 
 
 def _error_code(response: httpx.Response) -> str:

@@ -59,6 +59,8 @@ APIは `127.0.0.1:8080` で待ち受けます。端末からネットワーク�
 
 `AGENTCH_TRANSCRIPTION_PROVIDER=openai` を設定します。既定モデルは `gpt-transcribe` です。別のモデルを使う場合は `AGENTCH_OPENAI_MODEL` を設定してください。ワーカーは**自身の環境**から `OPENAI_API_KEY` または `OPENAI_API_KEY_FILE` を読み取ります。APIプロセスにキーは不要です。Agentchは費用に上限を設けないので、必要ならプロバイダーのアカウントで設定してください。[運用ガイド](docs/operations.md)も参照してください。
 
+実験的なオプトイン機能として、`AGENTCH_OPENAI_MODEL=gpt-4o-transcribe-diarize` を設定すると、1つのチャンク内でだけ有効な匿名の話者ヒントが付きます。この機能は本番環境に導入していません。プロバイダーはこのモデルの提供終了日を2027-02-26と告知しています。また、このモデルはチャンクや録音をまたいで同じ話者を安定して識別できません。名前と確定した対応付けはAgentch内に保持し、管理者だけが設定します。詳しくは [docs/cloud-speaker-hints.md](docs/cloud-speaker-hints.md) を参照してください。
+
 ### オプションのローカル話者分離
 
 既定では無効です。有効にする手順（ローカルCPUで推論。クラウド、アカウント、トークンは不要）：

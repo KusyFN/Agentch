@@ -33,12 +33,19 @@ def build_provider(settings: Settings, env: Mapping[str, str]) -> TranscriptionP
     if settings.transcription_provider == "fake":
         logger.warning("using the fake transcription provider: transcripts will be synthetic placeholders")
         return FakeTranscriptionProvider()
-    return OpenAITranscriptionProvider(
+    provider = OpenAITranscriptionProvider(
         api_key=load_openai_api_key(env),
         model=settings.openai_model or DEFAULT_OPENAI_MODEL,
         base_url=settings.openai_base_url,
         timeout_seconds=settings.openai_timeout_seconds,
     )
+    if provider.produces_chunk_speakers:
+        logger.warning(
+            "opt-in diarized transcription (%s): segments get chunk-local anonymous speakers only; "
+            "the provider has announced this model's shutdown for 2027-02-26",
+            provider.model,
+        )
+    return provider
 
 
 def build_worker(settings: Settings, env: Mapping[str, str]) -> Worker:

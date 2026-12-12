@@ -25,6 +25,9 @@ Re-billing is avoided per chunk: a chunk's segments, its 'transcribed' status
 and its usage event are written in one transaction, and retries skip chunks
 that are already transcribed. Speaker labels and task candidates are written
 together with the final status, so they are produced exactly once.
+Chunk-local provider speakers (opt-in diarized OpenAI mode) belong to the chunk's
+transaction instead, so they survive a restart exactly like the chunk's segments.
+They never become recording-level speaker labels, task owners or names.
 
 Streaming pass-1 checkpoint (agentch.analysis_checkpoint): written, reused-and-rejected and
 deleted only through the same lease-fenced transactions; deleted together with chunk
@@ -78,7 +81,7 @@ from agentch.streaming_chunks import (
     write_planned_chunks,
 )
 from agentch.config import Settings
-from agentch.db import connect, transaction
+from agentch.db import CHUNK_SPEAKER_SOURCE_OPENAI, connect, transaction
 from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels, new_speaker_id
 from agentch.jobs import (
     AUDIO_EXPIRED_REASON,
@@ -155,6 +158,10 @@ class Worker:
         # remains only for an optional diarizer. Without it, the in-memory path is used.
         self._block_source = block_source
         self._monotonic = monotonic
+        if getattr(provider, "produces_chunk_speakers", False) and diarizer is not None:
+            # Settings already reject this pair; checked here too so no wiring can let a local diarizer
+            # and provider chunk speakers describe the same transcript.
+            raise ValueError("a provider that returns chunk-local speakers cannot be combined with a local diarizer")
         self._provider = provider
         self._diarizer = diarizer
         # Whole-recording decode for the diarizer only; production caps it at the diarizer limit.
@@ -741,12 +748,20 @@ class Worker:
             )
             if updated.rowcount == 0:
                 return  # another worker stored this chunk already
-            for start_ms, end_ms, text in _map_segments(result, chunk):
-                self._conn.execute(
+            for start_ms, end_ms, text, chunk_speaker in _map_segments(result, chunk):
+                cursor = self._conn.execute(
                     """INSERT INTO segments (recording_id, chunk_id, start_ms, end_ms, text, text_norm)
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (job.recording_id, chunk.id, start_ms, end_ms, text, normalize_for_search(text)),
                 )
+                if chunk_speaker is not None:
+                    # Same transaction as the segment and the 'transcribed' status: a resumed job skips this
+                    # chunk and keeps exactly these rows. segments.speaker_label stays NULL (see db.py).
+                    self._conn.execute(
+                        """INSERT INTO segment_chunk_speakers (segment_id, recording_id, chunk_id, ordinal, source)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (cursor.lastrowid, job.recording_id, chunk.id, chunk_speaker, CHUNK_SPEAKER_SOURCE_OPENAI),
+                    )
             self._insert_usage(job.recording_id, chunk, "success", request_bytes, result)
 
     def _insert_usage(
@@ -896,13 +911,14 @@ class Worker:
         return to_ms(self._clock())
 
 
-def _map_segments(result: TranscriptionResult, chunk: ChunkRow) -> list[tuple[int, int, str]]:
-    mapped: list[tuple[int, int, str]] = []
+def _map_segments(result: TranscriptionResult, chunk: ChunkRow) -> list[tuple[int, int, str, int | None]]:
+    """(start_ms, end_ms, text, chunk-local speaker ordinal or None) on the original timeline."""
+    mapped: list[tuple[int, int, str, int | None]] = []
     for segment in result.segments:
         text = clean_text(segment.text)
         if not text:
             continue
         start_ms = chunk_offset_to_original_ms(chunk.start_ms, chunk.end_ms, segment.start_ms)
         end_ms = max(start_ms, chunk_offset_to_original_ms(chunk.start_ms, chunk.end_ms, segment.end_ms))
-        mapped.append((start_ms, end_ms, text))
+        mapped.append((start_ms, end_ms, text, segment.chunk_speaker))
     return mapped

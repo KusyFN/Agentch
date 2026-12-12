@@ -191,6 +191,27 @@ def speaker_row_view(row: sqlite3.Row, self_label: str | None) -> dict[str, Any]
     )
 
 
+def chunk_speaker_view(row: sqlite3.Row) -> dict[str, Any] | None:
+    """Anonymous speaker hint valid only inside one provider request (one chunk), or None.
+
+    It is deliberately separate from "speaker" (the recording-level slot an admin can name): the same
+    ordinal in two chunks, or two recordings, says nothing about whether the voice is the same. The
+    key is scoped to the chunk ("c<chunk_index>-s<ordinal>") and compares equal only within that chunk.
+    To confirm a speaker, an admin assigns the segment a recording-level label explicitly.
+    """
+    ordinal = row["chunk_speaker_ordinal"]
+    if ordinal is None or row["chunk_index"] is None:
+        return None
+    return {
+        "scope": "chunk",
+        "chunk_index": row["chunk_index"],
+        "ordinal": ordinal,
+        "key": f"c{row['chunk_index']}-s{ordinal}",
+        "source": row["chunk_speaker_source"],
+        "identity": False,
+    }
+
+
 def citation_view(recording_id: str, segment_id: int, start_ms: int, end_ms: int) -> dict[str, Any]:
     return {
         "recording_id": recording_id,
@@ -295,6 +316,7 @@ def segment_view(
             row["speaker_label"], row["speaker_display_name"], row["speaker_id"],
             speaker_relation(row["speaker_label"], row["speaker_is_self"], row["self_label"]),
         ),
+        "chunk_speaker": chunk_speaker_view(row),
         "transcript": transcript_view(row, original=original),
     }
     if include_original and not original and correction_in_force(row):

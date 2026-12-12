@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -807,6 +807,42 @@ BEGIN SELECT RAISE(ABORT, 'auday_async_tasks rows are immutable'); END;
 
 SCHEMA += AUDAY_ASYNC_SCHEMA
 
+# Schema 16: chunk-local anonymous speakers from the opt-in diarized OpenAI mode (docs/cloud-speaker-hints.md).
+# One row per segment at most, written by the worker in the same transaction as the segment, only when the
+# provider returned a speaker for it. The default mode writes no rows. The scope is ONE chunk: ordinal 1 of
+# chunk 0 and ordinal 1 of chunk 1 are unrelated, even within one recording, and nothing here is a
+# recording-level label (segments.speaker_label), a recording_speakers slot, a task owner, a name or a
+# cross-recording identity. An admin confirms a speaker only through the existing segment speaker assignment.
+# Rows hold ids and a small ordinal, never text or provider labels; they are immutable and are deleted only
+# with their segment (explicit erasure; ON DELETE CASCADE as a backstop).
+CHUNK_SPEAKER_SOURCE_OPENAI = "openai_diarized_json"
+CHUNK_SPEAKER_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS segment_chunk_speakers (
+    segment_id INTEGER PRIMARY KEY REFERENCES segments(id) ON DELETE CASCADE,
+    -- Copies of the segment's recording and chunk (checked on insert).
+    recording_id TEXT NOT NULL,
+    chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+    -- 1, 2, ... in order of first appearance within this chunk's provider response.
+    ordinal INTEGER NOT NULL CHECK (ordinal BETWEEN 1 AND 26),
+    source TEXT NOT NULL CHECK (source IN ('{CHUNK_SPEAKER_SOURCE_OPENAI}'))
+);
+CREATE INDEX IF NOT EXISTS segment_chunk_speakers_recording ON segment_chunk_speakers(recording_id);
+CREATE TRIGGER IF NOT EXISTS segment_chunk_speakers_no_update BEFORE UPDATE ON segment_chunk_speakers
+BEGIN SELECT RAISE(ABORT, 'segment_chunk_speakers rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS segment_chunk_speakers_guard BEFORE INSERT ON segment_chunk_speakers
+WHEN NOT EXISTS (SELECT 1 FROM segments AS s WHERE s.id = NEW.segment_id AND s.recording_id = NEW.recording_id
+                 AND s.chunk_id = NEW.chunk_id)
+BEGIN SELECT RAISE(ABORT, 'a chunk speaker needs an existing segment of this recording and chunk'); END;
+CREATE TRIGGER IF NOT EXISTS segment_chunk_speakers_mutation_insert AFTER INSERT ON segment_chunk_speakers
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS segment_chunk_speakers_mutation_delete AFTER DELETE ON segment_chunk_speakers
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+"""
+
+SCHEMA += CHUNK_SPEAKER_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -858,7 +894,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -14 database to 15 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -15 database to 16 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -992,6 +1028,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # row changes; no task exists until a client uses the opt-in native async mode.
             _execute_statements(conn, AUDAY_ASYNC_SCHEMA, "schema 15")
             version = 15
+        if version == 15:
+            # 15 -> 16 adds the empty segment_chunk_speakers table and its triggers in this transaction. No
+            # existing row changes: existing segments have no chunk-local speaker and every view is as before.
+            _execute_statements(conn, CHUNK_SPEAKER_SCHEMA, "schema 16")
+            version = 16
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 
