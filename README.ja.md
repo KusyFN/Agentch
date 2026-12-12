@@ -70,6 +70,16 @@ export AGENTCH_DIARIZER_EMBEDDING_MODEL=/abs/path/embedding.onnx         # 話�
 
 Agentchがモデルファイルをダウンロードすることはありません。利用者自身で入手し、ライセンスを確認してください。パッケージがない、バージョンが違う、モデルを読めない場合、ワーカーはジョブを取得する前に起動を中止します。話者分離は文字起こしの後に実行されます。失敗しても文字起こしは話者 `unknown`、`diarization_status=failed` のまま保存され、文字起こしプロバイダーを再度呼び出すことはありません。`AGENTCH_DIARIZER_MAX_AUDIO_SECONDS`（既定値かつ上限は300）より長い録音は、追加のデコードを行う前にスキップされます（`not_attempted`）。ラベルは匿名で録音ごとに独立しています。話者埋め込みや個人の識別情報は保存しません。[docs/operations.md](docs/operations.md#optional-local-diarizer)と[未検証項目](docs/validation-gaps.md#diarization)を参照してください。
 
+Docker Composeの既定イメージには `sherpa-onnx` は含まれません。ワーカーだけを対象に、オーバーレイで明示的に有効にします。オーバーレイはDockerfileの `diarization` ターゲットをビルドし、2つのモデルファイルだけを読み取り専用でマウントします（ディレクトリはマウントせず、ダウンロードもしません）：
+
+```sh
+export AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE=/abs/path/outside/repo/segmentation.onnx
+export AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE=/abs/path/outside/repo/embedding.onnx
+docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --build worker
+```
+
+2つのパスはどちらも必須で、互いに異なる絶対パスにしてください。ファイルはUID 10001から読める必要があります。元に戻すには `docker compose -f docker-compose.yml up -d --build --force-recreate worker` を実行します（`down -v` は使わないでください。データとボリュームは残ります）。[Docker Composeでの話者分離](docs/operations.md#diarization-with-docker-compose-opt-in)を参照してください。
+
 ### MCP
 
 ```sh

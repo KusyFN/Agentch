@@ -70,6 +70,16 @@ export AGENTCH_DIARIZER_EMBEDDING_MODEL=/abs/path/embedding.onnx         # speak
 
 Agentch never downloads model files. Obtain them yourself and check their licenses. A missing package, wrong version or unreadable model makes the worker refuse to start before it claims any job. The diarizer runs after transcription. If it fails, the transcript is kept with `unknown` speakers and `diarization_status=failed`, and the provider is not called again. Recordings longer than `AGENTCH_DIARIZER_MAX_AUDIO_SECONDS` (default and maximum 300) are skipped (`not_attempted`) before any extra decode. Labels are anonymous and per recording. No speaker embedding or identity is stored. See [docs/operations.md](docs/operations.md#optional-local-diarizer) and [what is not verified](docs/validation-gaps.md#diarization).
 
+With Docker Compose, the default images stay without `sherpa-onnx`. Opt in for the worker only with the overlay, which builds the `diarization` Dockerfile target and mounts exactly two model files read-only (no directories, no download):
+
+```sh
+export AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE=/abs/path/outside/repo/segmentation.onnx
+export AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE=/abs/path/outside/repo/embedding.onnx
+docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --build worker
+```
+
+Both paths are required, must be distinct absolute paths, and the files must be readable by uid 10001. To roll back, run `docker compose -f docker-compose.yml up -d --build --force-recreate worker` (never `down -v`; data and volumes are kept). See [Diarization with Docker Compose](docs/operations.md#diarization-with-docker-compose-opt-in).
+
 ### MCP
 
 ```sh
