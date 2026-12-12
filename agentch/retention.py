@@ -87,6 +87,8 @@ def _purge_one(
     with transaction(conn):
         # Expired audio: its pass-1 analysis checkpoint goes too, even if a file deletion failed.
         conn.execute("DELETE FROM streaming_analysis_checkpoints WHERE recording_id = ?", (recording_id,))
+        # Expired audio: so are the digests of its chunks (schema 19), even if a file deletion failed this run.
+        conn.execute("DELETE FROM chunk_block_commitments WHERE recording_id = ?", (recording_id,))
         if complete:
             newly_purged = conn.execute(
                 "UPDATE recordings SET audio_purged_at_ms = ? WHERE id = ? AND audio_purged_at_ms IS NULL",

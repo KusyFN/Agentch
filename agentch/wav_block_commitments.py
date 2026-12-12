@@ -1,13 +1,16 @@
-"""Per-block content commitments for one canonical chunk WAV (Issue #66 building block, not wired in).
+"""Per-block content commitments for one canonical chunk WAV (Issue #66 building block).
 
 Why: the voice reference probe (:mod:`agentch.voice_reference_probe`) can show that the file it opened is the file
 named by the database and that it did not change while open, but it cannot tell the original chunk apart from a
 same-sized canonical WAV that was installed before the first open. A later enrollment step can close that gap if the
-worker records, right after writing each chunk, what the chunk's PCM bytes were. This module provides only the two
-primitives for that; nothing in Agentch calls it, stores its output or exposes it yet.
+worker records, right after writing each chunk, what the chunk's PCM bytes were. This module provides the
+primitives for that. The opt-in worker capture and the database registry live in
+:mod:`agentch.chunk_block_commitments`; nothing reads the stored commitments yet, and nothing exposes them.
 
 * :func:`commit_wav_blocks` reads a finished chunk once, through a descriptor the caller holds, and returns
   :class:`BlockCommitments`: one SHA-256 digest per fixed-size block of 1 to 4 seconds of PCM.
+* :class:`BlockCommitmentBuilder` computes the identical commitments from the bytes a chunk writer produces, while
+  it writes them, without reading the file back.
 * :func:`read_committed_span` reads only the blocks that overlap a requested span, checks each one against its
   recorded digest, and returns the span's samples cut from those same checked bytes. It never checks first and
   reads again afterwards, so a write between the check and the read cannot slip in.
@@ -45,6 +48,7 @@ import hmac
 import os
 import stat
 import struct
+import sys
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -120,7 +124,10 @@ class BlockCommitments:
             raise _malformed("a digest is not 32 bytes")
 
     def encode(self) -> bytes:
-        """The explicit version-1 byte form described in the module docstring. Not stored anywhere by Agentch."""
+        """The explicit version-1 byte form described in docs/wav-block-commitments.md.
+
+        Stored only by the opt-in worker capture (:mod:`agentch.chunk_block_commitments`), never logged or returned.
+        """
         head = _ENCODED_HEAD.pack(_MAGIC, self.format_version, self.sample_rate, self.total_samples,
                                   self.block_samples, len(self.digests))
         return head + b"".join(self.digests)
@@ -176,6 +183,84 @@ def commit_wav_blocks(
     if _identity(fd) != before:
         raise BlockCommitmentError("source_changed", "chunk changed while its commitments were being made")
     return BlockCommitments(total_samples=total, block_samples=block_samples, digests=tuple(digests))
+
+
+class BlockCommitmentBuilder:
+    """Computes the same commitments as :func:`commit_wav_blocks` from the PCM bytes a chunk writer produces.
+
+    Why: the streaming worker (Issue #66) commits to a chunk while it writes it, from the exact bytes it hands to
+    the file, so it never has to reopen the file it just wrote and trust whatever is there by then.
+
+    Feed the chunk's PCM payload (no header) in order, in pieces of any size, with :meth:`update`. ``update`` never
+    raises, so a capture problem can never abort the writer: an extra byte, a non-bytes argument or a call after
+    :meth:`finish` only marks the builder failed. :meth:`finish` then raises :class:`BlockCommitmentError`, as it
+    does when fewer than ``expected_samples`` samples arrived. Memory is less than one block (at most 128,000
+    bytes) of pending bytes plus 32 bytes per finished block. ``repr`` shows no digests or context.
+    """
+
+    def __init__(self, *, expected_samples: int, context: bytes, block_samples: int = DEFAULT_BLOCK_SAMPLES) -> None:
+        _require_context(context)
+        if not _is_int_in(block_samples, MIN_BLOCK_SAMPLES, MAX_BLOCK_SAMPLES):
+            raise BlockCommitmentError("invalid_request", "block size must be 1 to 4 seconds of samples")
+        if sys.byteorder != "little":
+            # The wave module byte-swaps 16-bit frames on big-endian hosts, so the bytes handed to it would not be
+            # the stored bytes. Refused rather than guessed.
+            raise BlockCommitmentError("invalid_request", "writer-side commitments need a little-endian host")
+        self._total = _require_total(expected_samples)
+        self._context = context
+        self._block_samples = block_samples
+        self._block_bytes = BYTES_PER_SAMPLE * block_samples
+        self._pending = bytearray()
+        self._digests: list[bytes] = []
+        self._received_bytes = 0
+        self._failed = False
+        self._finished = False
+
+    def __repr__(self) -> str:
+        return f"BlockCommitmentBuilder(total_samples={self._total}, block_samples={self._block_samples})"
+
+    def update(self, pcm: bytes) -> None:
+        if self._failed:
+            return
+        if self._finished or type(pcm) is not bytes:
+            self._failed = True
+            return
+        if self._received_bytes + len(pcm) > BYTES_PER_SAMPLE * self._total:
+            self._failed = True
+            return
+        self._received_bytes += len(pcm)
+        view = memoryview(pcm)
+        offset = 0
+        while offset < len(view):
+            if not self._pending and len(view) - offset >= self._block_bytes:
+                # A whole block straight from the caller's bytes, without copying it.
+                self._add_block(view[offset:offset + self._block_bytes])
+                offset += self._block_bytes
+                continue
+            take = min(self._block_bytes - len(self._pending), len(view) - offset)
+            self._pending += view[offset:offset + take]
+            offset += take
+            if len(self._pending) == self._block_bytes:
+                self._add_block(self._pending)
+                self._pending = bytearray()
+
+    def finish(self) -> BlockCommitments:
+        """Returns the commitments once exactly ``expected_samples`` samples arrived. Callable once."""
+        if self._failed or self._finished:
+            self._failed = True
+            raise BlockCommitmentError("layout_mismatch", "writer bytes did not form exactly the expected chunk")
+        self._finished = True
+        if self._received_bytes != BYTES_PER_SAMPLE * self._total:
+            self._failed = True
+            raise BlockCommitmentError("layout_mismatch", "writer produced a different number of samples")
+        if self._pending:
+            self._add_block(self._pending)  # the shorter last block
+            self._pending = bytearray()
+        return BlockCommitments(total_samples=self._total, block_samples=self._block_samples,
+                                digests=tuple(self._digests))
+
+    def _add_block(self, pcm: bytes | bytearray | memoryview) -> None:
+        self._digests.append(_block_digest(self._context, self._total, self._block_samples, len(self._digests), pcm))
 
 
 def read_committed_span(
@@ -240,7 +325,9 @@ def canonical_header(total_samples: int) -> bytes:
 # --- helpers ---------------------------------------------------------------------------------------------------
 
 
-def _block_digest(context: bytes, total: int, block_samples: int, index: int, pcm: bytes | memoryview) -> bytes:
+def _block_digest(
+    context: bytes, total: int, block_samples: int, index: int, pcm: bytes | bytearray | memoryview,
+) -> bytes:
     digest = hashlib.sha256(DOMAIN)
     digest.update(_BLOCK_PREFIX.pack(FORMAT_VERSION, SAMPLE_RATE, total, block_samples, index,
                                      len(pcm) // BYTES_PER_SAMPLE, len(context)))

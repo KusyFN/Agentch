@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -1044,6 +1044,75 @@ BEGIN UPDATE voice_reference_intents SET ended_reason = 'audio_deleted'
 
 SCHEMA += VOICE_REFERENCE_INTENT_SCHEMA
 
+# Schema 19: private per-block content commitments of streamed speech chunks (Issue #66, see
+# agentch.chunk_block_commitments and docs/wav-block-commitments.md). Written only by the opt-in worker capture
+# (Settings.wav_block_commitments_enabled, default off), only for a chunk written by the streaming worker into its
+# own generation directory, and only in the same lease-fenced transaction that registers the chunk. Holds the
+# chunk's identity, the commitment context fields and the encoded digests: no audio, text, names or vectors.
+# Nothing reads it for search, views, API, CLI or MCP, and a digest is never an identity. Rows are immutable. They
+# are deleted with their audio: when the chunk file is marked deleted, when the recording's audio is purged (and
+# by the retention run for every expired recording, see agentch.retention), on recording-wide transcript erasure,
+# and, scoped to the erased segment's chunk, on segment erasure. The guard refuses a row that does not match the
+# live pending chunk, its live file and its exact generation path, or whose generation is not the running claim.
+# The length bound equals agentch.wav_block_commitments.MAX_ENCODED_BYTES (26-byte head + 64,800 digests).
+CHUNK_BLOCK_COMMITMENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunk_block_commitments (
+    chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    audio_file_id INTEGER NOT NULL UNIQUE REFERENCES audio_files(id) ON DELETE CASCADE,
+    -- Copies of the chunk's identity at registration (checked on insert); together with the generation they are
+    -- the commitment context (agentch.chunk_block_commitments.ChunkCommitmentContext).
+    recording_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL CHECK (typeof(chunk_index) = 'integer' AND chunk_index >= 0),
+    start_ms INTEGER NOT NULL CHECK (typeof(start_ms) = 'integer' AND start_ms >= 0),
+    end_ms INTEGER NOT NULL CHECK (typeof(end_ms) = 'integer' AND end_ms > start_ms),
+    -- The claim that wrote the chunk; equal to the generation directory in relative_path.
+    lease_generation INTEGER NOT NULL CHECK (typeof(lease_generation) = 'integer' AND lease_generation >= 0),
+    relative_path TEXT NOT NULL,
+    context_version INTEGER NOT NULL CHECK (context_version = 1),
+    -- 16 kHz: one millisecond is exactly 16 samples.
+    total_samples INTEGER NOT NULL CHECK (total_samples = end_ms * 16 - start_ms * 16
+                                          AND total_samples BETWEEN 1 AND 1036800000),
+    block_samples INTEGER NOT NULL CHECK (block_samples BETWEEN 16000 AND 64000),
+    -- BlockCommitments.encode(): exactly one 32-byte digest per block after the 26-byte head.
+    commitments BLOB NOT NULL CHECK (typeof(commitments) = 'blob'
+        AND length(commitments) = 26 + 32 * ((total_samples + block_samples - 1) / block_samples)
+        AND length(commitments) <= 2073626),
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunk_block_commitments_recording ON chunk_block_commitments(recording_id, chunk_index);
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_no_update BEFORE UPDATE ON chunk_block_commitments
+BEGIN SELECT RAISE(ABORT, 'chunk_block_commitments rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_guard BEFORE INSERT ON chunk_block_commitments
+WHEN NOT EXISTS (SELECT 1 FROM chunks AS c JOIN audio_files AS f ON f.id = c.audio_file_id
+                 WHERE c.id = NEW.chunk_id AND c.recording_id = NEW.recording_id AND c.chunk_index = NEW.chunk_index
+                       AND c.start_ms = NEW.start_ms AND c.end_ms = NEW.end_ms AND c.status = 'pending'
+                       AND f.id = NEW.audio_file_id AND f.recording_id = NEW.recording_id AND f.kind = 'chunk'
+                       AND f.deleted_at_ms IS NULL AND f.relative_path = NEW.relative_path)
+     OR NEW.relative_path IS NOT ('chunks/' || NEW.recording_id || '/generation-' || NEW.lease_generation || '/'
+                                  || printf('%04d', NEW.chunk_index) || '.wav')
+     OR NOT EXISTS (SELECT 1 FROM jobs WHERE recording_id = NEW.recording_id AND status = 'running'
+                    AND lease_generation = NEW.lease_generation)
+     OR NOT EXISTS (SELECT 1 FROM recordings WHERE id = NEW.recording_id AND audio_purged_at_ms IS NULL)
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'block commitments need the live pending streamed chunk of the running claim'); END;
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_on_audio_delete AFTER UPDATE OF deleted_at_ms ON audio_files
+WHEN NEW.deleted_at_ms IS NOT NULL
+BEGIN DELETE FROM chunk_block_commitments WHERE audio_file_id = NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_on_purge AFTER UPDATE OF audio_purged_at_ms ON recordings
+WHEN NEW.audio_purged_at_ms IS NOT NULL
+BEGIN DELETE FROM chunk_block_commitments WHERE recording_id = NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_on_transcript_erasure AFTER INSERT ON transcript_erasures
+BEGIN DELETE FROM chunk_block_commitments WHERE recording_id = NEW.recording_id; END;
+-- A tombstone without a chunk index (a manifest reservation for a segment absent here) cannot be scoped, so it
+-- removes every commitment of the recording.
+CREATE TRIGGER IF NOT EXISTS chunk_block_commitments_on_segment_erasure AFTER INSERT ON segment_erasures
+BEGIN DELETE FROM chunk_block_commitments
+      WHERE recording_id = NEW.recording_id AND (NEW.chunk_index IS NULL OR chunk_index = NEW.chunk_index); END;
+"""
+
+SCHEMA += CHUNK_BLOCK_COMMITMENT_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -1095,7 +1164,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -17 database to 18 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -18 database to 19 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -1245,6 +1314,12 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # existing row changes: no intent exists until an admin grants one with the feature enabled.
             _execute_statements(conn, VOICE_REFERENCE_INTENT_SCHEMA, "schema 18")
             version = 18
+        if version == 18:
+            # 18 -> 19 adds the empty chunk_block_commitments table and its triggers in this transaction. No existing
+            # row changes and nothing is backfilled: every chunk written before the upgrade (or while the capture is
+            # off) stays without commitments, so a later enrollment step must treat it as unattested.
+            _execute_statements(conn, CHUNK_BLOCK_COMMITMENT_SCHEMA, "schema 19")
+            version = 19
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

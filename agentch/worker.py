@@ -32,6 +32,12 @@ They never become recording-level speaker labels, task owners or names.
 Streaming pass-1 checkpoint (agentch.analysis_checkpoint): written, reused-and-rejected and
 deleted only through the same lease-fenced transactions; deleted together with chunk
 registration and with every failure. It never changes when or how often a provider is called.
+
+WAV block commitments (opt-in, Settings.wav_block_commitments_enabled, default off; see
+agentch.chunk_block_commitments): only the streaming path computes them, from the exact bytes pass 2 writes, with no
+transaction held, and stores them in the chunk registration transaction after the ownership update. Either every
+new chunk of the recording gets its commitments or none does; a capture or storage refusal leaves the chunks
+unattested and transcription continues unchanged.
 """
 
 from __future__ import annotations
@@ -69,17 +75,20 @@ from agentch.analysis_checkpoint import (
     load_checkpoint_row,
     validate_checkpoint,
 )
+from agentch.chunk_block_commitments import ChunkCommitmentContext, insert_chunk_commitments
 from agentch.streaming_chunks import (
     ChunkBudgetExceededError,
     DecodeMismatchError,
     InsufficientStorageError,
     PcmBlockSource,
+    PlannedFile,
     StreamAnalysis,
     analyze_pcm_stream,
     plan_files,
     reserve_chunk_files,
     write_planned_chunks,
 )
+from agentch.wav_block_commitments import BlockCommitmentBuilder, BlockCommitmentError, BlockCommitments
 from agentch.config import Settings
 from agentch.db import CHUNK_SPEAKER_SOURCE_OPENAI, connect, transaction
 from agentch.diarization import Diarizer, SegmentSpan, assign_stable_labels, new_speaker_id
@@ -98,6 +107,10 @@ from agentch.textutil import clean_text, normalize_for_search
 from agentch.timeutil import Clock, to_ms, utc_now
 
 logger = logging.getLogger(__name__)
+
+# One commitment capture per planned file of a streaming attempt, in plan order.
+CommitmentCapture = list[tuple[ChunkCommitmentContext, BlockCommitmentBuilder]]
+CapturedCommitments = list[tuple[ChunkCommitmentContext, BlockCommitments]]
 
 
 class AudioDecoder(Protocol):
@@ -498,10 +511,12 @@ class Worker:
             ]
             paths = [directory / relative_path.rsplit("/", 1)[1] for relative_path in relative_paths]
             reserve_chunk_files(paths, files, min_free_bytes=self._settings.min_free_disk_bytes)
+            capture = self._start_commitment_capture(job, files, relative_paths) if files else None
             if files:
                 try:
                     sizes = write_planned_chunks(
-                        self._block_source.open(path), files, paths, analysis, progress=heartbeat
+                        self._block_source.open(path), files, paths, analysis, progress=heartbeat,
+                        pcm_sinks=None if capture is None else [builder for _, builder in capture],
                     )
                 except DecodeMismatchError:
                     # The decode no longer reproduces the stored (or just computed) analysis: never
@@ -515,9 +530,11 @@ class Worker:
                     (item.plan.index, item.plan.start_ms, item.plan.end_ms, relative_path, size)
                     for item, relative_path, size in zip(files, relative_paths, sizes, strict=True)
                 ]
+            # Hashing already happened during pass 2; this only collects the results, outside any transaction.
+            commitments = self._finish_commitment_capture(job, capture)
             # Registered only after pass 2 reached a verified EOF (write_planned_chunks raises otherwise).
             registered = self._register_chunks(
-                job, written, analysis.duration_ms, vad.speech_ms, recheck_retention=True
+                job, written, analysis.duration_ms, vad.speech_ms, recheck_retention=True, commitments=commitments
             )
         finally:
             if created_dir and (not registered or not written):
@@ -530,6 +547,84 @@ class Worker:
                 vad.threshold_dbfs, " (pass 1 reused from checkpoint)" if reused else "",
             )
         return self._load_chunks(recording_id)
+
+    # --- WAV block commitments (agentch.chunk_block_commitments, opt-in) -----------------------
+
+    def _start_commitment_capture(
+        self, job: ClaimedJob, files: list[PlannedFile], relative_paths: list[str]
+    ) -> CommitmentCapture | None:
+        """One builder per planned file, or None when the capture is off or cannot start (chunks stay unattested).
+
+        The context holds no database ids: the file and chunk rows do not exist until registration.
+        """
+        if not self._settings.wav_block_commitments_enabled:
+            return None
+        try:
+            capture: CommitmentCapture = []
+            for item, relative_path in zip(files, relative_paths, strict=True):
+                context = ChunkCommitmentContext(
+                    recording_id=job.recording_id, lease_generation=job.lease_generation,
+                    chunk_index=item.plan.index, start_ms=item.plan.start_ms, end_ms=item.plan.end_ms,
+                    relative_path=relative_path,
+                )
+                if context.expected_samples != item.sample_count:
+                    raise BlockCommitmentError("layout_mismatch", "planned chunk length differs from its offsets")
+                builder = BlockCommitmentBuilder(expected_samples=item.sample_count, context=context.encode())
+                capture.append((context, builder))
+        except BlockCommitmentError as exc:
+            self._log_commitments_skipped(job, exc.code)
+            return None
+        return capture
+
+    def _finish_commitment_capture(
+        self, job: ClaimedJob, capture: CommitmentCapture | None
+    ) -> CapturedCommitments | None:
+        """All chunks' commitments, or None if any one failed: never a partial set."""
+        if capture is None:
+            return None
+        try:
+            return [(context, builder.finish()) for context, builder in capture]
+        except BlockCommitmentError as exc:
+            self._log_commitments_skipped(job, exc.code)
+            return None
+
+    def _store_commitments(
+        self, job: ClaimedJob, captured: CapturedCommitments, registered: list[tuple[int, int]], now_ms: int
+    ) -> bool:
+        """Inserts every chunk's commitments inside the caller's fenced registration transaction, all or none.
+
+        ``registered`` holds (chunk id, audio file id) per written chunk, in the same order as ``captured``. A
+        refusal (a context that does not name the chunk just inserted, or the guard trigger) rolls back only the
+        commitment rows, through a savepoint, and returns False, so the chunks are still registered unattested.
+        Other database errors propagate and roll back the whole registration.
+        """
+        self._conn.execute("SAVEPOINT chunk_block_commitments")
+        try:
+            if len(captured) != len(registered):
+                raise BlockCommitmentError("layout_mismatch", "commitments do not cover exactly the written chunks")
+            for (context, commitments), (chunk_id, audio_file_id) in zip(captured, registered, strict=True):
+                if context.lease_generation != job.lease_generation or context.recording_id != job.recording_id:
+                    raise BlockCommitmentError("layout_mismatch", "commitments belong to another claim")
+                insert_chunk_commitments(
+                    self._conn, chunk_id=chunk_id, audio_file_id=audio_file_id, context=context,
+                    commitments=commitments, now_ms=now_ms,
+                )
+        except (BlockCommitmentError, sqlite3.IntegrityError) as exc:
+            self._conn.execute("ROLLBACK TO chunk_block_commitments")
+            self._conn.execute("RELEASE chunk_block_commitments")
+            code = exc.code if isinstance(exc, BlockCommitmentError) else "refused_by_database"
+            self._log_commitments_skipped(job, code)
+            return False
+        self._conn.execute("RELEASE chunk_block_commitments")
+        return True
+
+    @staticmethod
+    def _log_commitments_skipped(job: ClaimedJob, code: str) -> None:
+        # A fixed code only: never a digest, context, path or audio value.
+        logger.warning(
+            "recording %s: WAV block commitments not recorded (%s); its new chunks stay unattested",
+            job.recording_id, code,
+        )
 
     # --- pass-1 checkpoint (agentch.analysis_checkpoint) -------------------------------------
 
@@ -679,13 +774,15 @@ class Worker:
 
     def _register_chunks(
         self, job: ClaimedJob, written: list[tuple[int, int, int, str, int]], duration_ms: int, speech_ms: int,
-        *, recheck_retention: bool = False,
+        *, recheck_retention: bool = False, commitments: CapturedCommitments | None = None,
     ) -> bool:
         """Registers written chunk files in one fenced transaction. False if another worker already had.
 
         With recheck_retention, expiry/purge is re-read inside the same owned transaction, so
         nothing is committed for a recording whose audio expired or was purged meanwhile
         (PermanentJobError, transaction rolled back).
+        With commitments (streaming path, capture enabled), they are stored in this same transaction after the
+        ownership update and the chunk rows, all or none (see _store_commitments).
         """
         recording_id = job.recording_id
         now_ms = self._now_ms()
@@ -709,17 +806,25 @@ class Worker:
                 "UPDATE recordings SET duration_ms = ?, speech_ms = ? WHERE id = ?",
                 (duration_ms, speech_ms, recording_id),
             )
+            registered: list[tuple[int, int]] = []  # (chunk id, audio file id) per written chunk
             for index, start_ms, end_ms, relative_path, size in written:
                 cursor = self._conn.execute(
                     """INSERT INTO audio_files (recording_id, kind, relative_path, byte_size, created_at_ms, expires_at_ms)
                        VALUES (?, 'chunk', ?, ?, ?, ?)""",
                     (recording_id, relative_path, size, now_ms, expires_at_ms),
                 )
-                self._conn.execute(
+                audio_file_id = cursor.lastrowid
+                cursor = self._conn.execute(
                     """INSERT INTO chunks (recording_id, chunk_index, start_ms, end_ms, audio_file_id, status)
                        VALUES (?, ?, ?, ?, ?, 'pending')""",
-                    (recording_id, index, start_ms, end_ms, cursor.lastrowid),
+                    (recording_id, index, start_ms, end_ms, audio_file_id),
                 )
+                registered.append((cursor.lastrowid, audio_file_id))
+            attested = commitments is not None and bool(written) and self._store_commitments(
+                job, commitments, registered, now_ms
+            )
+        if attested:  # logged only after the commit
+            logger.info("recording %s: WAV block commitments recorded for %d new chunks", recording_id, len(written))
         return True
 
     def _transcribe_chunk(self, job: ClaimedJob, chunk: ChunkRow) -> None:

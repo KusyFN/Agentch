@@ -279,8 +279,19 @@ def reserve_chunk_files(paths: Sequence[Path], files: Sequence[PlannedFile], *, 
 # --- pass 2 ---------------------------------------------------------------------------
 
 
+class PcmSink(Protocol):
+    """Receives, in order, exactly the PCM payload bytes a chunk writer hands to the file (no header).
+
+    Must not raise: it observes the write and may never abort it. Satisfied by
+    ``agentch.wav_block_commitments.BlockCommitmentBuilder``.
+    """
+
+    def update(self, pcm: bytes) -> None: ...
+
+
 class _ChunkFileWriter:
-    def __init__(self, path: Path, item: PlannedFile, sample_rate: int) -> None:
+    def __init__(self, path: Path, item: PlannedFile, sample_rate: int, sink: PcmSink | None = None) -> None:
+        self._sink = sink
         # No O_TRUNC: the file was reserved (possibly preallocated) at its exact final size.
         self._raw = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "wb")
         try:
@@ -295,8 +306,11 @@ class _ChunkFileWriter:
         self.written = 0
 
     def write(self, samples: np.ndarray) -> None:
-        self._wav.writeframes(samples.astype("<i2", copy=False).tobytes())
+        pcm = samples.astype("<i2", copy=False).tobytes()
+        self._wav.writeframes(pcm)
         self.written += len(samples)
+        if self._sink is not None:
+            self._sink.update(pcm)  # the same bytes object that was just written
 
     def close(self) -> None:
         try:
@@ -312,12 +326,17 @@ def write_planned_chunks(
     expected: StreamAnalysis,
     *,
     progress: Progress = _no_progress,
+    pcm_sinks: Sequence[PcmSink] | None = None,
 ) -> list[int]:
     """Pass 2: writes each planned sample range straight from the decoder into its WAV file.
 
     Returns the byte size of each file. Blocks are provisional until the stream
     finishes cleanly; on any exception the caller must delete the partial files.
+    ``pcm_sinks``, when given, holds one sink per planned file; each receives that file's payload bytes as they
+    are written. Without sinks the output is unchanged.
     """
+    if pcm_sinks is not None and len(pcm_sinks) != len(files):
+        raise ValueError("pcm_sinks must hold exactly one sink per planned file")
     sizes: list[int] = []
     index = 0
     writer: _ChunkFileWriter | None = None
@@ -339,7 +358,8 @@ def write_planned_chunks(
                     low, high = max(item.first_sample, start), min(item.last_sample, end)
                     if high > low:
                         if writer is None:
-                            writer = _ChunkFileWriter(paths[index], item, expected.sample_rate)
+                            sink = None if pcm_sinks is None else pcm_sinks[index]
+                            writer = _ChunkFileWriter(paths[index], item, expected.sample_rate, sink)
                         writer.write(block.samples[low - start : high - start])
                     if item.last_sample > end:
                         break

@@ -211,10 +211,32 @@ SCHEMA_18_TRIGGERS = (
 )
 
 
+SCHEMA_19_TRIGGERS = (
+    "chunk_block_commitments_guard", "chunk_block_commitments_no_update", "chunk_block_commitments_on_audio_delete",
+    "chunk_block_commitments_on_purge", "chunk_block_commitments_on_segment_erasure",
+    "chunk_block_commitments_on_transcript_erasure",
+)
+
+
+def drop_schema_19_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 19: no chunk block commitments or their triggers (several sit on
+    audio_files, recordings, transcript_erasures and segment_erasures). Fails loudly if schema 19 changes or the
+    fixture stored commitments (the capture is off by default)."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'chunk\\_block\\_commitments\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_19_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM chunk_block_commitments").fetchone()[0] == 0
+    conn.execute("DROP TABLE chunk_block_commitments")  # drops its index too
+
+
 def drop_schema_18_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 18: no voice reference intents or their triggers (several sit on
-    people, recording_speaker_people, segments, segment_revisions, recordings and audio_files). Fails loudly if
-    schema 18 changes or the fixture granted an intent."""
+    """Rewinds a current archive to before schema 18 (and therefore 19): no voice reference intents or their
+    triggers (several sit on people, recording_speaker_people, segments, segment_revisions, recordings and
+    audio_files). Fails loudly if schema 18 changes or the fixture granted an intent."""
+    drop_schema_19_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'voice\\_reference\\_intents\\_%' ESCAPE '\\'"
     ))
