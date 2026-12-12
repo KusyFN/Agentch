@@ -57,7 +57,9 @@ recheck is not seen by a caller that already holds the bytes.
 ## Not implemented
 
 - Consent provisioning, applying stops (tombstones, revocations, checkpoint advance), reconciliation and replay.
-  The tests write these rows with raw SQL as controlled fixtures.
+  The tests write these rows with raw SQL as controlled fixtures. The
+  [test-only revocation witness](voice-reference-revocation-witness.md) applies and replays one revocation that
+  way.
 - Erasure, sweeping, key management, key rotation and a real trusted checkpoint backend.
 - Secure deletion. SQLite may keep old pages, and Python cannot wipe the returned bytes.
 
