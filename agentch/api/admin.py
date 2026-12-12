@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from agentch import follow_up_ledger, queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
 from agentch import retranscription_preflight as retranscription_preflight_module
+from agentch import transcript_comparison
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -29,6 +30,8 @@ from agentch.api.deps import (
 )
 from agentch.api.read import date_window
 from agentch.api.views import (
+    TEXT_KIND_MACHINE,
+    citation_view,
     recording_clock_view,
     recording_time_view,
     recording_view,
@@ -38,6 +41,7 @@ from agentch.api.views import (
     speaker_row_view,
     speaker_view,
     task_view,
+    transcript_view,
 )
 from agentch.auth import Principal
 from agentch.config import Settings
@@ -843,6 +847,8 @@ def preview_segment_erasure(
         "already_erased": False,
         "preview_token": plan.preview_token,
         "would_erase": plan.counts(),
+        # Schema 14: admin comparison artifacts (alternate text and notes) deleted with the segment.
+        "comparison_artifacts": plan.comparisons,
         "kept": ["recording", "audio_files", "audio_retention_deadline", "chunks", "jobs", "usage_events",
                  "recording_clock_revisions", "other_segments", "speaker_slots_used_by_other_segments"],
     }
@@ -901,6 +907,123 @@ def retranscription_preflight(
             return retranscription_preflight_module.build(conn, store, recording_id, now_ms)
         except retranscription_preflight_module.RecordingNotFound:
             raise api_error(404, "recording_not_found", "No recording with this id.") from None
+
+
+class TranscriptComparisonCreate(BaseModel):
+    """Alternate text an admin obtained elsewhere, registered for side-by-side comparison only."""
+
+    model_config = ConfigDict(extra="forbid")
+    # Admin-chosen name of the alternate text's origin; free text, never interpreted.
+    label: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=4000)
+    note: str | None = Field(default=None, max_length=500)
+    # Required optimistic check: the segment's history_version the admin compared against (0 = never revised).
+    expected_revision_version: StrictInt = Field(ge=0)
+
+
+def _comparison_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """Side by side: the source (immutable citation, machine text, current text) and the candidate stay distinct."""
+    rid, sid = row["recording_id"], row["segment_id"]
+    segment = queries.get_segment(conn, rid, sid)
+    if segment is None:  # rows are deleted with their segment; never shown without one
+        raise api_error(404, "comparison_not_found", "No transcript comparison with this id.")
+    current_version = segment["revision_version"] or 0
+    basis = row["source_revision_version"]
+    stale = current_version != basis
+    return {
+        "kind": transcript_comparison.KIND,
+        "comparison_id": row["comparison_id"],
+        "recording_id": rid,
+        "segment_id": sid,
+        "source": {
+            "citation": citation_view(rid, sid, segment["start_ms"], segment["end_ms"]),
+            "original": {"kind": TEXT_KIND_MACHINE, "text": segment["original_text"]},
+            "current": {**transcript_view(segment), "text": segment["text"]},
+        },
+        "candidate": {
+            "kind": transcript_comparison.CANDIDATE_KIND,
+            "label": row["label"],
+            "text": row["text"],
+            "note": row["note"],
+            "registered_at": iso_from_ms(row["created_at_ms"]),
+            "source_revision_version": basis,
+            "source_revision_ref": revision_ref(rid, sid, basis) if basis else None,
+            "adopted": False,
+        },
+        "stale": stale,
+        "stale_reason": "source_revised" if stale else None,
+        "current_revision_version": current_version,
+        "notice": transcript_comparison.NOTICE,
+    }
+
+
+@router.post("/recordings/{recording_id}/segments/{segment_id}/comparisons")
+def register_transcript_comparison(
+    body: TranscriptComparisonCreate,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Stores admin-supplied alternate text next to one segment (see agentch.transcript_comparison).
+
+    Not a re-transcription and never adopted: the segment, its corrections, tasks and search are unchanged.
+    One comparison per segment history version; an identical replay returns it with changed: false.
+    """
+    label, text = clean_text(body.label), clean_text(body.text)
+    if not label or not text:
+        raise api_error(422, "invalid_text", "label and text must contain visible characters")
+    note = (clean_text(body.note) or None) if body.note else None
+    try:
+        with transaction(conn):
+            outcome = transcript_comparison.register(
+                conn, recording_id, segment_id, label=label, text=text, note=note,
+                expected_revision_version=body.expected_revision_version, now_ms=to_ms(clock()),
+                token_id=principal.token_id,
+            )
+            view = _comparison_view(conn, outcome.row)
+    except transcript_comparison.ComparisonError as exc:
+        raise api_error(exc.status, exc.code, exc.message) from None
+    return {**view, "changed": outcome.changed}
+
+
+@router.get("/recordings/{recording_id}/segments/{segment_id}/comparisons")
+def list_transcript_comparisons(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    cursor: str | None = Query(default=None, max_length=18, pattern=r"^[0-9]{1,18}$"),
+    limit: int = Query(default=10, ge=1, le=transcript_comparison.MAX_PAGE),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Read-only, bounded, oldest first."""
+    with read_snapshot(conn):
+        try:
+            rows = transcript_comparison.list_for_segment(
+                conn, recording_id, segment_id, after_id=int(cursor) if cursor else None, limit=limit + 1
+            )
+        except transcript_comparison.ComparisonError as exc:
+            raise api_error(exc.status, exc.code, exc.message) from None
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return {
+            "recording_id": recording_id,
+            "segment_id": segment_id,
+            "comparisons": [_comparison_view(conn, r) for r in rows],
+            "next_cursor": str(rows[-1]["id"]) if has_more else None,
+        }
+
+
+@router.get("/transcript-comparisons/{comparison_id}")
+def get_transcript_comparison(
+    comparison_id: str = Path(pattern=r"^tcm_[0-9a-f]{32}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    with read_snapshot(conn):
+        row = transcript_comparison.get(conn, comparison_id)
+        if row is None:
+            raise api_error(404, "comparison_not_found", "No transcript comparison with this id.")
+        return _comparison_view(conn, row)
 
 
 @router.get("/jobs")

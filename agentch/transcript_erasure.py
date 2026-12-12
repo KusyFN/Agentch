@@ -26,7 +26,8 @@ and failed recordings are refused (failed jobs can be retried and could republis
 
 Deleted per recording: task_due_revalidations and task_cancellation_events (incl. private cancel
 /restore reasons; schema 12, counted with their tasks) and follow_up_ledger entries (schema 13, ids and
-keys only, counted with their tasks) of its tasks, task_candidates (incl. review and
+keys only, counted with their tasks) of its tasks, transcript_comparisons (schema 14; admin-entered
+alternate text and notes, in the fingerprint but not in the reported counts), task_candidates (incl. review and
 completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
 and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
 their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
@@ -96,6 +97,10 @@ _FINGERPRINT_QUERIES = (
     ("follow_up_ledger", """SELECT f.id, f.task_id, f.evidence_key, f.suppression_reason FROM follow_up_ledger AS f
                             WHERE f.recording_id = ?1 OR f.task_id IN
                                 (SELECT id FROM task_candidates WHERE recording_id = ?1) ORDER BY f.id"""),
+    # Schema 14: admin comparison artifacts (ids/versions only) of this recording's segments.
+    ("transcript_comparisons", """SELECT c.id, c.segment_id, c.source_revision_version FROM transcript_comparisons AS c
+                                  WHERE c.recording_id = ?1 OR c.segment_id IN
+                                      (SELECT id FROM segments WHERE recording_id = ?1) ORDER BY c.id"""),
 )
 
 
@@ -122,6 +127,9 @@ _CROSS_LINK_QUERIES = (
     """SELECT 1 FROM follow_up_ledger AS f JOIN task_candidates AS t ON t.id = f.task_id
        WHERE (f.recording_id = ?1 OR t.recording_id = ?1)
              AND (f.recording_id IS NOT t.recording_id OR f.segment_id IS NOT t.segment_id) LIMIT 1""",
+    # Schema 14: a comparison whose copied recording differs from its segment's (the guard prevents it).
+    """SELECT 1 FROM transcript_comparisons AS c JOIN segments AS s ON s.id = c.segment_id
+       WHERE (c.recording_id = ?1 OR s.recording_id = ?1) AND c.recording_id IS NOT s.recording_id LIMIT 1""",
 )
 
 
@@ -233,6 +241,12 @@ def confirm(
         (recording_id,),
     )
     conn.execute("DELETE FROM task_candidates WHERE recording_id = ?", (recording_id,))
+    # Schema 14: admin comparison text and notes go with their segments (explicit; CASCADE is a backstop).
+    conn.execute(
+        """DELETE FROM transcript_comparisons WHERE recording_id = ?1 OR segment_id IN
+               (SELECT id FROM segments WHERE recording_id = ?1)""",
+        (recording_id,),
+    )
     conn.execute("DELETE FROM segment_revisions WHERE recording_id = ?", (recording_id,))
     # Rows of another recording that point at these segments were refused by build_plan, so a
     # remaining foreign key reference here fails the statement and rolls everything back.
