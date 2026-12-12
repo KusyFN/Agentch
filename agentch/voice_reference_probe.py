@@ -1,0 +1,329 @@
+"""Library-only probe: can the span of one active voice reference intent be embedded right now? (Issue #66)
+
+Nothing in the worker, API, MCP server, CLI or scheduler calls this module, and it adds no setting, migration,
+download or persistence. A caller (today: tests only) passes an open database connection, the settings, the exact
+``intent_id`` of an intent granted under :mod:`agentch.voice_reference_intents`, an
+:class:`~agentch.voice_embedding.EmbeddingBackend` and a clock. The answer is a :class:`ProbeResult` that holds only
+``succeeded`` and one fixed ``code``. The vector, the PCM samples, paths, ids and timings are never returned,
+stored, logged or put into an error, and nothing is written to the database or the filesystem.
+
+Order of steps (each failure ends the probe with its code):
+
+1. ``AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED`` must be on. With the setting off (including an intent granted
+   while it was on), nothing is read: no database row, no file and no backend call.
+2. In one read snapshot (no write lock), the intent is read by its exact id and must pass
+   :func:`agentch.voice_reference_intents.fresh_check` at the current clock (active, unexpired, request still
+   eligible, bound facts unchanged). The bound chunk row and its ``audio_files`` row must belong to the same
+   recording, be the chunk and file the intent names, be retained with the intent's deadline, and contain the
+   span. The stored ``relative_path`` must be exactly one of the two layouts the worker writes for that recording
+   and chunk index (see :func:`is_canonical_chunk_path`); anything else is refused. The original upload is
+   never opened.
+3. The stored ``byte_size`` must equal the documented chunk size: ``WAV_HEADER_BYTES + 2 * samples``, where the
+   chunk holds samples ``[start_ms * 16, end_ms * 16)`` of the original timeline (``write_wav_slice`` and
+   ``write_planned_chunks`` both floor ``ms * rate // 1000``, which is exact at 16 kHz).
+4. Outside the snapshot, the file is opened by walking from the audio root one component at a time with
+   directory descriptors and ``O_NOFOLLOW`` (no ``Path.resolve`` followed by a reopen, so a symlinked component
+   cannot redirect the read). The opened descriptor must be a regular file with one link whose size equals the stored size.
+   The span is read through that same descriptor, and the WAV header must declare exactly the chunk's sample
+   count. The span offset inside the chunk is ``intent start_ms - chunk start_ms``, an exact integer; nothing is
+   clamped and the whole recording is never decoded.
+5. The backend runs with no database transaction open.
+6. Afterwards the same descriptor and a fresh walk of the path must show the same file (device, inode, size,
+   mtime, ctime, mode, link count); a replaced, removed or modified file is ``source_changed``. Then, with a new
+   reading of the clock, step 2 runs again in a new snapshot and must produce exactly the same binding;
+   a revoke, an automatic end, the audio deadline passing, or any change of the intent, chunk or file row is
+   ``authorization_changed``. In every such case the computed vector is discarded.
+
+Limitations: the probe asserts ``SpanQuality(speech_ms=span length, overlap=False, noisy=False)`` from the grant
+itself (the admin confirmed a single speaker for the whole span, and the preflight excluded overlapping segments).
+No noise detector exists; the extractor's silence guard still applies.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import stat
+from dataclasses import dataclass
+from typing import Any
+
+from agentch import voice_reference_intents as intents
+from agentch.audio import ms_to_sample
+from agentch.config import Settings
+from agentch.db import read_snapshot
+from agentch.storage import AudioStore
+from agentch.streaming_chunks import BYTES_PER_SAMPLE, WAV_HEADER_BYTES
+from agentch.timeutil import Clock, to_ms
+from agentch.voice_embedding import EmbeddingBackend, VoiceEmbeddingError, embed_wav_span, require_backend_spec
+from agentch.voice_match_preview import SpanQuality
+from agentch.wav_span import SAMPLE_RATE, WavSpanError, read_wav_span_from_descriptor
+
+SUCCEEDED = "succeeded"
+# Fixed, non-identifying outcome codes, in the order the steps above can produce them.
+FAILURE_CODES = (
+    "feature_disabled",        # the setting is off; nothing was read
+    "invalid_backend",         # the backend exposes no valid ExtractorSpec; nothing was read
+    "intent_not_found",        # no intent with this exact id
+    "intent_not_usable",       # ended, expired, no longer eligible, or its bound facts changed
+    "source_not_canonical",    # the chunk or file row is not the exact retained chunk of this intent
+    "source_size_mismatch",    # stored or on-disk size differs from the documented chunk size
+    "source_unavailable",      # missing, linked, not a regular file, or unreadable
+    "source_layout_mismatch",  # the WAV is not the canonical layout or not the chunk's sample count
+    "extraction_refused",      # silence, a backend failure or an invalid vector
+    "source_changed",          # the file was replaced, removed or modified during the probe
+    "authorization_changed",   # the intent or its source rows changed, ended or expired during the probe
+)
+
+_REQUIRED_OPEN_FLAGS = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
+# Exact integer timeline mapping needs a whole number of samples per millisecond (16 at 16 kHz).
+if SAMPLE_RATE % 1000:
+    raise RuntimeError("voice reference probe needs a sample rate that is a whole number of samples per ms")
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Only whether the probe succeeded and why not. Never a vector, samples, path, id or timing."""
+
+    succeeded: bool
+    code: str
+
+
+class _Refused(Exception):
+    """Internal: ends the probe with one fixed code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class _Binding:
+    """Everything the probe read in one snapshot; compared whole before and after the extraction."""
+
+    intent: tuple[tuple[str, Any], ...]
+    source: tuple[tuple[str, Any], ...]
+    path_parts: tuple[str, ...]
+    byte_size: int
+    chunk_samples: int
+    local_start_ms: int  # span offsets on the chunk file's own timeline
+    local_end_ms: int
+
+
+@dataclass(frozen=True)
+class _FileIdentity:
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    mode: int
+    links: int
+
+    @classmethod
+    def of(cls, info: os.stat_result) -> _FileIdentity:
+        return cls(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode,
+                   info.st_nlink)
+
+
+def probe_reference_extraction(
+    conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend, *, clock: Clock,
+) -> ProbeResult:
+    """Runs the steps in the module docstring. Read-only; must not be called inside a transaction.
+
+    ``clock`` is read once before and once after the extraction, so an intent that expires while the backend
+    runs is refused. Returns a ProbeResult for every refusal; only database errors and BaseException (for
+    example KeyboardInterrupt) propagate.
+    """
+    try:
+        _probe(conn, settings, intent_id, backend, clock)
+    except _Refused as refused:
+        return ProbeResult(succeeded=False, code=refused.code)
+    return ProbeResult(succeeded=True, code=SUCCEEDED)
+
+
+def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend,
+           clock: Clock) -> None:
+    if settings.voice_reference_intents_enabled is not True:
+        raise _Refused("feature_disabled")
+    try:
+        require_backend_spec(backend)
+    except VoiceEmbeddingError:
+        raise _Refused("invalid_backend") from None
+    if not isinstance(intent_id, str) or not re.fullmatch(intents.INTENT_ID_PATTERN, intent_id):
+        raise _Refused("intent_not_found")
+    if any(not hasattr(os, flag) for flag in _REQUIRED_OPEN_FLAGS) or os.open not in os.supports_dir_fd:
+        raise _Refused("source_unavailable")  # this platform cannot open beneath a directory without links
+
+    with read_snapshot(conn):
+        binding = _load_binding(conn, intent_id, now_ms=to_ms(clock()))
+    root = settings.audio_dir
+    fd = _open_beneath(root, binding.path_parts)
+    try:
+        opened = _FileIdentity.of(os.fstat(fd))
+        if not stat.S_ISREG(opened.mode) or opened.links != 1:
+            raise _Refused("source_unavailable")
+        if opened.size != binding.byte_size:
+            raise _Refused("source_size_mismatch")
+        try:
+            pcm = read_wav_span_from_descriptor(fd, binding.local_start_ms, binding.local_end_ms)
+        except WavSpanError:
+            raise _Refused("source_layout_mismatch") from None
+        if pcm.source_samples != binding.chunk_samples:
+            raise _Refused("source_layout_mismatch")
+
+        span_ms = binding.local_end_ms - binding.local_start_ms
+        quality = SpanQuality(speech_ms=span_ms, overlap=False, noisy=False)  # see "Limitations" above
+        try:
+            embedding = embed_wav_span(pcm, binding.local_start_ms, binding.local_end_ms, quality, backend)
+        except VoiceEmbeddingError:
+            raise _Refused("extraction_refused") from None
+        finally:
+            del pcm
+        del embedding  # only "could it be computed" leaves this function
+
+        _require_same_file(fd, root, binding.path_parts, opened)
+    finally:
+        os.close(fd)
+
+    try:
+        with read_snapshot(conn):
+            after = _load_binding(conn, intent_id, now_ms=to_ms(clock()))
+    except _Refused:
+        raise _Refused("authorization_changed") from None
+    if after != binding:
+        raise _Refused("authorization_changed")
+
+
+# --- database binding ------------------------------------------------------------------------------------------
+
+
+def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _Binding:
+    """Reads and checks the intent and its chunk source. Run inside one read snapshot."""
+    row = intents.get(conn, intent_id)
+    if row is None:
+        raise _Refused("intent_not_found")
+    if not intents.fresh_check(conn, row, now_ms=now_ms)["usable"]:
+        raise _Refused("intent_not_usable")
+    recording_id = row["recording_id"]
+    source = conn.execute(
+        """SELECT c.id AS chunk_id, c.recording_id AS chunk_recording_id, c.chunk_index, c.start_ms, c.end_ms,
+                  c.audio_file_id, f.id AS file_id, f.recording_id AS file_recording_id, f.kind, f.relative_path,
+                  f.byte_size, f.expires_at_ms, f.deleted_at_ms, j.lease_generation
+           FROM chunks AS c JOIN audio_files AS f ON f.id = c.audio_file_id
+                LEFT JOIN jobs AS j ON j.recording_id = c.recording_id
+           WHERE c.id = ?""",
+        (row["chunk_id"],),
+    ).fetchone()
+    if (
+        source is None
+        or source["chunk_recording_id"] != recording_id
+        or source["file_recording_id"] != recording_id
+        or source["file_id"] != row["chunk_audio_file_id"]
+        or source["kind"] != "chunk"
+        or source["deleted_at_ms"] is not None
+        or source["expires_at_ms"] != row["audio_expires_at_ms"]
+        or source["lease_generation"] is None
+    ):
+        raise _Refused("source_not_canonical")
+
+    span_start_ms = row["start_cs"] * intents.MS_PER_CS
+    span_end_ms = row["end_cs"] * intents.MS_PER_CS
+    if not source["start_ms"] <= span_start_ms < span_end_ms <= source["end_ms"]:
+        raise _Refused("source_not_canonical")  # never clamped into the chunk
+    relative_path = source["relative_path"]
+    if not is_canonical_chunk_path(relative_path, recording_id, source["chunk_index"], source["lease_generation"]):
+        raise _Refused("source_not_canonical")
+
+    chunk_samples = ms_to_sample(source["end_ms"], SAMPLE_RATE) - ms_to_sample(source["start_ms"], SAMPLE_RATE)
+    if source["byte_size"] != WAV_HEADER_BYTES + BYTES_PER_SAMPLE * chunk_samples:
+        raise _Refused("source_size_mismatch")
+    return _Binding(
+        intent=tuple(sorted(dict(row).items())),
+        source=tuple(sorted(dict(source).items())),
+        path_parts=tuple(relative_path.split("/")),
+        byte_size=source["byte_size"],
+        chunk_samples=chunk_samples,
+        local_start_ms=span_start_ms - source["start_ms"],
+        local_end_ms=span_end_ms - source["start_ms"],
+    )
+
+
+_RECORDING_ID = re.compile(r"rec_[0-9a-f]{32}")
+_GENERATION_DIGITS = re.compile(r"0|[1-9][0-9]{0,18}")
+
+
+def is_canonical_chunk_path(relative_path: str, recording_id: str, chunk_index: int, lease_generation: int) -> bool:
+    """True only if ``relative_path`` is one of the two layouts the worker writes for this recording's chunk.
+
+    * in-memory worker: ``chunks/<recording_id>/<index:04d>.wav`` (AudioStore.chunk_relpath);
+    * streaming worker: ``chunks/<recording_id>/generation-<n>/<index:04d>.wav``
+      (AudioStore.generation_chunk_relpath), where ``n`` has no leading zeros and does not exceed the job's
+      ``lease_generation``, the last generation any worker could have claimed.
+
+    Any other path, including one that names another recording or chunk index, is False.
+    """
+    if not _RECORDING_ID.fullmatch(recording_id) or chunk_index < 0 or lease_generation < 0:
+        return False
+    if relative_path == AudioStore.chunk_relpath(recording_id, chunk_index):
+        return True
+    prefix = f"chunks/{recording_id}/generation-"
+    suffix = f"/{chunk_index:04d}.wav"
+    if not (relative_path.startswith(prefix) and relative_path.endswith(suffix)):
+        return False
+    digits = relative_path[len(prefix):len(relative_path) - len(suffix)]
+    if not _GENERATION_DIGITS.fullmatch(digits) or int(digits) > lease_generation:
+        return False
+    return relative_path == AudioStore.generation_chunk_relpath(recording_id, int(digits), chunk_index)
+
+
+# --- filesystem ------------------------------------------------------------------------------------------------
+
+
+def _open_beneath(root: os.PathLike[str] | str, parts: tuple[str, ...]) -> int:
+    """Opens ``root/parts...`` read-only, one component at a time, never following a link below ``root``.
+
+    The audio root itself may be a link the operator placed (as in AudioStore). Each directory component is
+    opened with O_DIRECTORY | O_NOFOLLOW relative to the previous descriptor, and the file with O_NOFOLLOW |
+    O_NONBLOCK (a FIFO cannot block the probe). Returns the file descriptor; the caller closes it.
+    """
+    if len(parts) < 2 or any(part in ("", ".", "..") or "\\" in part or "\x00" in part for part in parts):
+        raise _Refused("source_not_canonical")
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        raise _Refused("source_unavailable") from None
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                raise _Refused("source_unavailable") from None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except OSError:
+            raise _Refused("source_unavailable") from None
+    finally:
+        os.close(dir_fd)
+
+
+def _require_same_file(fd: int, root: os.PathLike[str] | str, parts: tuple[str, ...], opened: _FileIdentity) -> None:
+    """The held descriptor is unchanged, and the path still names that same file."""
+    try:
+        if _FileIdentity.of(os.fstat(fd)) != opened:
+            raise _Refused("source_changed")
+    except OSError:
+        raise _Refused("source_changed") from None
+    try:
+        again = _open_beneath(root, parts)
+    except _Refused:
+        raise _Refused("source_changed") from None
+    try:
+        if _FileIdentity.of(os.fstat(again)) != opened:
+            raise _Refused("source_changed")
+    except OSError:
+        raise _Refused("source_changed") from None
+    finally:
+        os.close(again)

@@ -13,8 +13,9 @@ seeks to the span and reads exactly that many bytes, so memory is bounded by the
 (at most :data:`MAX_SPAN_MS`), not by the file length. A short read (file shrank after the
 preflight) is refused.
 
-The file is opened with ``O_NOFOLLOW`` and must be a regular file. Paths and file contents never appear
-in error messages.
+The file is opened with ``O_NOFOLLOW`` and must be a regular file. :func:`read_wav_span_from_descriptor`
+applies the same rules to a descriptor that the caller opened and keeps open. Paths and file contents
+never appear in error messages.
 """
 
 from __future__ import annotations
@@ -135,6 +136,17 @@ def _parse_header(file: BinaryIO, file_size: int) -> _DataChunk:
     raise WavSpanError("WAV has too many chunks before its data chunk")
 
 
+def _span_samples(start_ms: object, end_ms: object) -> tuple[int, int]:
+    """Validates a ``[start_ms, end_ms)`` request and returns its floored sample range."""
+    start_ms = _require_ms("start_ms", start_ms)
+    end_ms = _require_ms("end_ms", end_ms)
+    if end_ms <= start_ms:
+        raise WavSpanError("end_ms must be greater than start_ms")
+    if end_ms - start_ms > MAX_SPAN_MS:
+        raise WavSpanError(f"span is longer than {MAX_SPAN_MS} ms; it is refused, not trimmed")
+    return ms_to_sample(start_ms, SAMPLE_RATE), ms_to_sample(end_ms, SAMPLE_RATE)
+
+
 def read_wav_span(path: Path, start_ms: int, end_ms: int) -> WavSpan:
     """Reads only the samples of ``[start_ms, end_ms)`` from a canonical 16 kHz mono int16 WAV.
 
@@ -144,30 +156,44 @@ def read_wav_span(path: Path, start_ms: int, end_ms: int) -> WavSpan:
     """
     if not isinstance(path, Path) or not path.is_absolute():
         raise WavSpanError("source path must be an absolute pathlib.Path")
-    start_ms = _require_ms("start_ms", start_ms)
-    end_ms = _require_ms("end_ms", end_ms)
-    if end_ms <= start_ms:
-        raise WavSpanError("end_ms must be greater than start_ms")
-    if end_ms - start_ms > MAX_SPAN_MS:
-        raise WavSpanError(f"span is longer than {MAX_SPAN_MS} ms; it is refused, not trimmed")
-    start_sample = ms_to_sample(start_ms, SAMPLE_RATE)
-    end_sample = ms_to_sample(end_ms, SAMPLE_RATE)
-
+    start_sample, end_sample = _span_samples(start_ms, end_ms)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
         raise WavSpanError("source WAV could not be opened (missing, symlink or unreadable)") from None
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise WavSpanError("source WAV is not a regular file")
-    except BaseException:
+        return _read_open_span(fd, start_sample, end_sample)
+    finally:
         os.close(fd)
-        raise
+
+
+def read_wav_span_from_descriptor(fd: int, start_ms: int, end_ms: int) -> WavSpan:
+    """Like :func:`read_wav_span`, but reads through a descriptor that the caller opened and still owns.
+
+    For callers that must bind the read to one exact opened file (for example a file opened relative to a
+    directory descriptor with ``O_NOFOLLOW``) and compare its identity again afterwards; reopening a path
+    could name a different file. ``start_ms``/``end_ms`` are offsets on that file's own timeline. The
+    descriptor is not closed, and its file offset changes. Raises :class:`WavSpanError`.
+    """
+    if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
+        raise WavSpanError("source descriptor must be a non-negative integer")
+    start_sample, end_sample = _span_samples(start_ms, end_ms)
+    return _read_open_span(fd, start_sample, end_sample)
+
+
+def _read_open_span(fd: int, start_sample: int, end_sample: int) -> WavSpan:
+    """Reads the span through ``fd`` without closing it. ``fd`` must name a regular file."""
+    try:
+        info = os.fstat(fd)
+    except OSError as exc:
+        raise WavSpanError(f"source WAV could not be inspected ({type(exc).__name__})") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise WavSpanError("source WAV is not a regular file")
     # Buffered reads loop until `want` bytes or EOF, so a short read really means the file is shorter.
-    with os.fdopen(fd, "rb") as file:
+    with os.fdopen(fd, "rb", closefd=False) as file:
         try:
+            file.seek(0)  # a caller-owned descriptor may have been read before
             data = _parse_header(file, info.st_size)
             if end_sample > data.samples:
                 raise WavSpanError("span ends after the end of the recording")

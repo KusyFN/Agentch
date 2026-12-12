@@ -1,7 +1,8 @@
 """Bounded, CPU-local speaker embedding of one explicitly selected short span (Issue #66, not wired in).
 
 Nothing in the worker, API, MCP server, database, CLI, scheduler or diarizer calls this module. It adds
-no setting, default, download, persistence or enrollment. A caller (today: tests only) passes
+no setting, default, download, persistence or enrollment. A caller (today: tests, and the library-only
+:mod:`agentch.voice_reference_probe` through :func:`embed_wav_span`) passes
 
 * an absolute path to a trusted, canonical 16 kHz mono int16 WAV (see :mod:`agentch.wav_span`),
 * the source span ``[start_ms, end_ms)``, which must be 3-15 s long,
@@ -64,7 +65,8 @@ from agentch.voice_match_preview import (
     QueryVoice,
     SpanQuality,
 )
-from agentch.wav_span import MAX_SPAN_MS, SAMPLE_RATE, WavSpanError, read_wav_span
+from agentch.audio import ms_to_sample
+from agentch.wav_span import MAX_SPAN_MS, SAMPLE_RATE, WavSpan, WavSpanError, read_wav_span
 
 MIN_SPAN_MS = MIN_SPEECH_MS  # 3 s: the preview never scores shorter spans either
 FRAME_MS = 20
@@ -174,20 +176,8 @@ def _check_vector(raw: object, dimension: int) -> np.ndarray:
     return vector
 
 
-def extract_span_embedding(
-    source: Path, start_ms: int, end_ms: int, span: SpanQuality, backend: EmbeddingBackend
-) -> SpanEmbedding:
-    """Embeds exactly ``[start_ms, end_ms)`` of ``source``; reads only that slice of the file.
-
-    Raises :class:`VoiceEmbeddingError` for a refused span, file, signal or embedding. Has no side
-    effects besides reading the file.
-    """
-    if isinstance(start_ms, bool) or isinstance(end_ms, bool) or not isinstance(start_ms, int) or not isinstance(end_ms, int):
-        raise VoiceEmbeddingError("start_ms and end_ms must be integers")
-    span_ms = end_ms - start_ms
-    if not MIN_SPAN_MS <= span_ms <= MAX_SPAN_MS:
-        raise VoiceEmbeddingError(f"span must be between {MIN_SPAN_MS} and {MAX_SPAN_MS} ms long")
-    span = _check_span_quality(span, span_ms)
+def require_backend_spec(backend: object) -> ExtractorSpec:
+    """Returns the backend's ExtractorSpec, or raises :class:`VoiceEmbeddingError` if it is not valid."""
     spec = getattr(backend, "spec", None)
     if (
         not isinstance(spec, ExtractorSpec)
@@ -196,12 +186,61 @@ def extract_span_embedding(
         or not MIN_DIMENSION <= spec.dimension <= MAX_DIMENSION
     ):
         raise VoiceEmbeddingError("backend must expose a valid ExtractorSpec")
+    return spec
 
+
+def _check_request(start_ms: object, end_ms: object, span: object, backend: object) -> tuple[SpanQuality, ExtractorSpec]:
+    if isinstance(start_ms, bool) or isinstance(end_ms, bool) or not isinstance(start_ms, int) or not isinstance(end_ms, int):
+        raise VoiceEmbeddingError("start_ms and end_ms must be integers")
+    span_ms = end_ms - start_ms
+    if not MIN_SPAN_MS <= span_ms <= MAX_SPAN_MS:
+        raise VoiceEmbeddingError(f"span must be between {MIN_SPAN_MS} and {MAX_SPAN_MS} ms long")
+    return _check_span_quality(span, span_ms), require_backend_spec(backend)
+
+
+def extract_span_embedding(
+    source: Path, start_ms: int, end_ms: int, span: SpanQuality, backend: EmbeddingBackend
+) -> SpanEmbedding:
+    """Embeds exactly ``[start_ms, end_ms)`` of ``source``; reads only that slice of the file.
+
+    Raises :class:`VoiceEmbeddingError` for a refused span, file, signal or embedding. Has no side
+    effects besides reading the file.
+    """
+    span, spec = _check_request(start_ms, end_ms, span, backend)
     try:
         pcm = read_wav_span(source, start_ms, end_ms)
     except WavSpanError as exc:
         # WavSpanError messages are path-free by contract.
         raise VoiceEmbeddingError(f"span audio refused: {exc}") from None
+    return _embed_checked(pcm, start_ms, end_ms, spec, span, backend)
+
+
+def embed_wav_span(pcm: WavSpan, start_ms: int, end_ms: int, span: SpanQuality, backend: EmbeddingBackend) -> SpanEmbedding:
+    """Embeds a span the caller has already read (for example with
+    :func:`agentch.wav_span.read_wav_span_from_descriptor`) under the same rules as
+    :func:`extract_span_embedding`.
+
+    ``start_ms``/``end_ms`` must be the offsets ``pcm`` was read with, so the length checks and the
+    returned value describe exactly those samples. Raises :class:`VoiceEmbeddingError`.
+    """
+    span, spec = _check_request(start_ms, end_ms, span, backend)
+    if not isinstance(pcm, WavSpan):
+        raise VoiceEmbeddingError("pcm must be a WavSpan")
+    if (pcm.start_sample, pcm.end_sample) != (ms_to_sample(start_ms, SAMPLE_RATE), ms_to_sample(end_ms, SAMPLE_RATE)):
+        raise VoiceEmbeddingError("pcm was not read with these span offsets")
+    if (
+        not isinstance(pcm.samples, np.ndarray)
+        or pcm.samples.dtype != np.dtype(np.int16)
+        or pcm.samples.shape != (pcm.end_sample - pcm.start_sample,)
+    ):
+        raise VoiceEmbeddingError("pcm must contain exactly the declared 16-bit samples")
+    return _embed_checked(pcm, start_ms, end_ms, spec, span, backend)
+
+
+def _embed_checked(
+    pcm: WavSpan, start_ms: int, end_ms: int, spec: ExtractorSpec, span: SpanQuality, backend: EmbeddingBackend
+) -> SpanEmbedding:
+    """Signal guard, backend call and vector validation for a span whose request was already checked."""
     waveform = _check_signal(pcm.samples)
     del pcm
     try:

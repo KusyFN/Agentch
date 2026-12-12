@@ -6,8 +6,12 @@ Two modules compute one speaker embedding for one explicitly selected short span
 * `agentch/voice_embedding.py`: `extract_span_embedding(...)` checks the span, calls an embedding backend
   and validates the vector. `build_sherpa_embedding_backend(...)` loads a local sherpa-onnx model.
 
-**Nothing calls these modules yet.** The worker, API, MCP server, database, CLI, scheduler and diarizer do not
-use them. They add no setting, default, download, persistence or enrollment, and the default and Docker
+`read_wav_span_from_descriptor(fd, ...)` and `embed_wav_span(...)` apply the same rules to a descriptor the
+caller opened and to an already read span. The library-only probe in
+[voice-reference-probe.md](voice-reference-probe.md) uses them.
+
+**Nothing in the service calls these modules yet.** The worker, API, MCP server, database, CLI, scheduler and
+diarizer do not use them. They add no setting, default, download, persistence or enrollment, and the default and Docker
 behavior are unchanged. Tests use only generated tones and a fake `sherpa_onnx` module
 (`tests/test_voice_embedding.py`).
 
