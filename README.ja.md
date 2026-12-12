@@ -39,6 +39,8 @@ AGENTCH_INGEST_TOKEN=... agentch ingest ./synthetic.wav --recorded-at 2026-12-01
 curl -H "Authorization: Bearer $READ_TOKEN" 'http://127.0.0.1:8080/v1/search?q=見積書'
 ```
 
+Audayのネイティブ非同期モードは任意機能で、既定では無効です。`X-Auday-Async: 1` 付きの長いPCM WAVアップロードに202の受領票を返し、状態のポーリングとトークン保護された結果取得を提供します。上限は128MiBまたは1時間のどちらか先に達した方です（16kHzモノラルでは1時間が先）。このモードではFLACに対応していません。API専用にマウントする、サーバー側で生成した別の結果トークン用鍵が必要です：`docker compose -f docker-compose.yml -f docker-compose.auday-async.yml up -d`。ヘッダーなしの短いクリップの同期動作は変わりません。詳しくは[docs/auday-async.md](docs/auday-async.md)を参照してください。実機での再試行・再起動時の動作は未検証です。
+
 Audayの一括エクスポートZIP（1時間につき1個のM4A）を手動で取り込む場合は、`AGENTCH_INGEST_TOKEN=... agentch import-auday export.zip` を使います。信頼できる時刻の対応表を `--timestamps` で渡さない限り、録音時刻は不明のままです。詳しくは[運用ガイド](docs/operations.md#auday-batch-export-import-fallback)を参照してください。この方法は、無人での取り込みや実機の互換性を確認したものではありません。
 
 ワーカーを動かすには、`PATH` にffmpegが必要です。Dockerイメージには含まれています。

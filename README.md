@@ -39,6 +39,8 @@ AGENTCH_INGEST_TOKEN=... agentch ingest ./synthetic.wav --recorded-at 2026-12-01
 curl -H "Authorization: Bearer $READ_TOKEN" 'http://127.0.0.1:8080/v1/search?q=見積書'
 ```
 
+Optional native Auday async (disabled by default): long PCM WAV uploads with `X-Auday-Async: 1` get a 202 receipt, then status polling and a token-protected result. Limit 128 MiB or 1 h, whichever comes first (16 kHz mono: the 1 h limit); FLAC is not supported in this mode. It needs a separate server-generated result-token key mounted only into the API: `docker compose -f docker-compose.yml -f docker-compose.auday-async.yml up -d`. Headerless short-clip sync behavior is unchanged. See [docs/auday-async.md](docs/auday-async.md); real-device retry/restart behavior is not yet verified.
+
 Fallback for an Auday batch-export ZIP (one M4A per hour): `AGENTCH_INGEST_TOKEN=... agentch import-auday export.zip`. Recording times stay unknown unless you pass an authoritative `--timestamps` mapping; see [docs/operations.md](docs/operations.md#auday-batch-export-import-fallback). It is not proof of unattended or physical-device compatibility.
 
 ffmpeg must be on `PATH` for the worker (the Docker image includes it).

@@ -1,0 +1,39 @@
+# Opt-in overlay: native Auday asynchronous mode (see docs/auday-async.md).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.auday-async.yml up -d
+#
+# Not used by the normal `docker compose up`; without this overlay async stays disabled.
+# It does not change the auth model, the provider, or any other default.
+#
+# Prerequisite (no secret ships with the repository): generate a separate server-side
+# result-token HMAC key on the host, outside the repository, readable only by you:
+#
+#   umask 077 && python3 -c "import secrets; print(secrets.token_hex(32))" > /path/outside/repo/auday-result.key
+#
+# and set AGENTCH_AUDAY_ASYNC_RESULT_KEY_HOST_FILE=/path/outside/repo/auday-result.key in .env.
+# Compose refuses to start if it is unset. The key is mounted ONLY into the api service;
+# the worker and retention services never see it. It is not the OpenAI key nor an ingest token.
+
+services:
+  api:
+    environment:
+      AGENTCH_AUDAY_ASYNC_ENABLED: "true"
+      AGENTCH_AUDAY_ASYNC_RESULT_KEY_FILE: /run/secrets/agentch_auday_result_key
+      # Inline key variable is deliberately blanked: the file is the only source here.
+      AGENTCH_AUDAY_ASYNC_RESULT_KEY: ""
+      # Optional rotation (verify-only previous key). Empty = none. To use it, mount the old
+      # key file with an additional local overlay and point this at it; see docs/auday-async.md.
+      AGENTCH_AUDAY_ASYNC_RESULT_PREVIOUS_KEY_FILE: ${AGENTCH_AUDAY_ASYNC_RESULT_PREVIOUS_KEY_FILE:-}
+      AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES: ${AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES:-134217728}
+      AGENTCH_AUDAY_ASYNC_MAX_AUDIO_SECONDS: ${AGENTCH_AUDAY_ASYNC_MAX_AUDIO_SECONDS:-3600}
+      AGENTCH_AUDAY_ASYNC_TASK_TTL_SECONDS: ${AGENTCH_AUDAY_ASYNC_TASK_TTL_SECONDS:-604800}
+      AGENTCH_AUDAY_ASYNC_STATUS_MAX_WAIT_SECONDS: ${AGENTCH_AUDAY_ASYNC_STATUS_MAX_WAIT_SECONDS:-20}
+      AGENTCH_AUDAY_ASYNC_MAX_CONCURRENT_WAITS: ${AGENTCH_AUDAY_ASYNC_MAX_CONCURRENT_WAITS:-4}
+      AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND: ${AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND:-10}
+    secrets:
+      - source: agentch_auday_result_key
+        target: agentch_auday_result_key
+
+secrets:
+  agentch_auday_result_key:
+    file: ${AGENTCH_AUDAY_ASYNC_RESULT_KEY_HOST_FILE:?set to a host file holding a 64-hex-character key (see docs/auday-async.md)}

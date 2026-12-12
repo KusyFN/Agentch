@@ -41,6 +41,17 @@ AUDAY_SYNC_MAX_UPLOAD_BYTES_CEILING = 8 * 1024 * 1024
 AUDAY_SYNC_MAX_AUDIO_SECONDS_CEILING = 120
 AUDAY_SYNC_WAIT_SECONDS_CEILING = 60.0
 AUDAY_SYNC_MAX_CONCURRENT_CEILING = 8
+# Opt-in native Auday asynchronous mode (request header X-Auday-Async: 1 + verbose_json). A separate
+# budget from the sync mode: long PCM WAV clips are accepted, persisted and answered with a small 202
+# receipt; the effective byte/duration bounds are also never above the global AGENTCH_MAX_UPLOAD_BYTES /
+# AGENTCH_MAX_AUDIO_DURATION_SECONDS. See docs/auday-async.md.
+AUDAY_ASYNC_MAX_UPLOAD_BYTES_CEILING = 1024 * 1024 * 1024
+AUDAY_ASYNC_MAX_AUDIO_SECONDS_CEILING = 4 * 60 * 60
+AUDAY_ASYNC_TASK_TTL_SECONDS_MIN = 60 * 60
+AUDAY_ASYNC_TASK_TTL_SECONDS_CEILING = MAX_AUDIO_RETENTION_DAYS * 24 * 60 * 60
+AUDAY_ASYNC_STATUS_WAIT_SECONDS_CEILING = 30.0
+AUDAY_ASYNC_MAX_CONCURRENT_WAITS_CEILING = 16
+AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING = 100.0
 
 
 class ConfigError(ValueError):
@@ -133,9 +144,23 @@ class Settings:
     auday_sync_max_audio_seconds: int = 30
     auday_sync_wait_seconds: float = 25.0
     auday_sync_max_concurrent: int = 2
+    # Native asynchronous Auday mode. Disabled by default: X-Auday-Async is then ignored exactly as
+    # before. When enabled, the API also needs the result-token HMAC key (agentch.auday_async).
+    auday_async_enabled: bool = False
+    auday_async_max_upload_bytes: int = 128 * 1024 * 1024
+    auday_async_max_audio_seconds: int = 60 * 60
+    # How long a task id / result token stays usable, counted from task creation.
+    auday_async_task_ttl_seconds: int = 7 * 24 * 60 * 60
+    # Server-side bound of the optional long-poll wait of the status endpoint.
+    auday_async_status_max_wait_seconds: float = 20.0
+    # Concurrent long-poll waits per API process; a request beyond it answers at once (no wait).
+    auday_async_max_concurrent_waits: int = 4
+    # Per-process token bucket shared by the status and result endpoints (burst = 2 x rate).
+    auday_async_requests_per_second: float = 10.0
 
     def __post_init__(self) -> None:
         self._validate_auday_sync()
+        self._validate_auday_async()
         if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
             raise ConfigError(
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
@@ -191,6 +216,41 @@ class Settings:
             raise ConfigError(
                 f"AGENTCH_AUDAY_SYNC_MAX_CONCURRENT must be between 1 and {AUDAY_SYNC_MAX_CONCURRENT_CEILING}"
             )
+
+    def _validate_auday_async(self) -> None:
+        if not isinstance(self.auday_async_enabled, bool):
+            raise ConfigError("AGENTCH_AUDAY_ASYNC_ENABLED must be a boolean")
+        integers = {
+            "AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES": (self.auday_async_max_upload_bytes, 1,
+                                                     AUDAY_ASYNC_MAX_UPLOAD_BYTES_CEILING),
+            "AGENTCH_AUDAY_ASYNC_MAX_AUDIO_SECONDS": (self.auday_async_max_audio_seconds, 1,
+                                                      AUDAY_ASYNC_MAX_AUDIO_SECONDS_CEILING),
+            "AGENTCH_AUDAY_ASYNC_TASK_TTL_SECONDS": (self.auday_async_task_ttl_seconds, AUDAY_ASYNC_TASK_TTL_SECONDS_MIN,
+                                                     AUDAY_ASYNC_TASK_TTL_SECONDS_CEILING),
+            "AGENTCH_AUDAY_ASYNC_MAX_CONCURRENT_WAITS": (self.auday_async_max_concurrent_waits, 1,
+                                                         AUDAY_ASYNC_MAX_CONCURRENT_WAITS_CEILING),
+        }
+        for name, (value, low, high) in integers.items():
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ConfigError(f"{name} must be an integer between {low} and {high}")
+        if not 0 <= self.auday_async_status_max_wait_seconds <= AUDAY_ASYNC_STATUS_WAIT_SECONDS_CEILING:
+            raise ConfigError(
+                "AGENTCH_AUDAY_ASYNC_STATUS_MAX_WAIT_SECONDS must be between 0 and "
+                f"{AUDAY_ASYNC_STATUS_WAIT_SECONDS_CEILING:.0f}"
+            )
+        if not 0 < self.auday_async_requests_per_second <= AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING:
+            raise ConfigError(
+                "AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND must be greater than 0 and at most "
+                f"{AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING:.0f}"
+            )
+
+    @property
+    def auday_async_effective_upload_bytes(self) -> int:
+        return min(self.auday_async_max_upload_bytes, self.max_upload_bytes)
+
+    @property
+    def auday_async_effective_audio_seconds(self) -> int:
+        return min(self.auday_async_max_audio_seconds, self.max_audio_duration_seconds)
 
     def _validate_diarizer_options(self) -> None:
         """Shape checks only (no file access); agentch.diarizer_sherpa checks the files at worker start.
@@ -297,6 +357,25 @@ class Settings:
             auday_sync_wait_seconds=reader.number("AGENTCH_AUDAY_SYNC_WAIT_SECONDS", cls.auday_sync_wait_seconds),
             auday_sync_max_concurrent=reader.integer(
                 "AGENTCH_AUDAY_SYNC_MAX_CONCURRENT", cls.auday_sync_max_concurrent
+            ),
+            auday_async_enabled=reader.boolean("AGENTCH_AUDAY_ASYNC_ENABLED", False),
+            auday_async_max_upload_bytes=reader.integer(
+                "AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES", cls.auday_async_max_upload_bytes
+            ),
+            auday_async_max_audio_seconds=reader.integer(
+                "AGENTCH_AUDAY_ASYNC_MAX_AUDIO_SECONDS", cls.auday_async_max_audio_seconds
+            ),
+            auday_async_task_ttl_seconds=reader.integer(
+                "AGENTCH_AUDAY_ASYNC_TASK_TTL_SECONDS", cls.auday_async_task_ttl_seconds
+            ),
+            auday_async_status_max_wait_seconds=reader.number(
+                "AGENTCH_AUDAY_ASYNC_STATUS_MAX_WAIT_SECONDS", cls.auday_async_status_max_wait_seconds
+            ),
+            auday_async_max_concurrent_waits=reader.integer(
+                "AGENTCH_AUDAY_ASYNC_MAX_CONCURRENT_WAITS", cls.auday_async_max_concurrent_waits
+            ),
+            auday_async_requests_per_second=reader.number(
+                "AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND", cls.auday_async_requests_per_second
             ),
         )
 

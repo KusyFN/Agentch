@@ -186,9 +186,26 @@ SCHEMA_14_TRIGGERS = (
 )
 
 
+SCHEMA_15_TRIGGERS = ("auday_async_tasks_no_update",)
+
+
+def drop_schema_15_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 15: no native Auday async task table or trigger. Fails
+    loudly if schema 15 changes or the fixture created a task."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'auday\\_async\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_15_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM auday_async_tasks").fetchone()[0] == 0
+    conn.execute("DROP TABLE auday_async_tasks")
+
+
 def drop_schema_14_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 14: no transcript comparison table or triggers. Fails
-    loudly if schema 14 changes or the fixture registered a comparison."""
+    """Rewinds a current archive to before schema 14 (and therefore 15): no transcript comparison table or
+    triggers. Fails loudly if schema 14 changes or the fixture registered a comparison."""
+    drop_schema_15_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'transcript\\_comparisons\\_%' ESCAPE '\\'"
     ))

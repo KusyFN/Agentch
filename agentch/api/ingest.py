@@ -7,6 +7,10 @@ asynchronous, so the response is 202 Accepted with job details and no `text`.
 
 Exception (opt-in, AGENTCH_AUDAY_SYNC_ENABLED): response_format=verbose_json waits briefly
 for the result and answers 200 with timestamped JSON, or an explicit error (see agentch.auday_sync).
+
+Exception (opt-in, AGENTCH_AUDAY_ASYNC_ENABLED): verbose_json WITH the request header
+``X-Auday-Async: 1`` persists a PCM WAV and answers a small 202 Auday receipt
+(see agentch.auday_async). Without that header the request behaves exactly as before.
 """
 
 from __future__ import annotations
@@ -17,6 +21,15 @@ from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 from agentch.api.deps import api_error, get_clock, get_connection, get_settings, get_store, require_ingest
+from agentch.auday_async import (
+    ASYNC_HEADER,
+    NO_STORE_HEADERS,
+    AsyncError,
+    AsyncRuntime,
+    ensure_task,
+    inspect_pcm_wav,
+    receipt,
+)
 from agentch.auday_sync import SyncError, SyncWaiter, check_provenance, validate_sync_wav, wait_for_result
 from agentch.auth import Principal
 from agentch.config import Settings
@@ -54,6 +67,7 @@ def create_transcription(
     recorded_end_at: str | None = Form(default=None, max_length=64),
     source: str = Form(default="auday"),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    auday_async_header: str | None = Header(default=None, alias=ASYNC_HEADER),
     principal: Principal = Depends(require_ingest),
     conn: sqlite3.Connection = Depends(get_connection),
     settings: Settings = Depends(get_settings),
@@ -62,12 +76,32 @@ def create_transcription(
 ) -> Response:
     if source not in SOURCES:
         raise api_error(422, "invalid_source", f"source must be one of {list(SOURCES)}")
-    synchronous = settings.auday_sync_enabled and response_format == SYNC_RESPONSE_FORMAT
-    if response_format not in _RESPONSE_FORMATS and not synchronous:
-        allowed = "'json', 'text' or 'verbose_json'" if settings.auday_sync_enabled else "'json' or 'text'"
+    # Native async only for the exact header value "1" with verbose_json; otherwise the header is ignored.
+    asynchronous = (
+        settings.auday_async_enabled
+        and response_format == SYNC_RESPONSE_FORMAT
+        and (auday_async_header or "").strip() == "1"
+    )
+    synchronous = not asynchronous and settings.auday_sync_enabled and response_format == SYNC_RESPONSE_FORMAT
+    if response_format not in _RESPONSE_FORMATS and not synchronous and not asynchronous:
+        if settings.auday_sync_enabled:
+            allowed = "'json', 'text' or 'verbose_json'"
+        elif settings.auday_async_enabled:
+            allowed = f"'json' or 'text' ('verbose_json' only with the header {ASYNC_HEADER}: 1)"
+        else:
+            allowed = "'json' or 'text'"
         raise api_error(422, "unsupported_response_format", f"response_format must be {allowed}")
     if idempotency_key is not None and not IDEMPOTENCY_KEY_PATTERN.match(idempotency_key):
         raise api_error(422, "invalid_idempotency_key", "Idempotency-Key must be 1-200 characters of [A-Za-z0-9._:-]")
+    if asynchronous:
+        if source != "auday":
+            raise api_error(422, "invalid_source", "Asynchronous verbose_json is only available for source 'auday'.",
+                            NO_STORE_HEADERS)
+        runtime: AsyncRuntime | None = request.app.state.auday_async
+        if runtime is None:  # enabled settings swapped in without a key: never issue a token
+            raise api_error(503, "async_unavailable", "Asynchronous mode is not configured.", NO_STORE_HEADERS)
+        return _create_asynchronous(file, model, recorded_at, recorded_end_at, idempotency_key,
+                                    principal, conn, settings, store, clock, runtime)
     if synchronous:
         if source != "auday":
             raise api_error(422, "invalid_source", "Synchronous verbose_json is only available for source 'auday'.")
@@ -197,3 +231,70 @@ def _create_synchronous(
     except SyncError as exc:
         raise api_error(exc.status_code, exc.code, exc.message, exc.headers) from exc
     return JSONResponse(status_code=200, content=body, headers={"X-Agentch-Recording-Id": result.recording_id})
+
+
+def _create_asynchronous(
+    file: UploadFile,
+    model: str | None,
+    recorded_at: str | None,
+    recorded_end_at: str | None,
+    idempotency_key: str | None,
+    principal: Principal,
+    conn: sqlite3.Connection,
+    settings: Settings,
+    store: AudioStore,
+    clock: Clock,
+    runtime: AsyncRuntime,
+) -> Response:
+    """Native Auday async: validate the complete PCM WAV, persist it through the normal intake (one
+    recording, one job, the usual dedupe and retention), bind ONE task to it and answer a small 202
+    receipt. Never waits for or calls the provider. Errors carry no ids, tokens or text."""
+
+    def fail(status_code: int, code: str, message: str) -> Exception:
+        return api_error(status_code, code, message, NO_STORE_HEADERS)
+
+    byte_limit = settings.auday_async_effective_upload_bytes
+    file.file.seek(0)
+    try:
+        staged = stage_upload(file.file, store, byte_limit)
+    except UploadTooLarge as exc:
+        raise fail(413, "upload_too_large", f"Asynchronous mode accepts at most {byte_limit} bytes.") from exc
+    except EmptyUpload as exc:
+        raise fail(422, "empty_upload", "The uploaded file is empty.") from exc
+
+    try:
+        wav = inspect_pcm_wav(staged.path, settings.auday_async_effective_audio_seconds)
+    except AsyncError as exc:
+        staged.path.unlink(missing_ok=True)
+        raise fail(exc.status_code, exc.code, exc.message) from exc
+    except BaseException:
+        staged.path.unlink(missing_ok=True)
+        raise
+
+    intake = IntakeRequest(
+        source="auday",
+        ingest_token_id=principal.token_id,
+        idempotency_key=idempotency_key,
+        client_recorded_at=recorded_at,
+        original_filename=file.filename,
+        client_model=model,
+        client_recorded_end_at=recorded_end_at,
+    )
+    now_ms = to_ms(clock())
+    try:
+        result = register_upload(conn, store, settings, staged, intake, now_ms)
+    except IdempotencyConflict as exc:
+        raise fail(409, "idempotency_key_reused", str(exc)) from exc
+    except RecordingAlreadyExpired as exc:
+        raise fail(422, "recording_already_expired", str(exc)) from exc
+
+    try:
+        task = ensure_task(
+            conn, recording_id=result.recording_id, token_id=principal.token_id, wav=wav,
+            now_ms=now_ms, ttl_ms=settings.auday_async_task_ttl_seconds * 1000,
+        )
+    except AsyncError as exc:
+        raise fail(exc.status_code, exc.code, exc.message) from exc
+    except sqlite3.IntegrityError as exc:  # e.g. a concurrent writer violated a constraint: fail closed
+        raise fail(409, "async_task_conflict", "The asynchronous task could not be registered; retry.") from exc
+    return JSONResponse(status_code=202, content=receipt(task.task_id, runtime.keys, wav), headers=NO_STORE_HEADERS)

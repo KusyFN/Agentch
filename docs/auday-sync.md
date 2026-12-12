@@ -27,7 +27,8 @@ A reverse proxy in front of Agentch needs a read timeout above the wait limit.
 
 Same route, same `ingest` bearer token, same pre-parse auth and body-size guard:
 `POST /v1/audio/transcriptions` with `response_format=verbose_json`. The source is always `auday`.
-`X-Auday-Async` is ignored; the request always finishes synchronously. `diarized_json` is not
+`X-Auday-Async` is ignored unless the separate async mode is enabled (see below); headerless requests
+always finish synchronously. `diarized_json` is not
 supported (422). Read and admin tokens are refused (403) exactly as for the async intake.
 
 This first phase accepts only a complete PCM WAV of at least 1 ms within the byte and duration bounds (checked
@@ -70,19 +71,17 @@ before anything is stored).
   are bounded per process and rejected (503) before intake when the bound is reached.
 * A 413/504 after intake does not cancel the job: the recording stays in the archive as usual.
 
-## Not implemented: native Auday async contract (documented for a later phase)
+## Native Auday async contract
 
-* A client may send `X-Auday-Async: 1`; a server may ignore it and finish synchronously (this phase
-  does). Connect & Save is always synchronous. A bare HTTP 202 with only `Location` is unsupported.
-* If async is enabled later, persist first, then return HTTP 202 with a JSON body of at most 4096
-  bytes: `{"auday_async": 1, "task_id": "…", "result_token": "…", "duration_seconds": 12.34}`.
-  `task_id` and `result_token` are two separately randomized 64-character lowercase hex strings;
-  `duration_seconds` must be within 0.01 s of the true duration.
-* `POST <transcriptions>/jobs/{task_id}/status` — no auth; optional `wait_seconds` (Auday uses 20;
-  bounded server-side). HTTP 200 with `state` in `queued|processing|completed|failed`,
-  `processed_seconds` and `duration_seconds`. Never text or secrets.
-* `GET <transcriptions>/jobs/{task_id}/result` — requires `X-Auday-Result-Token`, plus the bearer
-  token when one is configured. Reads are idempotent and never trigger new inference.
+Implemented separately and opt-in: see [auday-async.md](auday-async.md)
+(`AGENTCH_AUDAY_ASYNC_ENABLED`, `docker-compose.auday-async.yml`).
+
+* When async mode is **disabled** (default), `X-Auday-Async` is ignored here and the request finishes
+  synchronously as described above. Connect & Save (headerless) is always synchronous.
+* When async mode is enabled, only requests with `X-Auday-Async: 1` take the 202 receipt path;
+  headerless `verbose_json` keeps this synchronous behavior. A bare 202 with only `Location` is never sent.
+* Differences from the earlier draft: `result_token` is an HMAC of the `task_id` under a server key (not
+  an independent random value), and the result route always requires the uploading ingest bearer.
 
 
 Operational notes: Deploy the short-clip test with a matching small global
