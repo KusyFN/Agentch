@@ -134,7 +134,10 @@ Every insert, update and delete bumps `transcript_mutations`, so an earlier eras
 
 ## Not yet done
 
-- No extraction step uses an intent, and no vector is stored, encrypted or retained.
+- No extraction step uses an intent in the running service, and no vector is stored, encrypted or retained. A
+  library-only probe ([voice-reference-probe.md](voice-reference-probe.md)) checks whether the span of one active
+  intent can be read from its stored chunk and embedded. It returns only a status, discards the vector, and is not
+  called by any route, command or worker.
 - Nothing confirms automatically that only one person speaks in a span. The admin's `confirm_single_speaker`
   plus the overlap checks above are the only evidence.
 - The consent itself (who agreed, when, and how) is recorded outside Agentch. `confirm_consent` records only that

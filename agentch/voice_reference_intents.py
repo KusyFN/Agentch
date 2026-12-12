@@ -3,8 +3,9 @@
 Schema 18, Issue #66 (a narrow slice; it does not deliver automatic person tagging). An intent records only
 that an admin explicitly authorized ONE exact span of ONE segment, spoken by ONE confirmed person in ONE linked
 slot, as a possible later enrollment reference. Nothing here extracts, computes, stores or compares a voice
-vector, opens or reads audio, names a speaker, links a slot, or is visible to read scope or MCP. A later
-extraction step (not implemented) would have to run a fresh check and refuse anything that is not usable.
+vector, opens or reads audio, names a speaker, links a slot, or is visible to read scope or MCP. The library-only
+probe in agentch.voice_reference_probe runs a fresh check before and after a trial extraction and refuses anything
+that is not usable; nothing in the service calls it, and no vector is stored.
 
 Lifecycle:
 
