@@ -59,6 +59,8 @@ The API binds to `127.0.0.1:8080`. Put a TLS reverse proxy in front of it before
 
 Set `AGENTCH_TRANSCRIPTION_PROVIDER=openai`. The model defaults to `gpt-transcribe`; set `AGENTCH_OPENAI_MODEL` to use another one. The worker reads `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`) from **its own** environment. The API process never needs the key. Agentch does not enforce a spending cap; set limits in your provider account. See [docs/operations.md](docs/operations.md).
 
+Experimental and opt-in: `AGENTCH_OPENAI_MODEL=gpt-4o-transcribe-diarize` adds anonymous speaker hints that are valid only within one chunk. It is not deployed to production, the provider has announced the model's shutdown for 2027-02-26, and the model doesn't provide stable speaker identities across chunks or recordings. Names and confirmed matches stay local and are set only by an admin. See [docs/cloud-speaker-hints.md](docs/cloud-speaker-hints.md).
+
 ### Optional local diarizer
 
 Off by default. To enable it (local CPU inference, no cloud, no account, no token):

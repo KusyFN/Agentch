@@ -43,7 +43,7 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `AGENTCH_DATA_DIR` | `./data` | Holds the database and audio. |
 | `AGENTCH_TIMEZONE` | `UTC` | Applies to date filters, relative due dates and usage days. |
 | `AGENTCH_TRANSCRIPTION_PROVIDER` | (unset) | `fake` or `openai`. The worker refuses to start if this is unset. |
-| `AGENTCH_OPENAI_MODEL` | `gpt-transcribe` when the provider is `openai` | The model name sent to the provider. For `gpt-transcribe`, no language hint is sent until the request shape for its `languages` field is verified. |
+| `AGENTCH_OPENAI_MODEL` | `gpt-transcribe` when the provider is `openai` | The model name sent to the provider. For `gpt-transcribe`, no language hint is sent until the request shape for its `languages` field is verified. Exactly `gpt-4o-transcribe-diarize` switches on the opt-in, experimental chunk-local speaker mode (shutdown announced for 2027-02-26, not for production; incompatible with `AGENTCH_DIARIZER`); see [cloud-speaker-hints.md](cloud-speaker-hints.md). Other names starting with it are rejected. |
 | `AGENTCH_OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL of an OpenAI-compatible endpoint. |
 | `AGENTCH_TRANSCRIPTION_LANGUAGE` | `ja` | Language hint sent as the legacy `language` field. Empty means automatic detection. It is ignored for `gpt-transcribe`. |
 | `OPENAI_API_KEY` / `OPENAI_API_KEY_FILE` | (unset) | Read by the worker only. |

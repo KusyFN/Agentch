@@ -189,9 +189,29 @@ SCHEMA_14_TRIGGERS = (
 SCHEMA_15_TRIGGERS = ("auday_async_tasks_no_update",)
 
 
+SCHEMA_16_TRIGGERS = (
+    "segment_chunk_speakers_guard", "segment_chunk_speakers_mutation_delete",
+    "segment_chunk_speakers_mutation_insert", "segment_chunk_speakers_no_update",
+)
+
+
+def drop_schema_16_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 16: no chunk-local speaker table or triggers. Fails loudly
+    if schema 16 changes or the fixture stored a chunk speaker (the default fake provider never does)."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'segment\\_chunk\\_speakers\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_16_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM segment_chunk_speakers").fetchone()[0] == 0
+    conn.execute("DROP TABLE segment_chunk_speakers")  # drops its index too
+
+
 def drop_schema_15_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 15: no native Auday async task table or trigger. Fails
-    loudly if schema 15 changes or the fixture created a task."""
+    """Rewinds a current archive to before schema 15 (and therefore 16): no native Auday async task table or
+    trigger. Fails loudly if schema 15 changes or the fixture created a task."""
+    drop_schema_16_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'auday\\_async\\_%' ESCAPE '\\'"
     ))

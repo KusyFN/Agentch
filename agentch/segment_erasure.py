@@ -17,7 +17,8 @@ Deleted: the segment (machine text and text_norm), its segment_revisions (correc
 its task_candidates (task text, review/completion notes), their task_due_revalidations and
 task_cancellation_events (schema 12; private cancel/restore reasons, counted with the tasks) and
 follow_up_ledger entries (schema 13; ids/keys only, counted with the tasks), its transcript_comparisons
-(schema 14; admin-entered alternate text and notes, reported as comparison_artifacts in the preview), and a
+(schema 14; admin-entered alternate text and notes, reported as comparison_artifacts in the preview), its
+segment_chunk_speakers row (schema 16; ids and a chunk-local ordinal only, not reported), and a
 recording_speakers slot only when no surviving segment or task of the recording still uses its label
 (the admin display name is manual text that may identify the speaker of the erased segment).
 
@@ -75,6 +76,8 @@ class SegmentErasurePlan:
     ledger_entries: int = 0
     # Schema 14: admin comparison artifacts of the segment (deleted with it; reported separately).
     comparisons: int = 0
+    # Schema 16: the segment's chunk-local provider speaker row, 0 or 1 (deleted with it; ids only, not reported).
+    chunk_speakers: int = 0
 
     def counts(self) -> dict[str, int]:
         return {
@@ -166,11 +169,12 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         (segment_id, recording_id),
     ).fetchone() is not None:
         raise _inconsistent()
-    if conn.execute(
-        "SELECT 1 FROM transcript_comparisons WHERE segment_id = ? AND recording_id IS NOT ? LIMIT 1",
-        (segment_id, recording_id),
-    ).fetchone() is not None:
-        raise _inconsistent()
+    for table in ("transcript_comparisons", "segment_chunk_speakers"):
+        if conn.execute(
+            f"SELECT 1 FROM {table} WHERE segment_id = ? AND recording_id IS NOT ? LIMIT 1",
+            (segment_id, recording_id),
+        ).fetchone() is not None:
+            raise _inconsistent()
 
     revisions =conn.execute(
         "SELECT id, version, action FROM segment_revisions WHERE segment_id = ? ORDER BY id", (segment_id,)
@@ -197,6 +201,9 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
     ).fetchall()
     comparisons = conn.execute(
         "SELECT id, source_revision_version FROM transcript_comparisons WHERE segment_id = ? ORDER BY id", (segment_id,)
+    ).fetchall()
+    chunk_speakers = conn.execute(
+        "SELECT segment_id, chunk_id, ordinal FROM segment_chunk_speakers WHERE segment_id = ?", (segment_id,)
     ).fetchall()
     labels = sorted({segment["speaker_label"], *(t["owner_label"] for t in tasks)} - {None})
     removable: list[sqlite3.Row] = []
@@ -231,6 +238,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         ("task_cancellations", [tuple(e) for e in cancellations]),
         ("follow_up_ledger", [tuple(f) for f in ledger]),
         ("transcript_comparisons", [tuple(c) for c in comparisons]),
+        ("chunk_speakers", [tuple(k) for k in chunk_speakers]),
     ):
         digest.update(b"\x1e" + name.encode())
         for row in rows:
@@ -240,7 +248,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         chunk_index=segment["chunk_index"], start_ms=segment["start_ms"], end_ms=segment["end_ms"],
         revisions=len(revisions), tasks=len(tasks), due_revalidations=len(due),
         speaker_labels=tuple(s["label"] for s in removable), cancellation_events=len(cancellations),
-        ledger_entries=len(ledger), comparisons=len(comparisons),
+        ledger_entries=len(ledger), comparisons=len(comparisons), chunk_speakers=len(chunk_speakers),
     )
 
 
@@ -278,6 +286,8 @@ def _erase(
     delete("DELETE FROM transcript_comparisons WHERE segment_id = ? AND recording_id = ?", (sid, rid),
            plan.comparisons)
     delete("DELETE FROM segment_revisions WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.revisions)
+    delete("DELETE FROM segment_chunk_speakers WHERE segment_id = ? AND recording_id = ?", (sid, rid),
+           plan.chunk_speakers)
     delete("DELETE FROM segments WHERE id = ? AND recording_id = ?", (sid, rid), 1)
     for label in plan.speaker_labels:
         delete("DELETE FROM recording_speakers WHERE recording_id = ? AND label = ?", (rid, label), 1)

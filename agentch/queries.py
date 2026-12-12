@@ -40,11 +40,14 @@ SELECT {extra_columns}s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, 
        {CLOCK_COLUMNS}, sp.display_name AS speaker_display_name,
        sp.speaker_id AS speaker_id, sp.is_self AS speaker_is_self,
        (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = s.recording_id AND x.is_self = 1)
-           AS self_label
+           AS self_label,
+       c.chunk_index AS chunk_index, csp.ordinal AS chunk_speaker_ordinal, csp.source AS chunk_speaker_source
 FROM segments AS s
 JOIN recordings AS r ON r.id = s.recording_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
+-- Schema 16: chunk-local provider speaker, only when it belongs to this segment's own chunk.
+LEFT JOIN segment_chunk_speakers AS csp ON csp.segment_id = s.id AND csp.chunk_id = s.chunk_id
 {_LATEST_REVISION_JOIN}
 """
 

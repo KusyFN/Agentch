@@ -16,6 +16,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 TRANSCRIPTION_PROVIDERS = ("fake", "openai")
 # Used when AGENTCH_TRANSCRIPTION_PROVIDER=openai and AGENTCH_OPENAI_MODEL is unset.
 DEFAULT_OPENAI_MODEL = "gpt-transcribe"
+# Opt-in one-pass chunk-local speaker mode (docs/cloud-speaker-hints.md): only this exact model name
+# switches the OpenAI request to response_format=diarized_json. Any other name that starts with it
+# (dated snapshots, typos) is rejected at start, so no request silently uses an unverified shape.
+# The provider has announced the shutdown of this model for 2027-02-26.
+OPENAI_DIARIZE_MODEL = "gpt-4o-transcribe-diarize"
+# Longest chunk sent in the diarized mode. 600 s of 16 kHz mono 16-bit WAV is about 19.2 MB, below
+# the 25 MB upload limit of the transcription endpoint; the provider also checks each file before sending.
+OPENAI_DIARIZE_MAX_CHUNK_MS = 600_000
 # "none" (default): speakers stay unknown unless set manually.
 # "sherpa-onnx": optional local CPU diarizer for short recordings (pip extra "diarization";
 #                model files are provided by the operator, nothing is downloaded at run time).
@@ -195,6 +203,7 @@ class Settings:
         if self.diarizer not in DIARIZERS:
             raise ConfigError(f"AGENTCH_DIARIZER must be one of {DIARIZERS}; other diarizers are not implemented yet")
         self._validate_diarizer_options()
+        self._validate_openai_diarize_mode()
         if not 1 <= self.audio_retention_days <= MAX_AUDIO_RETENTION_DAYS:
             raise ConfigError(
                 f"AGENTCH_AUDIO_RETENTION_DAYS must be between 1 and {MAX_AUDIO_RETENTION_DAYS} (policy ceiling)"
@@ -266,6 +275,38 @@ class Settings:
             raise ConfigError(
                 "AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND must be greater than 0 and at most "
                 f"{AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING:.0f}"
+            )
+
+    @property
+    def openai_diarize_mode(self) -> bool:
+        """True when AGENTCH_OPENAI_MODEL names the opt-in diarizing model exactly.
+
+        Checked independently of the provider so the API process (which may have no provider set)
+        and the worker reject the same conflicting configuration.
+        """
+        return self.openai_model == OPENAI_DIARIZE_MODEL
+
+    def _validate_openai_diarize_mode(self) -> None:
+        model = self.openai_model
+        if model is not None and model != OPENAI_DIARIZE_MODEL and model.startswith(OPENAI_DIARIZE_MODEL):
+            raise ConfigError(
+                f"AGENTCH_OPENAI_MODEL must be exactly {OPENAI_DIARIZE_MODEL!r} for the chunk-local speaker mode; "
+                "other variants of that model are not supported"
+            )
+        if not self.openai_diarize_mode:
+            return
+        if self.transcription_provider == "fake":
+            raise ConfigError(f"AGENTCH_OPENAI_MODEL={OPENAI_DIARIZE_MODEL} requires AGENTCH_TRANSCRIPTION_PROVIDER=openai")
+        if self.diarizer != "none":
+            # Two speaker sources for one transcript could disagree; neither may silently overwrite the other.
+            raise ConfigError(
+                f"AGENTCH_OPENAI_MODEL={OPENAI_DIARIZE_MODEL} cannot be combined with a local diarizer; "
+                "set AGENTCH_DIARIZER=none"
+            )
+        if self.vad.max_chunk_ms > OPENAI_DIARIZE_MAX_CHUNK_MS:
+            raise ConfigError(
+                f"AGENTCH_VAD_MAX_CHUNK_MS must be at most {OPENAI_DIARIZE_MAX_CHUNK_MS} with "
+                f"AGENTCH_OPENAI_MODEL={OPENAI_DIARIZE_MODEL} (provider upload limit)"
             )
 
     @property
