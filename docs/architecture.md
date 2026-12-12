@@ -23,7 +23,8 @@ device / manual upload
 | `agentch/audio.py` | Decodes with ffmpeg, detects speech regions and plans/writes speech-only WAV chunks. |
 | `agentch/worker.py` | Claims jobs, runs the pipeline, handles retries and writes results. |
 | `agentch/providers.py` | `FakeTranscriptionProvider` (default for tests) and `OpenAITranscriptionProvider`. |
-| `agentch/diarization.py` | The `Diarizer` protocol and stable A/B labelling. No diarizer ships in v0.1. |
+| `agentch/diarization.py` | The `Diarizer` protocol, stable A/B labelling, PCM normalization, diarizer result validation and conservative turn-to-segment alignment. |
+| `agentch/diarizer_sherpa.py` | Optional local sherpa-onnx diarizer (off by default, short recordings only). |
 | `agentch/task_extraction.py` | Rule-based task candidates. |
 | `agentch/retention.py` | Purges audio at expiry. |
 | `agentch/retention_daemon.py` | `agentch retention`: startup + periodic purge independent of API and worker. |

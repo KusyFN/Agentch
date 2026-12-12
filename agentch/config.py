@@ -16,7 +16,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 TRANSCRIPTION_PROVIDERS = ("fake", "openai")
 # Used when AGENTCH_TRANSCRIPTION_PROVIDER=openai and AGENTCH_OPENAI_MODEL is unset.
 DEFAULT_OPENAI_MODEL = "gpt-transcribe"
-DIARIZERS = ("none",)
+# "none" (default): speakers stay unknown unless set manually.
+# "sherpa-onnx": optional local CPU diarizer for short recordings (pip extra "diarization";
+#                model files are provided by the operator, nothing is downloaded at run time).
+DIARIZERS = ("none", "sherpa-onnx")
+# Hard ceiling for the local diarizer: it decodes the whole recording into memory and runs
+# CPU inference inside one job lease, so only short recordings are supported.
+DIARIZER_MAX_AUDIO_SECONDS_CEILING = 300
+DEFAULT_DIARIZER_CLUSTER_THRESHOLD = 0.5
 # Product policy: audio (original and every derivative) is never kept longer than this.
 MAX_AUDIO_RETENTION_DAYS = 10
 # Headroom between the longest single external call (ffmpeg run or provider request
@@ -78,6 +85,12 @@ class Settings:
     # ISO-639-1 hint sent to the provider; None lets the provider detect the language.
     transcription_language: str | None = "ja"
     diarizer: str = "none"
+    # Only for diarizer="sherpa-onnx": absolute paths of operator-provided ONNX model files.
+    diarizer_segmentation_model: Path | None = None
+    diarizer_embedding_model: Path | None = None
+    diarizer_cluster_threshold: float = DEFAULT_DIARIZER_CLUSTER_THRESHOLD
+    # Recordings longer than this (measured length) are not diarized; at most the ceiling.
+    diarizer_max_audio_seconds: int = DIARIZER_MAX_AUDIO_SECONDS_CEILING
     audio_retention_days: int = MAX_AUDIO_RETENTION_DAYS
     max_upload_bytes: int = 512 * 1024 * 1024
     max_job_attempts: int = 5
@@ -118,6 +131,7 @@ class Settings:
             raise ConfigError(f"AGENTCH_RETENTION_MODE must be one of {RETENTION_MODES}, got {self.retention_mode!r}")
         if self.diarizer not in DIARIZERS:
             raise ConfigError(f"AGENTCH_DIARIZER must be one of {DIARIZERS}; other diarizers are not implemented yet")
+        self._validate_diarizer_options()
         if not 1 <= self.audio_retention_days <= MAX_AUDIO_RETENTION_DAYS:
             raise ConfigError(
                 f"AGENTCH_AUDIO_RETENTION_DAYS must be between 1 and {MAX_AUDIO_RETENTION_DAYS} (policy ceiling)"
@@ -143,6 +157,37 @@ class Settings:
             ZoneInfo(self.timezone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ConfigError(f"AGENTCH_TIMEZONE is not a known IANA zone: {self.timezone!r}") from exc
+
+    def _validate_diarizer_options(self) -> None:
+        """Shape checks only (no file access); agentch.diarizer_sherpa checks the files at worker start.
+
+        Messages name the variable, never the configured path.
+        """
+        models = {
+            "AGENTCH_DIARIZER_SEGMENTATION_MODEL": self.diarizer_segmentation_model,
+            "AGENTCH_DIARIZER_EMBEDDING_MODEL": self.diarizer_embedding_model,
+        }
+        if self.diarizer != "sherpa-onnx":
+            for name, value in models.items():
+                if value is not None:
+                    raise ConfigError(f"{name} is only used with AGENTCH_DIARIZER=sherpa-onnx")
+            return
+        for name, value in models.items():
+            if value is None:
+                raise ConfigError(f"{name} is required when AGENTCH_DIARIZER=sherpa-onnx")
+            if not value.is_absolute():
+                raise ConfigError(f"{name} must be an absolute path")
+        threshold = self.diarizer_cluster_threshold
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0.0 < threshold < 2.0:
+            raise ConfigError("AGENTCH_DIARIZER_CLUSTER_THRESHOLD must be a number greater than 0 and less than 2")
+        max_seconds = self.diarizer_max_audio_seconds
+        if isinstance(max_seconds, bool) or not isinstance(max_seconds, int):
+            raise ConfigError("AGENTCH_DIARIZER_MAX_AUDIO_SECONDS must be an integer")
+        if not 1 <= max_seconds <= DIARIZER_MAX_AUDIO_SECONDS_CEILING:
+            raise ConfigError(
+                f"AGENTCH_DIARIZER_MAX_AUDIO_SECONDS must be between 1 and {DIARIZER_MAX_AUDIO_SECONDS_CEILING} "
+                "(long-recording diarization is not supported yet)"
+            )
 
     @property
     def db_path(self) -> Path:
@@ -177,7 +222,15 @@ class Settings:
             openai_base_url=source.get("AGENTCH_OPENAI_BASE_URL", cls.openai_base_url),
             openai_timeout_seconds=reader.number("AGENTCH_OPENAI_TIMEOUT_SECONDS", cls.openai_timeout_seconds),
             transcription_language=language or None,
-            diarizer=source.get("AGENTCH_DIARIZER", "none"),
+            diarizer=source.get("AGENTCH_DIARIZER", "").strip() or "none",
+            diarizer_segmentation_model=reader.optional_path("AGENTCH_DIARIZER_SEGMENTATION_MODEL"),
+            diarizer_embedding_model=reader.optional_path("AGENTCH_DIARIZER_EMBEDDING_MODEL"),
+            diarizer_cluster_threshold=reader.number(
+                "AGENTCH_DIARIZER_CLUSTER_THRESHOLD", DEFAULT_DIARIZER_CLUSTER_THRESHOLD
+            ),
+            diarizer_max_audio_seconds=reader.integer(
+                "AGENTCH_DIARIZER_MAX_AUDIO_SECONDS", DIARIZER_MAX_AUDIO_SECONDS_CEILING
+            ),
             audio_retention_days=reader.integer("AGENTCH_AUDIO_RETENTION_DAYS", MAX_AUDIO_RETENTION_DAYS),
             max_upload_bytes=reader.integer("AGENTCH_MAX_UPLOAD_BYTES", cls.max_upload_bytes),
             max_job_attempts=reader.integer("AGENTCH_MAX_JOB_ATTEMPTS", cls.max_job_attempts),
@@ -210,6 +263,10 @@ class _EnvReader:
     def optional_text(self, name: str) -> str | None:
         value = self._env.get(name, "").strip()
         return value or None
+
+    def optional_path(self, name: str) -> Path | None:
+        value = self.optional_text(name)
+        return Path(value) if value is not None else None
 
     def integer(self, name: str, default: int) -> int:
         raw = self._env.get(name)

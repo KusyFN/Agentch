@@ -1,6 +1,6 @@
 # Validation gaps
 
-This page lists what has **not** been verified. All automated tests use synthetic audio, a fake transcription provider, a mocked HTTP transport for the OpenAI adapter, and fake diarizers. Automated tests do not use hardware or a live OpenAI API. A separate synthetic test did exercise Claude Code via stdio MCP. See the [v0.2 acceptance matrix](requirements-v0.2.md).
+This page lists what has **not** been verified. The automated (offline) test suite uses synthetic audio, a fake transcription provider, a mocked HTTP transport for the OpenAI adapter, and fake or stand-in diarizers; it does not use hardware, a live OpenAI API or real diarization models. Separately, a few one-off manual checks were run on synthetic input: Claude Code via stdio MCP, one live `gpt-transcribe` request, and the optional local diarizer with real models (each described below). They are single spot checks, not benchmarks, and none used a wearable device or real conversations. See the [v0.2 acceptance matrix](requirements-v0.2.md).
 
 ## Apple Watch / Auday
 
@@ -12,8 +12,9 @@ This page lists what has **not** been verified. All automated tests use syntheti
 
 ## Live transcription API
 
-- The OpenAI adapter was checked only against a mocked transport. The request shape (`model`, `file`, `language`, `response_format=json`), the response fields (`text` and optional `usage.input_tokens` / `usage.output_tokens`) and the error-code handling (`insufficient_quota` treated as permanent) follow publicly documented behaviour and are **unverified against the live service** for the model you configure.
-- The default model is `gpt-transcribe`. Its documentation describes a plural `languages` array rather than the legacy singular `language` field. The multipart encoding of that array has not been verified, so Agentch sends **no language hint** to `gpt-transcribe` and relies on automatic detection. Whether `gpt-transcribe` accepts `response_format=json` and returns `text` in this shape is unverified against the live service.
+- **One live spot check.** An image built from the unmodified standard Dockerfile ran in an isolated, disposable Linux environment, with an existing operator key supplied to the worker only. Exactly one 7.003 s synthetic Japanese utterance went through intake, silence detection, the worker and one `gpt-transcribe` request, and was found by read-only transcript search. That request succeeded, the in-process end-to-end time was 1.95 s, and the normalized character error rate was 0 (ignoring punctuation and whitespace, and treating 三 and 3 as equal). This shows the request shape (`model`, `file`, `response_format=json`, no language hint) and the `text` response field worked once. It is **one clean synthetic utterance, not an accuracy benchmark.**
+- Still unverified against the live service: noisy, quiet or long audio, other formats and sample rates, the `usage` fields and actual billing, error-code handling (`insufficient_quota` treated as permanent), account and platform limits, and any other model you configure. Offline tests check these paths only against a mocked transport.
+- The default model is `gpt-transcribe`. Its documentation describes a plural `languages` array rather than the legacy singular `language` field. The multipart encoding of that array has not been verified, so Agentch sends **no language hint** to `gpt-transcribe` and relies on automatic detection.
 - Automatic retries happen only for failures before the request was sent and for explicit retryable rejections (429 except quota exhaustion, 408, 503). Whether the provider bills for a request that ended in a read timeout or a 500/502/504 response is unknown, so those jobs fail and need a manual retry by an admin.
 - Segment-level timestamps are not requested. Each chunk becomes a single segment, so citations are only as precise as the chunk boundaries.
 - Billing units, rate limits and per-file size and duration limits for your account were not measured. Chunks are capped at 10 minutes of 16 kHz mono WAV (about 19 MB).
@@ -25,9 +26,15 @@ This page lists what has **not** been verified. All automated tests use syntheti
 
 ## Diarization
 
-- **No real diarizer is included.** With the default configuration, every speaker is `unknown` and `diarization_status` is `not_attempted`. The `Diarizer` interface, stable A/B labelling, renaming and resetting were tested only with deterministic fake diarizers.
-- Accuracy, overlapping speech and cross-recording identity are out of scope. Labels are per recording, and `A` in one recording is unrelated to `A` in another.
-- Manual assignment and later naming work without a diarizer. This does not identify the recording owner or prove automatic separation. Actual speaker separation and device compatibility are still pending.
+- **Default: no diarizer.** With the default configuration, every speaker is `unknown` and `diarization_status` is `not_attempted`.
+- **Optional local `sherpa-onnx` diarizer: offline tests.** The automated tests replace the `sherpa_onnx` module with an in-process stand-in that mirrors the official offline Python API and returns generated speaker turns.
+- **Manual checks with the real package.** The adapter ran with the real `sherpa-onnx==1.13.7` and operator-provided models on an Apple Silicon Mac (local CPU, one thread). The input was 16.090 s of two fictional text-to-speech voices separated by 2 s of silence. Preset single-speaker spans got `A` and `B`, and one span covering the whole mixed input stayed `unknown`. It took about 0.96 s including model loading, with a process peak of about 247 MiB. A worker smoke with the same input and a fake transcription provider also produced A/B when the audio became two chunks, and unknown when the audio became one mixed chunk. With the fixture repeated to 300 s, inference completed but the second preset span stayed unknown. These are limited synthetic spot checks, not an accuracy benchmark or verification on a wearable, real conversations or a target Linux host.
+- **Short recordings only.** Recordings above 300 s (measured) are not diarized. Long-recording support is still pending.
+- **No text-aligned split.** A segment is labelled only when exactly one detected speaker intersects it and covers at least 60 % of it. Any second speaker in it, even a brief interjection, leaves it `unknown`. Because transcription often returns one segment per chunk, many multi-speaker chunks stay `unknown`.
+- Labels are anonymous clusters within one recording, not inferred real-world identities.
+- Stable A/B labelling, renaming and resetting through the worker were tested with deterministic fake diarizers.
+- Reliable attribution during overlapping speech and cross-recording identity are out of scope. Labels are per recording, and `A` in one recording is unrelated to `A` in another.
+- Manual assignment and later naming work without a diarizer. This does not identify the recording owner. Separation quality on real conversations and device compatibility are still unverified.
 
 ## Agents and MCP
 

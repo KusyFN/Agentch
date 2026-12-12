@@ -24,6 +24,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Optional local speaker diarizer (AGENTCH_DIARIZER=sherpa-onnx). Exact pin: the adapter checks
+# this version at start. Model files are not included and are never downloaded by Agentch.
+diarization = ["sherpa-onnx==1.13.7"]
 
 [project.scripts]
 agentch = "agentch.cli:main"

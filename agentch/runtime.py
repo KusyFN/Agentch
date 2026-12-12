@@ -9,6 +9,7 @@ from pathlib import Path
 from agentch.audio import FfmpegDecoder, max_samples_for_duration
 from agentch.config import DEFAULT_OPENAI_MODEL, ConfigError, Settings
 from agentch.db import init_db
+from agentch.diarization import Diarizer
 from agentch.providers import FakeTranscriptionProvider, OpenAITranscriptionProvider, TranscriptionProvider
 from agentch.storage import AudioStore
 from agentch.streaming_chunks import FfmpegBlockSource
@@ -45,8 +46,10 @@ def build_worker(settings: Settings, env: Mapping[str, str]) -> Worker:
     store = AudioStore(settings.audio_dir)
     store.ensure_layout()
     decoder = FfmpegDecoder(settings.ffmpeg_path, settings.ffmpeg_timeout_seconds, settings.max_audio_duration_seconds)
-    # settings.diarizer is validated to 'none' (the only implemented option), so no diarizer is attached
-    # and the in-memory decoder.decode() is never used in production; chunking streams PCM instead.
+    # Built before the Worker exists, so a bad diarizer configuration stops the process before any
+    # job is claimed. With the default 'none' nothing is attached and no whole-recording decode
+    # ever happens in production; chunking streams PCM instead.
+    diarizer, diarization_decoder = build_diarizer(settings)
     return Worker(
         settings=settings,
         store=store,
@@ -58,5 +61,24 @@ def build_worker(settings: Settings, env: Mapping[str, str]) -> Worker:
             absolute_timeout_seconds=settings.ffmpeg_timeout_seconds,
         ),
         provider=build_provider(settings, env),
-        diarizer=None,
+        diarizer=diarizer,
+        diarization_decoder=diarization_decoder,
     )
+
+
+def build_diarizer(settings: Settings) -> tuple[Diarizer | None, FfmpegDecoder | None]:
+    """(diarizer, whole-recording decoder capped at the diarizer limit), or (None, None) for 'none'.
+
+    Raises ConfigError (missing extra, wrong version, bad model files) without echoing paths.
+    """
+    if settings.diarizer == "none":
+        return None, None
+    from agentch.diarizer_sherpa import SherpaOnnxOptions, build_sherpa_onnx_diarizer
+
+    options = SherpaOnnxOptions.from_settings(settings)
+    diarizer = build_sherpa_onnx_diarizer(options)
+    logger.info(
+        "local sherpa-onnx diarizer enabled for recordings up to %ds (CPU, 1 thread)", options.max_audio_seconds
+    )
+    capped = FfmpegDecoder(settings.ffmpeg_path, settings.ffmpeg_timeout_seconds, options.max_audio_seconds)
+    return diarizer, capped
