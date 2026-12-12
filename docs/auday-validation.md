@@ -104,6 +104,17 @@ Auday's FAQ distinguishes skipped silence (the app timeline position is kept) fr
 2. With the fake provider, text will not match the speech; use these runs only for offsets and receipt. `citation.start_ms`/`end_ms` are offsets in the file Agentch received, not in silence-trimmed audio and not wall-clock time. They only cover spans that Agentch's own voice detection found in that file, so a marker that is not detected has no offset to compare. Compare detected spans with the operator's notes and with what the app shows.
 3. A successful upload is not timeline equivalence. Report, separately for C1 and C2, the observed offset differences and whether quiet or a pause shifted, split, merged or dropped spans. Do not convert offsets to wall-clock times unless the client supplied a trusted start; never infer timestamps.
 
+### Metadata projection preflight (read-only; matching/applying not implemented)
+
+`agentch auday-metadata-preflight PROJECTION.json [--counts-only]` checks one local JSON file the operator produced and reviewed. This is an Agentch-specific envelope (`projection: "agentch-auday-metadata"`, `schemaVersion: 1`, `data` list). Record fields are informed by the [auday-skill protocol](https://github.com/666ghj/auday-skill/blob/7d9386b/docs/protocol.md) and its synthetic fixture. Records carry stable `id`, `kind` (`transcript`/`highlight`/`summary`/`reflection`/`memory`), optional timezone-aware `start`/`end`, `timeZone`, `sourceIDs`, `status`, `revision`. The official Skill fixture uses a different envelope; native exports are not accepted directly.
+
+- Only `transcript` and `highlight` are verified; other known kinds are counted only. Exact `start`/`end` strings and `sourceIDs` are kept after checks (offset required, `end >= start`, offset must agree with `timeZone`, strict ids, no duplicates). Same `id` with identical metadata is an exact duplicate; differing metadata is a conflict and no winner is chosen.
+- Bodies, titles and names are never printed. No network, archive, database or audio access.
+- `highlight` is AI-generated and is never treated as a raw Watch mark (Watch Marks are raw taps). Fields that look like raw marks, speaker/voice labels, location or health data are refused, not interpreted: Auday's FAQ says voice profiles stay on the iPhone and labels are applied locally after speaker segmentation.
+- Retrieval (this command), matching to an Agentch clip and applying metadata are separate stages. The last two do not exist yet; A timestamp alone does not establish source identity. The exact Auday WAV basename helper recognizes a UTC-stamped candidate without changing any timestamp; establish its time semantics against the iPhone and validate clip identity separately before any backfill.
+
+**Operator check (BLOCKED until run; not automated):** agree on one non-sensitive Auday hour with one known Watch tap and one utterance by the operator under their own label. Compare what the normal upload surface delivers against the official local All Text view or a separately saved Markdown export, and record whether the tap and the label appear at all and where. Do not modify the app, register or export voice profiles, collect location/health data, or claim any background connection. Keep the projection file private and run the preflight on it only after review.
+
 ### Exit
 
 Revoke the three tokens (ids from `agentch token list`), then stop only the processes this run started:

@@ -27,6 +27,9 @@ from agentch.auday_import import (
     import_auday_zip,
     load_timestamp_mapping,
 )
+from agentch.auday_metadata import DEFAULT_MAX_BYTES as DEFAULT_PROJECTION_BYTES
+from agentch.auday_metadata import DEFAULT_MAX_RECORDS as DEFAULT_PROJECTION_RECORDS
+from agentch.auday_metadata import PreflightAborted, load_projection, preflight
 from agentch.auth import SCOPES, create_token, list_tokens, revoke_token
 from agentch.config import ConfigError, Settings
 from agentch.db import connect, init_db, transaction
@@ -144,6 +147,24 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES, help="max decompressed bytes for the archive"
     )
     auday.set_defaults(handler=_import_auday)
+
+    meta = commands.add_parser(
+        "auday-metadata-preflight",
+        help="read-only: verify a reviewed local Auday metadata projection (no network, no DB)",
+        description=(
+            "Validates ONE local, reviewed Agentch metadata projection JSON (schemaVersion 1). "
+            "Native exports not explicitly prepared as an Agentch metadata projection are refused. Verified transcript/highlight "
+            "records are printed with exact timezone-aware start/end and source ids; bodies and names are never "
+            "printed. Highlights are AI-generated, not raw Watch marks. Raw-mark, speaker/voice, location and "
+            "health fields are refused. Does not touch the archive or database; clip matching and applying are "
+            "not implemented. Exit 0 if clean, 1 on rejected/conflicting records, 2 if the file is refused."
+        ),
+    )
+    meta.add_argument("projection", type=Path, metavar="JSON")
+    meta.add_argument("--max-bytes", type=int, default=DEFAULT_PROJECTION_BYTES, help="max input size (default %(default)s)")
+    meta.add_argument("--max-records", type=int, default=DEFAULT_PROJECTION_RECORDS, help="max records (default %(default)s)")
+    meta.add_argument("--counts-only", action="store_true", help="print counts and reasons, not verified records")
+    meta.set_defaults(handler=_auday_metadata_preflight)
 
     manifest = commands.add_parser(
         "erasure-manifest",
@@ -312,6 +333,24 @@ def _import_auday(args: argparse.Namespace, transport: httpx.BaseTransport | Non
     with httpx.Client(base_url=api_url, timeout=600.0, transport=transport) as client:
         report = import_auday_zip(args.zip_path, client, token, limits=limits, timestamps=timestamps)
     print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    return 0 if report.ok else 1
+
+
+def _auday_metadata_preflight(args: argparse.Namespace) -> int:
+    if args.max_bytes <= 0 or args.max_records <= 0:
+        raise ConfigError("limits must be positive")
+    try:
+        report = preflight(load_projection(args.projection, args.max_bytes), args.max_records)
+    except PreflightAborted as exc:
+        print(f"auday-metadata-preflight: {exc}", file=sys.stderr)
+        return 2
+    document = report.as_dict()
+    if args.counts_only:
+        document.pop("verified")
+        document.pop("conflicting_ids")
+        document["rejected"] = [{"index": row["index"], "reason": row["reason"]}
+                                for row in document["rejected"]]
+    print(json.dumps(document, ensure_ascii=True, indent=2))
     return 0 if report.ok else 1
 
 
