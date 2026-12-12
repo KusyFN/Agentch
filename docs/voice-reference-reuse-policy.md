@@ -167,6 +167,9 @@ A later change should add a pure helper that decides, for one stage and one purp
 used, plus tests that use synthetic values only. Each row below is one test. "Refused" means the helper returns
 the stated code and nothing is stored or compared.
 
+A first helper for the retain and match stages now exists as an unwired library. Its differences from this table
+are listed in [Voice reference reuse eligibility](voice-reference-eligibility.md).
+
 | # | Condition | Stage | Expected |
 | --- | --- | --- | --- |
 | 1 | Usable intent, exact span, attested audio, probe succeeded | derive | Allowed |
