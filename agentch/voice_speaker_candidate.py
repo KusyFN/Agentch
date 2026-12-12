@@ -1,0 +1,288 @@
+"""Opt-in human-review speaker-name candidate for one diarized slot (Issue #66, library only, not wired in).
+
+Nothing in the worker, API, MCP server, CLI, scheduler or diarizer imports this module. It adds no setting, route,
+schema, default or dependency, it opens no database or file, and it writes nothing. :func:`propose_speaker_candidate`
+does nothing unless the caller passes ``enabled=True``.
+
+What it does
+------------
+For one provider-labeled slot of the recording under review (:class:`DiarizedSlotQuery`: the slot identity, the
+extractor, the span quality and one already-extracted vector), it
+
+1. reads the WHOLE set of authorized references of OTHER recordings from an injected
+   :class:`AuthorizedReferenceSource`, bounded by :data:`MAX_REFERENCES_PER_SNAPSHOT` (a source with more eligible
+   references must refuse rather than truncate, because a dropped reference may be the rival that blocks a name);
+2. refuses the whole snapshot if any reference breaks the binding checks that ``check_match`` would have enforced
+   (another extractor, the query's own recording, a repeated reference id, a malformed binding or span);
+3. refuses the whole snapshot if any reference is unusable for scoring (a vector that is not a finite, bounded,
+   non-zero vector of the declared dimension, or a short, overlapped or noisy span). The preview would silently
+   exclude such a reference; if it belonged to a rival, excluding it could leave the wrong person on top;
+4. runs the existing conservative :func:`~agentch.voice_match_preview.preview_voice_match` with its default
+   thresholds and each reference as one human-confirmed template (the reference id is the sample id), and refuses
+   if the preview still excluded any template (for example a sample confirmed for two people);
+5. only for a ``candidate`` preview, asks the source to confirm that the set of references authorized now is
+   exactly the set it returned, each unchanged (nothing removed, nothing changed, nothing newly eligible), and
+   withholds the candidate unless the answer is exactly ``True``.
+
+The result (:class:`SpeakerNameCandidate`) holds a fixed code, the query slot's own ``speaker_id`` and, only for
+``code == "candidate"``, an opaque ``person_id``. It holds no name, label, score, vector, reference id or recording
+id of another recording. It is a proposal for an admin to check and confirm through the existing link operation;
+this module never links a slot, writes a display name or owner label, or notifies anyone.
+
+Why there is no production source (gap, deliberately not worked around)
+------------------------------------------------------------------------
+``agentch.voice_reference_store.ReferenceStore`` does not satisfy :class:`AuthorizedReferenceSource`, and nothing in
+this module adapts it:
+
+* it has no public way to list the references that are live for a query;
+* ``open_for_match`` returns only the payload, not the stored binding, so the reference's ``person_id`` cannot be
+  learned from the store's authorized read;
+* each ``open_for_match`` runs in its own transaction with its own trusted stamps, so several references are never
+  read as one coherent snapshot;
+* span quality is not persisted, and no payload encoding of the vector is defined.
+
+A store that offers one bounded read transaction with a fresh trusted stamp before and after, returning stored
+bindings, opened vectors and recorded span quality for every eligible reference, plus a recheck of that whole set,
+would close this gap. It needs its own review. The tests drive this flow end to end through the existing store with
+a TEST-ONLY staging adapter whose person and span facts come from the test's own fixtures; that adapter enumerates
+its full synthetic set on read and on recheck, but its reads are separate transactions and prove no consistency.
+
+Errors
+------
+Malformed query structure raises :class:`~agentch.voice_match_preview.VoiceMatchInputError` before any reference is
+read; messages name fields, never values. Any failure of the source (an exception, a non-sequence, an over-limit
+answer) or any unusable reference yields a refusal code and no candidate, never a partial result.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+import numpy as np
+
+from agentch.voice_match_preview import (
+    Confirmation,
+    ConfirmedVoiceTemplate,
+    ExtractorSpec,
+    QueryVoice,
+    SpanQuality,
+    VoiceMatchInputError,
+    _check_extractor,
+    _check_span,
+    _span_eligible,
+    _unit_vector,
+    preview_voice_match,
+)
+from agentch.voice_reference_eligibility import (
+    PROPOSED_MAX_REFERENCES_TOTAL,
+    PURPOSE_SUGGEST_FOR_HUMAN_REVIEW,
+    RECORDING_ID_PATTERN,
+    MatchRequest,
+    ReferenceBinding,
+    ReuseEligibilityInputError,
+    _check_reference,
+)
+
+# A snapshot can never hold more than the store may retain in total.
+MAX_REFERENCES_PER_SNAPSHOT = PROPOSED_MAX_REFERENCES_TOTAL
+SLOT_LABEL_PATTERN = r"^[A-Z]$"  # recording_speakers.label
+SPEAKER_ID_PATTERN = r"^spk_[0-9a-f]{32}$"  # recording_speakers.speaker_id
+
+_RECORDING_ID = re.compile(RECORDING_ID_PATTERN)
+_SLOT_LABEL = re.compile(SLOT_LABEL_PATTERN)
+_SPEAKER_ID = re.compile(SPEAKER_ID_PATTERN)
+
+ResultCode = Literal[
+    "candidate",                    # every gate passed and the source confirmed the snapshot afterwards
+    "disabled",                     # enabled was not True; no reference was read
+    "query_not_eligible",           # short, overlapped or noisy query span; no reference was read
+    "no_match",                     # the preview abstained (stranger, lookalike, tie or too little support)
+    "references_unavailable",       # the source raised: it could not give a fresh authorized snapshot
+    "references_invalid",           # the source broke the snapshot contract; nothing from it was used
+    "references_unusable",          # a reference could not be scored (bad vector, ineligible span, excluded sample)
+    "authorization_not_confirmed",  # the recheck before release did not answer exactly True
+]
+
+
+class _SnapshotRefused(Exception):
+    """Internal: the snapshot cannot be scored as a whole; carries the result code to return."""
+
+    def __init__(self, code: ResultCode) -> None:
+        super().__init__(code)
+        self.code: ResultCode = code
+
+
+@dataclass(frozen=True)
+class DiarizedSlotQuery:
+    """One provider-labeled slot of the recording under review and the vector of one of its speech spans."""
+
+    recording_id: str
+    label: str        # the slot's provider letter; identifies the slot only and is never compared with anything
+    speaker_id: str   # the slot's stable id, echoed in the result so a review cannot land on another slot
+    extractor: ExtractorSpec
+    span: SpanQuality
+    vector: Sequence[float] | np.ndarray = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class AuthorizedReference:
+    """One retained reference that the source has authorized for the current match request."""
+
+    binding: ReferenceBinding  # as stored; its person_id must come from the store, never from the caller
+    span: SpanQuality          # recorded when the reference was derived
+    vector: Sequence[float] | np.ndarray = field(repr=False, compare=False)
+
+
+class AuthorizedReferenceSource(Protocol):
+    """Query-scoped read contract; no production implementation exists yet.
+
+    Give each invocation its own source or otherwise isolate the captured snapshot from concurrent calls.
+    The ID list alone cannot prove that the contents are unchanged.
+    """
+
+    def read_authorized(self, request: MatchRequest, *, max_references: int) -> Sequence[AuthorizedReference]:
+        """Returns EVERY reference authorized for ``request``, read in ONE coherent snapshot.
+
+        Each returned reference must have been allowed by ``check_match`` for ``request`` against a freshly read
+        trusted checkpoint equal to the snapshot's applied checkpoint, within the caller's scope. A refused reference
+        is left out; an allowed one is never left out. If more than ``max_references`` are allowed, or such a
+        snapshot cannot be given, the method raises instead of returning a truncated or partial answer.
+        """
+        ...
+
+    def confirm_still_authorized(self, request: MatchRequest, reference_ids: tuple[str, ...]) -> bool:
+        """With a new trusted stamp, True only if the references allowed for ``request`` now are exactly
+        ``reference_ids`` (the whole set ``read_authorized`` returned), each with unchanged binding, span and vector.
+
+        Any removed, changed or newly allowed reference (a newly eligible rival included) must give False.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class SpeakerNameCandidate:
+    """A proposal only. ``candidate_person_id`` is set only when ``code == "candidate"``."""
+
+    code: ResultCode
+    slot_speaker_id: str
+    candidate_person_id: str | None = None
+    requires_human_confirmation: Literal[True] = True
+    calibrated: Literal[False] = False
+
+
+def propose_speaker_candidate(
+    slot: DiarizedSlotQuery,
+    source: AuthorizedReferenceSource,
+    *,
+    enabled: bool = False,
+) -> SpeakerNameCandidate:
+    """Proposes at most one confirmed person for ``slot`` from authorized references of other recordings.
+
+    Validates ``slot`` first and raises VoiceMatchInputError if it is malformed. Unless ``enabled`` is True, returns
+    ``disabled`` without touching ``source``. Always uses the preview's default (conservative, uncalibrated)
+    thresholds; there is deliberately no override. Has no side effects of its own and logs nothing.
+    """
+    query, request = _validated_query(slot)
+    if enabled is not True:
+        return SpeakerNameCandidate("disabled", slot.speaker_id)
+    if not _span_eligible(query.span):
+        # The preview would abstain anyway; refusing here also keeps references from being opened for nothing.
+        return SpeakerNameCandidate("query_not_eligible", slot.speaker_id)
+
+    try:
+        references = source.read_authorized(request, max_references=MAX_REFERENCES_PER_SNAPSHOT)
+    except Exception:
+        return SpeakerNameCandidate("references_unavailable", slot.speaker_id)
+    try:
+        templates = _templates_from_snapshot(references, request)
+    except _SnapshotRefused as refused:
+        return SpeakerNameCandidate(refused.code, slot.speaker_id)
+
+    preview = preview_voice_match(query, templates)
+    if preview.excluded:
+        # Defense in depth: every reference was checked above, so any exclusion (for example one sample confirmed
+        # for two people) means the score was not computed over the whole set.
+        return SpeakerNameCandidate("references_unusable", slot.speaker_id)
+    if preview.outcome != "candidate":
+        return SpeakerNameCandidate("no_match", slot.speaker_id)
+
+    # The candidate was computed from the whole eligible set (rivals included), so that set must hold unchanged.
+    reference_ids = tuple(sorted(template.sample_id for template in templates))
+    try:
+        confirmed = source.confirm_still_authorized(request, reference_ids)
+    except Exception:
+        confirmed = False
+    if confirmed is not True:
+        return SpeakerNameCandidate("authorization_not_confirmed", slot.speaker_id)
+    return SpeakerNameCandidate("candidate", slot.speaker_id, preview.candidate_person_id)
+
+
+def _validated_query(slot: object) -> tuple[QueryVoice, MatchRequest]:
+    if not isinstance(slot, DiarizedSlotQuery):
+        raise VoiceMatchInputError("slot must be a DiarizedSlotQuery")
+    if not isinstance(slot.recording_id, str) or not _RECORDING_ID.fullmatch(slot.recording_id):
+        raise VoiceMatchInputError(f"slot.recording_id must match {RECORDING_ID_PATTERN}")
+    if not isinstance(slot.label, str) or not _SLOT_LABEL.fullmatch(slot.label):
+        raise VoiceMatchInputError(f"slot.label must match {SLOT_LABEL_PATTERN}")
+    if not isinstance(slot.speaker_id, str) or not _SPEAKER_ID.fullmatch(slot.speaker_id):
+        raise VoiceMatchInputError(f"slot.speaker_id must match {SPEAKER_ID_PATTERN}")
+    extractor = _check_extractor("slot.extractor", slot.extractor)
+    span = _check_span("slot.span", slot.span)
+    if _unit_vector(slot.vector, extractor.dimension) is None:
+        raise VoiceMatchInputError("slot.vector must be finite, of the declared dimension, bounded and not near zero")
+    query = QueryVoice(recording_id=slot.recording_id, extractor=extractor, span=span, vector=slot.vector)
+    request = MatchRequest(PURPOSE_SUGGEST_FOR_HUMAN_REVIEW, slot.recording_id, extractor)
+    return query, request
+
+
+def _templates_from_snapshot(references: object, request: MatchRequest) -> list[ConfirmedVoiceTemplate]:
+    """Converts the whole snapshot into preview templates.
+
+    Raises _SnapshotRefused with ``references_invalid`` if any part breaks the source contract, and with
+    ``references_unusable`` if any reference could not be scored. Contract breaks win over unusable data, so a
+    misbehaving source is reported as such regardless of the order of its answer.
+    """
+    if isinstance(references, (str, bytes)) or not isinstance(references, Sequence):
+        raise _SnapshotRefused("references_invalid")
+    if len(references) > MAX_REFERENCES_PER_SNAPSHOT:
+        raise _SnapshotRefused("references_invalid")
+    templates: list[ConfirmedVoiceTemplate] = []
+    seen_ids: set[str] = set()
+    has_unusable_reference = False
+    for item in references:
+        if not isinstance(item, AuthorizedReference):
+            raise _SnapshotRefused("references_invalid")
+        try:
+            _check_reference("reference.binding", item.binding)
+            _check_span("reference.span", item.span)
+        except (ReuseEligibilityInputError, VoiceMatchInputError):
+            raise _SnapshotRefused("references_invalid") from None
+        binding = item.binding
+        # check_match refuses these; seeing one proves the source skipped it, so nothing it returned is trusted.
+        breaks_match_binding = (
+            binding.extractor != request.query_extractor
+            or binding.source_recording_id == request.query_recording_id
+            or binding.reference_id in seen_ids
+        )
+        if breaks_match_binding:
+            raise _SnapshotRefused("references_invalid")
+        # The preview would silently drop these; dropping a rival could leave the wrong person on top.
+        if not _span_eligible(item.span) or _unit_vector(item.vector, binding.extractor.dimension) is None:
+            has_unusable_reference = True
+        seen_ids.add(binding.reference_id)
+        templates.append(ConfirmedVoiceTemplate(
+            person_id=binding.person_id,
+            recording_id=binding.source_recording_id,
+            sample_id=binding.reference_id,
+            # A retained reference is derived under an intent bound to an admin-confirmed slot link.
+            confirmation=Confirmation.HUMAN_LINK,
+            extractor=binding.extractor,
+            span=item.span,
+            vector=item.vector,
+        ))
+    if has_unusable_reference:
+        raise _SnapshotRefused("references_unusable")
+    return templates
