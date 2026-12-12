@@ -162,19 +162,24 @@ task ids, result tokens, bearer values or device identifiers.
 | --- | --- |
 | **Received** | Count POST 202 responses separately from new recording/job counts (duplicates also return 202); `GET /v1/admin/jobs` lists at most 200 recent jobs per response |
 | **Completed / failed** | Compare job status per window; use `GET /v1/admin/usage/report` for provider duration and calls, not invoices |
-| **Result fetched** | count of `GET …/jobs/<redacted>/result 200` lines in `$DC logs api` |
+| **Successful result reads (not distinct jobs)** | Count of `GET …/jobs/<redacted>/result 200` lines in `$DC logs api` |
 | **Displayed** | operator count of transcripts visible in the app |
 
-Report each as a count and as a rate per received recording, with total audio duration. Differences
-between rows are findings (for example received but never fetched); do not reconcile them by
-assumption.
+Report counts and total audio duration. Log-based reads include repeated GETs: two successful
+reads for two jobs can be the same job fetched twice. Do not use the read count as a percentage of
+jobs fetched, as proof of delivery, or to match a particular result. Keep capability redaction intact.
+If the initial test window has exactly one eligible result and no unfinished earlier jobs, reconcile
+it with the one transcript in the app. If several recordings are queued together, the run can still
+show the upload behavior, but do not claim complete end-to-end delivery unless the operator can
+reconcile each result in the app or a dedicated aggregate counts each job's first successful fetch.
+Server completion is not the same event as app display.
 
 ### 2.7 Locked and reconnect behaviour
 
 Use the locked-device scenario in [auday-validation.md](auday-validation.md#case-b--iphone-locked-watch-still-recording)
 as a starting point, using the native async stack in this guide rather than that document’s generic
 202 stack. Add an iPhone-only network interruption and reconnect; do not interrupt the server or
-other devices for this check. Record, per window, received / fetched / displayed counts
+other devices for this check. Record, per window, receipts / result reads / displayed counts
 before and after unlock and after reconnect. One device and one app version prove only that
 combination: report "observed on one device", never general device coverage. The pending items in
 [auday-async.md](auday-async.md#idempotency-and-interrupted-receipts) stay pending unless observed.
