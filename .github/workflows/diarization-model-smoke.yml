@@ -11,6 +11,11 @@ name: Diarization model smoke
 # checked against pinned SHA-256 digests, mounted read-only and deleted at the end. They are
 # never committed, cached or uploaded as artifacts. No secret, token or paid API is used.
 # Model licenses: see docs/diarization-model-smoke.md (Agentch's license does not cover them).
+#
+# Manual long resource measurement: only a hand-started run (workflow_dispatch) with
+# resource_profile other than `none` adds one step after a passing smoke. That step reuses the
+# smoke's verified model files and the exact image the smoke container ran; it downloads and
+# builds nothing. Pull requests and `none` run the smoke alone. See docs/diarization-resource-eval.md.
 on:
   pull_request:
     paths:
@@ -38,6 +43,15 @@ on:
       - agentch/pcm_windows.py
       - pyproject.toml
   workflow_dispatch:
+    inputs:
+      resource_profile:
+        description: "Long-timeline resource measurement with the real model (none = smoke only)"
+        type: choice
+        default: none
+        options:
+          - none
+          - control-5min
+          - control-5min-and-timeline-60min
 permissions:
   contents: read
 concurrency:
@@ -46,12 +60,16 @@ concurrency:
 jobs:
   diarization-model-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    # 12 min for the smoke alone; a manual resource run adds one step capped at 82 min.
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.resource_profile != 'none') && 100 || 12 }}
     env:
       OPENAI_API_KEY: ""
       OPENAI_API_KEY_FILE: ""
       AGENTCH_OPENAI_API_KEY_SECRET_FILE: ""
       TESTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      # `none` on pull requests (no inputs) and on dispatches that ask for the smoke only.
+      RESOURCE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.resource_profile || 'none' }}
+      RESOURCE_CONTAINER: agentch-diar-resource-${{ github.run_id }}-${{ github.run_attempt }}
       SEG_URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
       SEG_ARCHIVE_SHA256: 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
       SEG_MEMBER: sherpa-onnx-pyannote-segmentation-3-0/model.onnx
@@ -227,15 +245,172 @@ jobs:
           print("smoke summary:", json.dumps(s, indent=2, sort_keys=True))
           PY
 
+      # Manual-only long resource measurement (docs/diarization-resource-eval.md). Skipped on pull
+      # requests and on dispatches with resource_profile=none. Downloads and builds nothing: it
+      # reuses the model files verified above (re-hashed here) and the exact image ID that the
+      # passed smoke container ran. Plain `docker run` keeps every limit explicit: network none,
+      # uid 10001, read-only root and models, 1 CPU, 4 GiB RAM without swap, 64 pids, no ports, no
+      # Docker socket, and no environment beyond what the image itself sets.
+      - name: Manual resource measurement on the smoke-verified image and models
+        if: github.event_name == 'workflow_dispatch' && env.RESOURCE_PROFILE != 'none'
+        # Upper bound of the docker wait below (4800 s) plus the checks around it.
+        timeout-minutes: 82
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "resource runs require main"; exit 1; }
+          # Deadline per choice: each profile's cooperative budget + the 300 s hard-kill margin
+          # (control 900 + 300, 60 min 3000 + 300), plus model hashing and process start.
+          case "$RESOURCE_PROFILE" in
+            control-5min) profiles=(--profile control-5min); wait_s=1500 ;;
+            control-5min-and-timeline-60min)
+              profiles=(--profile control-5min --profile timeline-60min); wait_s=4800 ;;
+            *) echo "unexpected resource_profile"; exit 1 ;;
+          esac
+          # Ancestry and target: the checkout is the dispatched commit, and the image is the one
+          # this project's passed smoke container ran (Compose `diarization` target, asserted above).
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$GITHUB_SHA" ] || { echo "checkout $head is not the dispatched $GITHUB_SHA"; exit 1; }
+          smoke_ctr=$(docker compose ps -aq worker)
+          [ "$(printf '%s\n' "$smoke_ctr" | grep -c .)" = 1 ] || { echo "expected exactly one smoke container"; exit 1; }
+          image=$(docker inspect --format '{{.Image}}' "$smoke_ctr")
+          docker inspect "$smoke_ctr" > "$CI_DIR/smoke-inspect.json"
+          docker image inspect "$image" > "$CI_DIR/image-inspect.json"
+          python3 - "$CI_DIR/smoke-inspect.json" "$CI_DIR/image-inspect.json" "$COMPOSE_PROJECT_NAME" <<'PY'
+          import json, sys
+          (c,), (img,), project = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), sys.argv[3]
+          labels = c["Config"]["Labels"] or {}
+          assert labels.get("com.docker.compose.project") == project, labels.get("com.docker.compose.project")
+          assert labels.get("com.docker.compose.service") == "worker", labels.get("com.docker.compose.service")
+          assert c["State"]["Status"] == "exited" and c["State"]["ExitCode"] == 0, c["State"]
+          env = dict(e.split("=", 1) for e in c["Config"]["Env"])
+          assert env.get("AGENTCH_DIARIZER") == "sherpa-onnx", "smoke container did not use the diarization overlay"
+          assert img["Id"] == c["Image"], (img["Id"], c["Image"])
+          assert img["Config"]["User"] == "agentch", img["Config"]["User"]
+          print("reusing image", img["Id"], "from the passed smoke container of", project)
+          PY
+          # Strict pins: the very files the smoke verified, still mode 0444 and unchanged.
+          for f in segmentation embedding; do
+            [ "$(stat -c %a "$MODELS_DIR/$f.onnx")" = 444 ] || { echo "$f.onnx is not mode 0444"; exit 1; }
+          done
+          echo "$SEG_MODEL_SHA256  $MODELS_DIR/segmentation.onnx" | sha256sum --strict -c -
+          echo "$EMB_MODEL_SHA256  $MODELS_DIR/embedding.onnx" | sha256sum --strict -c -
+          docker run --pull never --detach --name "$RESOURCE_CONTAINER" \
+            --network none --user 10001:10001 --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            --tmpfs /data:ro,noexec,nosuid,nodev,size=1m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --cpus 1.0 --memory 4g --memory-swap 4g --pids-limit 64 \
+            --restart no --log-driver json-file --log-opt max-size=1m --log-opt max-file=1 \
+            --mount "type=bind,source=$MODELS_DIR/segmentation.onnx,target=/models/diarization/segmentation.onnx,readonly" \
+            --mount "type=bind,source=$MODELS_DIR/embedding.onnx,target=/models/diarization/embedding.onnx,readonly" \
+            "$image" \
+            python -I -m agentch.diarization_resource_eval "${profiles[@]}" \
+              --segmentation-model /models/diarization/segmentation.onnx \
+              --embedding-model /models/diarization/embedding.onnx \
+              --segmentation-sha256 "$SEG_MODEL_SHA256" --embedding-sha256 "$EMB_MODEL_SHA256" \
+              --require-no-network --require-real-engine > /dev/null
+          if ! rc=$(timeout "${wait_s}s" docker wait "$RESOURCE_CONTAINER"); then
+            echo "resource container did not exit before the ${wait_s} s deadline"; exit 1
+          fi
+          docker logs "$RESOURCE_CONTAINER" > "$CI_DIR/resource.log" 2>&1
+          docker inspect "$RESOURCE_CONTAINER" > "$CI_DIR/resource-inspect.json"
+          python3 - "$CI_DIR/resource-inspect.json" "$CI_DIR/image-inspect.json" "$MODELS_DIR" <<'PY'
+          import json, sys
+          (c,), (img,), models = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), sys.argv[3]
+          host = c["HostConfig"]
+          assert c["Image"] == img["Id"], c["Image"]
+          assert host["NetworkMode"] == "none", host["NetworkMode"]
+          assert set((c["NetworkSettings"].get("Networks") or {}).keys()) <= {"none"}, c["NetworkSettings"]["Networks"]
+          assert not host["PortBindings"] and host["PublishAllPorts"] is False, host["PortBindings"]
+          assert c["Config"]["User"] == "10001:10001", c["Config"]["User"]
+          assert host["ReadonlyRootfs"] is True and set(host.get("Tmpfs") or {}) == {"/tmp", "/data"}
+          assert "ro" in host["Tmpfs"]["/data"].split(",")
+          assert host["Privileged"] is False and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+          assert "no-new-privileges:true" in (host["SecurityOpt"] or [])
+          assert host["NanoCpus"] == 10**9 and host["PidsLimit"] == 64, (host["NanoCpus"], host["PidsLimit"])
+          assert host["Memory"] == host["MemorySwap"] == 4 * 1024**3, (host["Memory"], host["MemorySwap"])
+          # Exactly the two read-only models: no Docker socket, data volume or other mount.
+          mounts = {m["Destination"]: (m["Type"], m["Source"], m["RW"]) for m in c["Mounts"]}
+          for target, mount in tuple(mounts.items()):
+              if target in ("/tmp", "/data") and mount[0] == "tmpfs":
+                  del mounts[target]
+          assert mounts == {
+              "/models/diarization/segmentation.onnx": ("bind", f"{models}/segmentation.onnx", False),
+              "/models/diarization/embedding.onnx": ("bind", f"{models}/embedding.onnx", False),
+          }, mounts
+          # Nothing was injected: no key, token or secret variable beyond the image's own env.
+          assert c["Config"]["Env"] == img["Config"]["Env"], "container env differs from the image env"
+          assert c["State"]["OOMKilled"] is False, "kernel OOM killer stopped the container"
+          print("resource inspect OK: network none, uid 10001, read-only root and models, 1 CPU, 4 GiB, 64 pids")
+          PY
+          summary=$(grep '^{' "$CI_DIR/resource.log" | tail -n 1 || true)
+          [ -n "$summary" ] || { echo "no JSON summary (exit $rc)"; tail -n 50 "$CI_DIR/resource.log"; exit 1; }
+          printf '%s\n' "$summary" | python3 -m json.tool
+          # Report wording: calls are exact engine.process counts; silent windows never reached
+          # the model, so they carry no inference time; nothing here is an accuracy figure.
+          python3 - "$summary" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          s = json.loads(sys.argv[1])
+          print("### Diarization resource measurement (manual run, synthetic tones)\n")
+          print("Resource use only, on generated tones. Speaker-separation accuracy is not measured. "
+                "All-silent windows were skipped before the model: no inference ran for them.\n")
+          print("| profile | outcome | windows planned | counted model calls (planned) "
+                "| silent windows skipped without a model call (planned) | audio sent to the model, s "
+                "| inference wall s | total wall s | peak VmHWM KiB |")
+          print("|---|---|---|---|---|---|---|---|---|")
+          for r in s.get("profiles") or []:
+              w, t = r.get("windows") or {}, r.get("wall_seconds") or {}
+              audio = w.get("model_input_samples")
+              print(f"| {r.get('profile')} | {r.get('outcome')} | {w.get('planned')} "
+                    f"| {r.get('model_calls')} ({w.get('planned_model_calls')}) "
+                    f"| {w.get('silent_skipped')} ({w.get('planned_silent')}) "
+                    f"| {audio / 16000 if audio is not None else None} | {t.get('inference')} | {t.get('total')} "
+                    f"| {(r.get('rss_kib') or {}).get('peak_vmhwm')} |")
+          print(f"\nresult: {s.get('result')}; problems: {s.get('problems')}")
+          print(f"\ntimeline walked by fully measured profiles (silent windows included): "
+                f"{s.get('covered_timeline_seconds')} s; audio sent to the model: {s.get('model_input_seconds')} s; "
+                f"counted model calls: {s.get('counted_model_calls')}")
+          PY
+          [ "$rc" = 0 ] || { echo "resource container exited $rc (2 = abstained, 1 = failed)"; exit 1; }
+          python3 - "$summary" "$RESOURCE_PROFILE" <<'PY'
+          import json, sys
+          s, choice = json.loads(sys.argv[1]), sys.argv[2]
+          # (windows, all-silent windows) derived from the fixed generator; see the docs page.
+          expected = {"control-5min": (6, 0), "timeline-60min": (65, 14)}
+          names = ["control-5min"] if choice == "control-5min" else ["control-5min", "timeline-60min"]
+          assert s["result"] == "pass" and not s["problems"], s.get("problems")
+          assert s["network_interfaces"] == ["lo"] and s["uid"] == 10001, (s["network_interfaces"], s["uid"])
+          assert [r["profile"] for r in s["profiles"]] == names
+          for r in s["profiles"]:
+              w, (planned, silent) = r["windows"], expected[r["profile"]]
+              assert r["outcome"] == "measured" and r["engine_type"].startswith("sherpa_onnx"), r["profile"]
+              assert (w["planned"], w["planned_silent"]) == (planned, silent), (w["planned"], w["planned_silent"])
+              assert w["attempted"] == planned and w["silent_skipped"] == silent, r["profile"]
+              assert r["model_calls"] == w["non_silent_attempted"] == planned - silent > 0, r["profile"]
+              assert r["source_timeline"]["covered_samples"] == r["source_timeline"]["total_samples"]
+              assert r["rss_kib"]["peak_vmhwm"] and r["limits"]["cgroup"]["memory.max"], "Linux readings missing"
+          assert s["counted_model_calls"] == sum(expected[n][0] - expected[n][1] for n in names)
+          print("resource summary OK:", s["counted_model_calls"], "counted model calls,",
+                s["silent_windows_skipped_without_model"], "silent windows skipped without a model call")
+          PY
+
       - name: Show state on failure
         if: failure()
         run: |
           docker compose ps -a || true
           docker compose logs --no-color --tail 200 worker || true
+          if [ "$RESOURCE_PROFILE" != none ]; then
+            docker logs --tail 200 "$RESOURCE_CONTAINER" || true
+          fi
 
       - name: Remove only this run's project and model files
         if: always()
         run: |
+          # The resource container is outside the Compose project; remove it first so that
+          # `--rmi local` can delete the image it shares with the smoke.
+          if [ "$RESOURCE_PROFILE" != none ]; then
+            docker rm -f "$RESOURCE_CONTAINER" || true
+          fi
           if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
             docker compose down --volumes --remove-orphans --rmi local --timeout 20 || true
           fi

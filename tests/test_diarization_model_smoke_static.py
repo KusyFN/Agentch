@@ -44,7 +44,12 @@ def test_workflow_triggers_and_permissions() -> None:
     assert re.search(r"^  workflow_dispatch:", text, re.M)
     assert re.search(r"^permissions:\n  contents: read\n", text, re.M)
     assert "persist-credentials: false" in text
-    assert re.search(r"timeout-minutes: (\d+)", text) and int(re.search(r"timeout-minutes: (\d+)", text)[1]) <= 12
+    # The longer deadline is available only to a manually selected resource profile.
+    assert (
+        "    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && "
+        "inputs.resource_profile != 'none') && 100 || 12 }}\n"
+    ) in text
+    assert "        if: github.event_name == 'workflow_dispatch' && env.RESOURCE_PROFILE != 'none'\n" in text
     for path in ("scripts/diarization_model_smoke.py", ".github/workflows/diarization-model-smoke.yml", "Dockerfile",
                  "docker-compose.diarization.yml", "agentch/diarizer_sherpa.py"):
         assert f"      - {path}\n" in text, path
