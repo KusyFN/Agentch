@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any
 
 import pytest
-from conftest import Harness, standard_wav, texts_script
+from conftest import Harness, drop_schema_12_objects, standard_wav, texts_script
 
 from agentch.db import SCHEMA_VERSION, init_db
 from agentch.mcp_server import McpServer
@@ -379,6 +379,7 @@ def test_populated_version_8_archive_upgrades_unchanged_then_erases(harness: Har
     tasks = harness.get("/v1/tasks").json()
     conn = sqlite3.connect(harness.settings.db_path)
     try:
+        drop_schema_12_objects(conn)  # first: its mutation triggers also match the pattern below
         for name in ("segments_erased_recording", "segment_revisions_erased_recording",
                      "task_candidates_erased_recording", "recording_speakers_erased_recording",
                      "recordings_erased_status_fixed", "transcript_erasures_no_update",
@@ -403,7 +404,7 @@ def test_populated_version_8_archive_upgrades_unchanged_then_erases(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 11
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 12
         for table, rows in dump_before.items():
             assert conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows, table
         assert conn.execute("SELECT COUNT(*) FROM transcript_erasures").fetchone()[0] == 0

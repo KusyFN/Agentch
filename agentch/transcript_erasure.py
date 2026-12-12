@@ -24,7 +24,8 @@ Only recordings with status 'transcribed' whose job (if any) is 'succeeded' are 
 job is never claimed again and /jobs/{id}/retry refuses transcribed recordings. Queued, processing
 and failed recordings are refused (failed jobs can be retried and could republish text).
 
-Deleted per recording: task_due_revalidations of its tasks, task_candidates (incl. review and
+Deleted per recording: task_due_revalidations and task_cancellation_events (incl. private cancel
+/restore reasons; schema 12, counted with their tasks) of its tasks, task_candidates (incl. review and
 completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
 and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
 their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
@@ -86,6 +87,10 @@ _FINGERPRINT_QUERIES = (
                              JOIN task_candidates AS t ON t.id = v.task_id WHERE t.recording_id = ? ORDER BY v.id"""),
     ("speakers", """SELECT label, speaker_id, is_self, name_updated_at_ms FROM recording_speakers
                     WHERE recording_id = ? ORDER BY label"""),
+    # Schema 12: cancel/restore events (with private reasons) of this recording's tasks.
+    ("task_cancellations", """SELECT e.id, e.task_id, e.revision, e.action FROM task_cancellation_events AS e
+                              WHERE e.recording_id = ?1 OR e.task_id IN
+                                  (SELECT id FROM task_candidates WHERE recording_id = ?1) ORDER BY e.id"""),
 )
 
 
@@ -101,6 +106,13 @@ _CROSS_LINK_QUERIES = (
        WHERE s.recording_id = ?1 AND t.recording_id IS NOT s.recording_id LIMIT 1""",
     """SELECT 1 FROM task_candidates AS t JOIN segments AS s ON s.id = t.segment_id
        WHERE t.recording_id = ?1 AND s.recording_id IS NOT t.recording_id LIMIT 1""",
+    # Schema 12: a cancel/restore event whose copied recording_id differs from its task's recording.
+    # Confirm deletes events by recording_id OR task, so such a row would make another recording's
+    # task silently lose (or reopen from) its cancellation state.
+    """SELECT 1 FROM task_cancellation_events AS e JOIN task_candidates AS t ON t.id = e.task_id
+       WHERE e.recording_id = ?1 AND t.recording_id IS NOT ?1 LIMIT 1""",
+    """SELECT 1 FROM task_cancellation_events AS e JOIN task_candidates AS t ON t.id = e.task_id
+       WHERE t.recording_id = ?1 AND e.recording_id IS NOT ?1 LIMIT 1""",
 )
 
 
@@ -159,7 +171,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str) -> ErasurePlan:
         if conn.execute(sql, (recording_id,)).fetchone() is not None:
             raise ErasureError(
                 409, "inconsistent_transcript_links",
-                "Some transcript rows of this recording are linked to a segment of another recording; nothing was "
+                "Some transcript rows of this recording are linked to another recording; nothing was "
                 "erased. Repair the inconsistent rows first.",
             )
     digest = hashlib.sha256()
@@ -196,6 +208,13 @@ def confirm(
     conn.execute(
         """DELETE FROM task_due_revalidations WHERE task_id IN
                (SELECT id FROM task_candidates WHERE recording_id = ?)""",
+        (recording_id,),
+    )
+    # Explicit, before the tasks (ON DELETE CASCADE is only a backstop): cancel/restore events and
+    # their private reasons go with the tasks they belong to.
+    conn.execute(
+        """DELETE FROM task_cancellation_events WHERE recording_id = ?1 OR task_id IN
+               (SELECT id FROM task_candidates WHERE recording_id = ?1)""",
         (recording_id,),
     )
     conn.execute("DELETE FROM task_candidates WHERE recording_id = ?", (recording_id,))

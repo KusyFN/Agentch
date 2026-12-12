@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any
 
 from agentch.recording_clock import CLOCK_BASIS_ADMIN, due_depends_on_clock, due_needs_revalidation
+from agentch.task_cancellation import cancellation_view
 from agentch.textutil import build_snippet
 from agentch.timeutil import iso_from_ms, utc_offset_of
 
@@ -440,6 +441,9 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
             "completed_at": iso_from_ms(row["completed_at_ms"]),
             "note": row["completion_note"],
         },
+        # Set only by an explicit admin cancel/restore (schema 12); 'canceled' tasks leave follow-ups
+        # and the default task list. Status, revision and time only: the private reason is admin-only.
+        "cancellation": cancellation_view(row),
     }
 
 

@@ -279,13 +279,20 @@ def list_tasks(
     commitment: Literal["explicit", "uncertain"] | None = None,
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
     completion: Literal["open", "completed"] | None = None,
+    cancellation: Literal["active", "canceled", "all"] = Query(
+        default="active",
+        description=(
+            "active (default): tasks an admin has not canceled. canceled: only canceled tasks (safe status, "
+            "never the private reason). all: both."
+        ),
+    ),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
     rows = queries.list_tasks(
         conn, review_state=review_state, commitment=commitment, recording_id=recording_id,
-        completion=completion, limit=limit + 1, offset=offset,
+        completion=completion, limit=limit + 1, offset=offset, cancellation=cancellation,
     )
     rows, next_offset = _page(rows, limit, offset)
     return {

@@ -178,7 +178,8 @@ TOOLS = (
         name="list_task_candidates",
         description=(
             "List task candidates extracted from conversations, with source citation, source speaker, and explicit self/other/unknown owner relation, "
-            "due date and whether the commitment was explicit or uncertain. Read-only."
+            "due date and whether the commitment was explicit or uncertain. Tasks an admin canceled are excluded "
+            "unless cancellation is 'canceled' or 'all'. Read-only."
         ),
         input_schema={
             "type": "object",
@@ -187,19 +188,24 @@ TOOLS = (
                 "commitment": {"type": "string", "enum": ["explicit", "uncertain"]},
                 "recording_id": {"type": "string"},
                 "completion": {"type": "string", "enum": ["open", "completed"]},
+                "cancellation": {
+                    "type": "string", "enum": ["active", "canceled", "all"],
+                    "description": "active (default): not canceled by an admin; canceled: only canceled; all: both",
+                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 "offset": {"type": "integer", "minimum": 0},
             },
             "additionalProperties": False,
         },
         to_request=lambda a: (
-            "/v1/tasks", _pick(a, "review_state", "commitment", "recording_id", "completion", "limit", "offset")
+            "/v1/tasks",
+            _pick(a, "review_state", "commitment", "recording_id", "completion", "cancellation", "limit", "offset"),
         ),
     ),
     ToolSpec(
         name="list_follow_ups",
         description=(
-            "List urgent follow-ups: explicit, non-dismissed, not completed commitments with a trusted due date that are due "
+            "List urgent follow-ups: explicit, non-dismissed, not completed, not canceled commitments with a trusted due date that are due "
             "within due_within_days or overdue by at most overdue_days (server timezone). Ordered by due date; "
             "each item has a stable task_id, change_key for dedupe, owner and source citation. Read-only; "
             "it sends no notifications."

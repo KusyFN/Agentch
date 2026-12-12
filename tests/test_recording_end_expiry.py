@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any
 
 import pytest
-from conftest import Harness, standard_wav, texts_script
+from conftest import Harness, drop_schema_12_objects, standard_wav, texts_script
 
 from agentch.db import SCHEMA_VERSION, init_db
 from agentch.providers import FakeTranscriptionProvider
@@ -206,6 +206,7 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
     try:
         # A version 6 archive predates schema 11: remove its checkpoint table and the triggers
         # whose bodies reference recordings before the table is rebuilt (init_db recreates them).
+        drop_schema_12_objects(conn)
         _drop_schema_11_objects(conn)
         conn.execute(_V6_RECORDINGS_DDL)
         columns = ", ".join(r[1] for r in conn.execute("PRAGMA table_info(recordings_v6)"))
@@ -222,7 +223,7 @@ def test_populated_version_6_archive_upgrades_without_changing_any_row(harness: 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 11
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 12
         assert _snapshot(conn) == before
         new_values = conn.execute(f"SELECT {', '.join(_SCHEMA_7_COLUMNS)} FROM recordings").fetchall()
         assert new_values == [(None, None, None, None)] * 2
