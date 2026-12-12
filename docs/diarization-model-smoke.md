@@ -43,6 +43,8 @@ depends on, and when started by hand with `workflow_dispatch`.
 - The mixed-speaker/unknown boundary is not exercised with real models. It is deterministic
   in `align_turns_to_spans` and is covered by `tests/test_offline_diarization.py`.
 - It shows nothing about production hosts, other architectures, long recordings or resource use.
+  A separate, manual-only step of the same workflow measures resource use over generated long
+  timelines; see [the resource measurement page](diarization-resource-eval.md).
 
 ## Model files and licenses
 
