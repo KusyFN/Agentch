@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -785,6 +785,28 @@ BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recor
 
 SCHEMA += COMPARISON_SCHEMA
 
+# Schema 15: opt-in native Auday asynchronous tasks (see agentch.auday_async and docs/auday-async.md). One
+# row per recording at most (UNIQUE recording_id): the opaque random task id a client polls with, the ingest
+# token that owns it, the intake-measured PCM WAV length and the capability expiry. It holds no text, no
+# bearer token and no result token: result tokens are HMAC-derived from task_id with a server-side key that is
+# never stored here. Rows are immutable; nothing in the transcript pipeline reads them.
+AUDAY_ASYNC_SCHEMA = """
+CREATE TABLE IF NOT EXISTS auday_async_tasks (
+    task_id TEXT PRIMARY KEY CHECK (length(task_id) = 64 AND task_id NOT GLOB '*[^0-9a-f]*'),
+    recording_id TEXT NOT NULL UNIQUE REFERENCES recordings(id),
+    ingest_token_id INTEGER NOT NULL REFERENCES api_tokens(id),
+    response_format TEXT NOT NULL CHECK (response_format IN ('verbose_json')),
+    wav_frames INTEGER NOT NULL CHECK (wav_frames > 0),
+    wav_sample_rate INTEGER NOT NULL CHECK (wav_sample_rate > 0),
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms)
+);
+CREATE TRIGGER IF NOT EXISTS auday_async_tasks_no_update BEFORE UPDATE ON auday_async_tasks
+BEGIN SELECT RAISE(ABORT, 'auday_async_tasks rows are immutable'); END;
+"""
+
+SCHEMA += AUDAY_ASYNC_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -836,7 +858,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -13 database to 14 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -14 database to 15 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -965,6 +987,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # existing row changes; no comparison exists until an admin registers one explicitly.
             _execute_statements(conn, COMPARISON_SCHEMA, "schema 14")
             version = 14
+        if version == 14:
+            # 14 -> 15 adds the empty auday_async_tasks table and its trigger in this transaction. No existing
+            # row changes; no task exists until a client uses the opt-in native async mode.
+            _execute_statements(conn, AUDAY_ASYNC_SCHEMA, "schema 15")
+            version = 15
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 
