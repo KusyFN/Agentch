@@ -128,6 +128,9 @@ source audio that is still retained, so a model change effectively discards refe
 
 ## Encryption at rest (requirements only)
 
+A first unwired envelope now exists behind an optional extra. It does not manage keys, decide eligibility or
+prevent rollback. See [Voice reference envelope](voice-reference-envelope.md).
+
 No cryptography is implemented here, and no library is added. A later change must meet these requirements:
 
 - Use the authenticated encryption (AEAD) construction of a vetted, maintained library with its documented

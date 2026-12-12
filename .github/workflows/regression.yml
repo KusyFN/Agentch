@@ -22,8 +22,11 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install package and test dependencies
-        run: python -m pip install -e '.[dev]'
+        run: python -m pip install -e '.[dev,voice-references]'
       - name: Run synthetic-only regression suite
+        env:
+          # The envelope tests fail instead of skipping if the optional voice-references extra is missing.
+          AGENTCH_REQUIRE_VOICE_REFERENCES: "1"
         run: python -m pytest -q --tb=short
       - name: Validate Compose without starting services
         run: docker compose --env-file .env.example config --quiet

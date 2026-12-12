@@ -27,6 +27,9 @@ dev = ["pytest>=8"]
 # Optional local speaker diarizer (AGENTCH_DIARIZER=sherpa-onnx). Exact pin: the adapter checks
 # this version at start. Model files are not included and are never downloaded by Agentch.
 diarization = ["sherpa-onnx==1.13.7"]
+# Optional, unwired voice reference envelope (agentch/voice_reference_envelope.py, AESGCM only). Lower bound: the
+# documented AEAD API baseline. CI exercises the resolved compatible release.
+voice-references = ["cryptography>=46.0.0"]
 
 [project.scripts]
 agentch = "agentch.cli:main"
