@@ -176,3 +176,10 @@ Access only via `127.0.0.1`.
 
 For the staged path from this offline run to a bounded trial with the real app (isolated stack,
 operator gate, tailnet-only route, rollback), see [auday-rollout.md](auday-rollout.md).
+
+
+### Optional native Auday filename clock
+
+`AGENTCH_AUDAY_NATIVE_FILENAME_CLOCK_ENABLED=false` by default. An operator who has matched their Auday device’s displayed recording start to the timestamp of the **same** uploaded clip may opt in. Coverage is only authenticated native asynchronous Auday PCM WAV uploads using the exact observed UTC-plus-UUID basename; an explicit start field always takes precedence, including an invalid explicit start. Plausibility checks compare the exact uploaded duration and receipt, not an inferred end from speech detection. The read API preserves the `auday_native_filename_utc` basis, and absolute time is still only chunk precision. Receive time is never treated as a recording timestamp.
+
+The option changes no existing recordings, including retried file matches. Use separately verified source evidence before correcting historical timings. No Watch mark, speaker label, or voice profile is inferred from the filename or transcript.

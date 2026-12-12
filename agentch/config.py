@@ -181,6 +181,9 @@ class Settings:
     auday_async_max_concurrent_waits: int = 4
     # Per-process token bucket shared by the status and result endpoints (burst = 2 x rate).
     auday_async_requests_per_second: float = 10.0
+    # Opt-in: on the native async PCM WAV path only, and only when no explicit recorded_at was sent,
+    # trust the strict UTC timestamp in the exact observed Auday WAV basename (agentch.intake).
+    auday_native_filename_clock_enabled: bool = False
 
     def __post_init__(self) -> None:
         self._validate_auday_sync()
@@ -244,6 +247,8 @@ class Settings:
     def _validate_auday_async(self) -> None:
         if not isinstance(self.auday_async_enabled, bool):
             raise ConfigError("AGENTCH_AUDAY_ASYNC_ENABLED must be a boolean")
+        if not isinstance(self.auday_native_filename_clock_enabled, bool):
+            raise ConfigError("AGENTCH_AUDAY_NATIVE_FILENAME_CLOCK_ENABLED must be a boolean")
         integers = {
             "AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES": (self.auday_async_max_upload_bytes, 1,
                                                      AUDAY_ASYNC_MAX_UPLOAD_BYTES_CEILING),
@@ -386,6 +391,7 @@ class Settings:
                 "AGENTCH_AUDAY_SYNC_MAX_CONCURRENT", cls.auday_sync_max_concurrent
             ),
             auday_async_enabled=reader.boolean("AGENTCH_AUDAY_ASYNC_ENABLED", False),
+            auday_native_filename_clock_enabled=reader.boolean("AGENTCH_AUDAY_NATIVE_FILENAME_CLOCK_ENABLED", False),
             auday_async_max_upload_bytes=reader.integer(
                 "AGENTCH_AUDAY_ASYNC_MAX_UPLOAD_BYTES", cls.auday_async_max_upload_bytes
             ),
