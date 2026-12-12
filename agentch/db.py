@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -735,6 +735,56 @@ BEGIN UPDATE follow_up_ledger SET suppression_reason = 'recording_clock_correcte
 
 SCHEMA += LEDGER_SCHEMA
 
+# Schema 14: admin-registered transcript comparison artifacts (FR-03.4 comparison slice, see
+# agentch.transcript_comparison). An admin explicitly stores alternate text for ONE existing segment, to
+# read it side by side with that segment's machine text and current text. It is not a provider result, not
+# a correction and not evidence: nothing here is searched, indexed (no text_norm), cited by tasks, returned
+# by read-scope views or MCP, or adopted. Each row records the source segment's latest revision version at
+# registration (source_revision_version); when that differs from the segment's current latest version the
+# comparison is stale. At most one comparison per (segment, source revision version): a later one needs a
+# changed source. Rows are immutable and are deleted only with their segment (segment or recording
+# erasure, explicitly; ON DELETE CASCADE as a backstop). Every insert and delete bumps the recording's
+# transcript_mutations counter, so an earlier erasure preview goes stale. The guard refuses rows for an
+# erased recording or segment, a segment of another recording, or a stale source version.
+COMPARISON_SCHEMA = """
+CREATE TABLE IF NOT EXISTS transcript_comparisons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('tcm_' + 32 hex), never derived from content.
+    comparison_id TEXT NOT NULL UNIQUE CHECK (length(comparison_id) = 36 AND comparison_id GLOB 'tcm_*'),
+    recording_id TEXT NOT NULL,
+    segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    -- Latest segment_revisions.version of the segment at registration (0 = never revised).
+    source_revision_version INTEGER NOT NULL CHECK (source_revision_version >= 0),
+    -- Admin-chosen name of where the alternate text came from; private admin text.
+    label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 64),
+    -- Alternate text as entered; private admin text, never normalized for search.
+    text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4000),
+    note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 500),
+    created_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id),
+    UNIQUE (segment_id, source_revision_version)
+);
+CREATE INDEX IF NOT EXISTS transcript_comparisons_recording ON transcript_comparisons(recording_id);
+CREATE TRIGGER IF NOT EXISTS transcript_comparisons_no_update BEFORE UPDATE ON transcript_comparisons
+BEGIN SELECT RAISE(ABORT, 'transcript_comparisons rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_comparisons_guard BEFORE INSERT ON transcript_comparisons
+WHEN NOT EXISTS (SELECT 1 FROM segments AS s WHERE s.id = NEW.segment_id AND s.recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.segment_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE recording_id = NEW.recording_id)
+     OR NEW.source_revision_version IS NOT (SELECT COALESCE(MAX(x.version), 0) FROM segment_revisions AS x
+                                            WHERE x.segment_id = NEW.segment_id)
+BEGIN SELECT RAISE(ABORT, 'a comparison needs a current, unerased segment of this recording'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_comparisons_mutation_insert AFTER INSERT ON transcript_comparisons
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS transcript_comparisons_mutation_delete AFTER DELETE ON transcript_comparisons
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+"""
+
+SCHEMA += COMPARISON_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -786,7 +836,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -12 database to 13 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -13 database to 14 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -910,6 +960,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # row changes: nothing is staged by the upgrade, and polling is exactly as before.
             _execute_statements(conn, LEDGER_SCHEMA, "schema 13")
             version = 13
+        if version == 13:
+            # 13 -> 14 adds the empty transcript_comparisons table and its triggers in this transaction. No
+            # existing row changes; no comparison exists until an admin registers one explicitly.
+            _execute_statements(conn, COMPARISON_SCHEMA, "schema 14")
+            version = 14
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

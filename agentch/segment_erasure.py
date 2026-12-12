@@ -16,7 +16,8 @@ transcript_mutations counter. Two admin POST steps, never a GET:
 Deleted: the segment (machine text and text_norm), its segment_revisions (corrections, admin notes),
 its task_candidates (task text, review/completion notes), their task_due_revalidations and
 task_cancellation_events (schema 12; private cancel/restore reasons, counted with the tasks) and
-follow_up_ledger entries (schema 13; ids/keys only, counted with the tasks), and a
+follow_up_ledger entries (schema 13; ids/keys only, counted with the tasks), its transcript_comparisons
+(schema 14; admin-entered alternate text and notes, reported as comparison_artifacts in the preview), and a
 recording_speakers slot only when no surviving segment or task of the recording still uses its label
 (the admin display name is manual text that may identify the speaker of the erased segment).
 
@@ -72,6 +73,8 @@ class SegmentErasurePlan:
     cancellation_events: int = 0
     # Schema 13: follow-up ledger entries of the erased tasks (deleted with them, reported under "tasks").
     ledger_entries: int = 0
+    # Schema 14: admin comparison artifacts of the segment (deleted with it; reported separately).
+    comparisons: int = 0
 
     def counts(self) -> dict[str, int]:
         return {
@@ -163,6 +166,11 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         (segment_id, recording_id),
     ).fetchone() is not None:
         raise _inconsistent()
+    if conn.execute(
+        "SELECT 1 FROM transcript_comparisons WHERE segment_id = ? AND recording_id IS NOT ? LIMIT 1",
+        (segment_id, recording_id),
+    ).fetchone() is not None:
+        raise _inconsistent()
 
     revisions =conn.execute(
         "SELECT id, version, action FROM segment_revisions WHERE segment_id = ? ORDER BY id", (segment_id,)
@@ -186,6 +194,9 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         """SELECT f.id, f.task_id, f.evidence_key, f.suppression_reason FROM follow_up_ledger AS f
            JOIN task_candidates AS t ON t.id = f.task_id WHERE t.segment_id = ? ORDER BY f.id""",
         (segment_id,),
+    ).fetchall()
+    comparisons = conn.execute(
+        "SELECT id, source_revision_version FROM transcript_comparisons WHERE segment_id = ? ORDER BY id", (segment_id,)
     ).fetchall()
     labels = sorted({segment["speaker_label"], *(t["owner_label"] for t in tasks)} - {None})
     removable: list[sqlite3.Row] = []
@@ -219,6 +230,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         ("speakers", [tuple(s) for s in removable]),
         ("task_cancellations", [tuple(e) for e in cancellations]),
         ("follow_up_ledger", [tuple(f) for f in ledger]),
+        ("transcript_comparisons", [tuple(c) for c in comparisons]),
     ):
         digest.update(b"\x1e" + name.encode())
         for row in rows:
@@ -228,7 +240,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         chunk_index=segment["chunk_index"], start_ms=segment["start_ms"], end_ms=segment["end_ms"],
         revisions=len(revisions), tasks=len(tasks), due_revalidations=len(due),
         speaker_labels=tuple(s["label"] for s in removable), cancellation_events=len(cancellations),
-        ledger_entries=len(ledger),
+        ledger_entries=len(ledger), comparisons=len(comparisons),
     )
 
 
@@ -263,6 +275,8 @@ def _erase(
         (sid, rid), plan.ledger_entries,
     )
     delete("DELETE FROM task_candidates WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.tasks)
+    delete("DELETE FROM transcript_comparisons WHERE segment_id = ? AND recording_id = ?", (sid, rid),
+           plan.comparisons)
     delete("DELETE FROM segment_revisions WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.revisions)
     delete("DELETE FROM segments WHERE id = ? AND recording_id = ?", (sid, rid), 1)
     for label in plan.speaker_labels:

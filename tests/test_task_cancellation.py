@@ -403,7 +403,7 @@ def test_populated_version_11_archive_upgrades_unchanged_then_cancels(harness: H
 
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 14
         assert conn.execute("SELECT * FROM task_candidates ORDER BY id").fetchall() == dump
         assert conn.execute("SELECT COUNT(*) FROM task_cancellation_events").fetchone()[0] == 0
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}

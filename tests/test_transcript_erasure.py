@@ -404,7 +404,7 @@ def test_populated_version_8_archive_upgrades_unchanged_then_erases(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 14
         for table, rows in dump_before.items():
             assert conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows, table
         assert conn.execute("SELECT COUNT(*) FROM transcript_erasures").fetchone()[0] == 0

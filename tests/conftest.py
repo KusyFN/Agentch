@@ -180,10 +180,30 @@ SCHEMA_13_TRIGGERS = (
 )
 
 
+SCHEMA_14_TRIGGERS = (
+    "transcript_comparisons_guard", "transcript_comparisons_mutation_delete", "transcript_comparisons_mutation_insert",
+    "transcript_comparisons_no_update",
+)
+
+
+def drop_schema_14_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 14: no transcript comparison table or triggers. Fails
+    loudly if schema 14 changes or the fixture registered a comparison."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'transcript\\_comparisons\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_14_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM transcript_comparisons").fetchone()[0] == 0
+    conn.execute("DROP TABLE transcript_comparisons")
+
+
 def drop_schema_13_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 13: no follow-up ledger, none of its triggers (several
-    sit on task_candidates, segment_revisions, recordings and task_cancellation_events, which some
-    fixtures rebuild). Fails loudly if schema 13 changes or the fixture staged anything."""
+    """Rewinds a current archive to before schema 13 (and therefore 14): no follow-up ledger, none of its
+    triggers (several sit on task_candidates, segment_revisions, recordings and task_cancellation_events,
+    which some fixtures rebuild). Fails loudly if schema 13 changes or the fixture staged anything."""
+    drop_schema_14_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'follow\\_up\\_ledger\\_%' ESCAPE '\\'"
     ))
