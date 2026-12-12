@@ -17,6 +17,8 @@ services:
       AGENTCH_DATA_DIR: /data
       AGENTCH_TIMEZONE: ${AGENTCH_TIMEZONE:-UTC}
       AGENTCH_MAX_UPLOAD_BYTES: ${AGENTCH_MAX_UPLOAD_BYTES:-536870912}
+      # Optional admin authorization metadata for short speaker reference spans.
+      AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED: ${AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED:-false}
       # Optional, short PCM WAV Auday replies. Disabled unless explicitly enabled.
       AGENTCH_AUDAY_SYNC_ENABLED: ${AGENTCH_AUDAY_SYNC_ENABLED:-false}
       AGENTCH_AUDAY_SYNC_MAX_UPLOAD_BYTES: ${AGENTCH_AUDAY_SYNC_MAX_UPLOAD_BYTES:-1048576}

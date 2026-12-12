@@ -71,6 +71,7 @@ An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while it
 | `recording_speakers` | Per-recording labels with an optional admin-assigned display name. |
 | `people` | Schema 17. Admin-registered confirmed people: an opaque `person_id`, one unique display name, and optional private attributes that only the admin scope can read. See [Confirmed people](confirmed-people.md). |
 | `recording_speaker_people` | Schema 17. Explicit admin links from one recording slot (label + `speaker_id`) to one person. A link is never created automatically and is deleted with its slot or its person. |
+| `voice_reference_intents` | Schema 18. Admin-granted, revocable authorizations to use one exact centisecond span of one linked segment as a future voice reference. A row holds ids, offsets, revisions and timestamps only. Triggers end it when its link, person, segment or audio changes. It is deleted with its person or segment. See [Voice reference intents](voice-reference-intents.md). |
 | `task_candidates` | Extracted tasks with source segment, owner label, due date, commitment level and review state. |
 | `usage_events` | One row per provider call: audio milliseconds, bytes, outcome and tokens. |
 | `api_tokens` | SHA-256 digests of tokens, each with exactly one scope. |

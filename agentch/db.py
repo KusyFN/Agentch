@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -904,6 +904,146 @@ BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recor
 
 SCHEMA += PEOPLE_SCHEMA
 
+# Schema 18: admin-granted, revocable intents to use one human-confirmed speaker span as a future voice reference
+# (Issue #66, see agentch.voice_reference_intents and docs/voice-reference-intents.md). Default off
+# (AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED). A row authorizes ONE exact centisecond span of ONE segment for ONE
+# linked person; it holds ids, offsets, revisions and timestamps only: no audio, text, names or vectors, and
+# nothing reads audio or extracts a vector. The guard re-checks the live facts on insert. The identity and span
+# are immutable; the only change is one terminal end (ended_reason), set by an explicit revoke or by the
+# triggers below when a fact the intent depends on changes. Those triggers are scoped to the exact link, person,
+# segment, audio file or recording, so other spans are untouched; an ended intent is never reactivated (a new
+# grant needs a new preflight token, and every token is UNIQUE). Rows are deleted with their person (explicit
+# deletion) and their segment (explicit erasure; ON DELETE CASCADE as a backstop). Every insert, update and delete
+# bumps the recording's transcript_mutations counter, so an earlier erasure preview or intent preflight goes stale.
+VOICE_REFERENCE_ENDED_REASONS = (
+    "revoked", "link_removed", "person_changed", "segment_revised", "segment_speaker_changed", "segment_overlap",
+    "audio_deleted", "audio_retention_changed",
+)
+VOICE_REFERENCE_INTENT_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS voice_reference_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('vri_' + 32 hex), random, never derived from content.
+    intent_id TEXT NOT NULL UNIQUE CHECK (length(intent_id) = 36 AND intent_id GLOB 'vri_*'),
+    -- The preflight fingerprint the grant matched. UNIQUE: a replayed grant finds this row and is never
+    -- re-inserted, so a revoked or invalidated grant cannot come back through a stale request.
+    preflight_token TEXT NOT NULL UNIQUE CHECK (length(preflight_token) = 68 AND preflight_token GLOB 'vrp_*'),
+    person_id TEXT NOT NULL REFERENCES people(person_id) ON DELETE CASCADE,
+    person_revision INTEGER NOT NULL CHECK (person_revision >= 1),
+    recording_id TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    label TEXT NOT NULL,
+    speaker_id TEXT NOT NULL,
+    -- linked_at_ms of the slot link in force at grant (the link row itself is never updated).
+    link_linked_at_ms INTEGER NOT NULL,
+    segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    chunk_id INTEGER NOT NULL,
+    segment_start_ms INTEGER NOT NULL,
+    segment_end_ms INTEGER NOT NULL,
+    -- Latest segment_revisions.version at grant (0 = never revised).
+    source_revision_version INTEGER NOT NULL CHECK (source_revision_version >= 0),
+    original_audio_file_id INTEGER NOT NULL,
+    chunk_audio_file_id INTEGER NOT NULL,
+    -- Centiseconds on the original recording timeline: 1 cs = 10 ms = 160 samples at 16 kHz. The length bounds
+    -- equal the bounded extractor's 3..15 s (agentch.voice_embedding).
+    start_cs INTEGER NOT NULL CHECK (start_cs >= 0),
+    end_cs INTEGER NOT NULL,
+    audio_expires_at_ms INTEGER NOT NULL,
+    granted_at_ms INTEGER NOT NULL,
+    granted_by_token_id INTEGER REFERENCES api_tokens(id),
+    -- NULL = not ended. Set once, never cleared.
+    ended_reason TEXT CHECK (ended_reason IS NULL OR ended_reason IN
+        ({", ".join(f"'{r}'" for r in VOICE_REFERENCE_ENDED_REASONS)})),
+    revoked_at_ms INTEGER,
+    revoked_by_token_id INTEGER REFERENCES api_tokens(id),
+    CHECK (end_cs - start_cs BETWEEN 300 AND 1500),
+    CHECK ((revoked_at_ms IS NOT NULL) = (ended_reason IS 'revoked'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS voice_reference_intents_one_active ON voice_reference_intents(segment_id)
+    WHERE ended_reason IS NULL;
+CREATE INDEX IF NOT EXISTS voice_reference_intents_recording ON voice_reference_intents(recording_id, label);
+CREATE INDEX IF NOT EXISTS voice_reference_intents_person ON voice_reference_intents(person_id);
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_guard BEFORE INSERT ON voice_reference_intents
+WHEN NEW.ended_reason IS NOT NULL OR NEW.revoked_at_ms IS NOT NULL
+     OR NOT EXISTS (SELECT 1 FROM people AS p WHERE p.person_id = NEW.person_id AND p.revision = NEW.person_revision)
+     OR NOT EXISTS (SELECT 1 FROM recording_speaker_people AS l JOIN recording_speakers AS sp
+                        ON sp.recording_id = l.recording_id AND sp.label = l.label AND sp.speaker_id = l.speaker_id
+                    WHERE l.recording_id = NEW.recording_id AND l.label = NEW.label AND l.speaker_id = NEW.speaker_id
+                          AND l.person_id = NEW.person_id AND l.linked_at_ms = NEW.link_linked_at_ms)
+     OR NOT EXISTS (SELECT 1 FROM segments AS s WHERE s.id = NEW.segment_id AND s.recording_id = NEW.recording_id
+                    AND s.chunk_id = NEW.chunk_id AND s.speaker_label = NEW.label AND s.start_ms = NEW.segment_start_ms
+                    AND s.end_ms = NEW.segment_end_ms AND s.start_ms <= NEW.start_cs * 10
+                    AND NEW.end_cs * 10 <= s.end_ms)
+     OR NEW.source_revision_version IS NOT (SELECT COALESCE(MAX(x.version), 0) FROM segment_revisions AS x
+                                            WHERE x.segment_id = NEW.segment_id)
+     OR NOT EXISTS (SELECT 1 FROM recordings AS r WHERE r.id = NEW.recording_id AND r.status = 'transcribed'
+                    AND r.content_sha256 = NEW.content_sha256 AND r.audio_purged_at_ms IS NULL
+                    AND r.audio_expires_at_ms = NEW.audio_expires_at_ms)
+     OR NOT EXISTS (SELECT 1 FROM audio_files AS f WHERE f.id = NEW.original_audio_file_id
+                    AND f.recording_id = NEW.recording_id AND f.kind = 'original' AND f.deleted_at_ms IS NULL)
+     OR NOT EXISTS (SELECT 1 FROM audio_files AS f JOIN chunks AS c ON c.audio_file_id = f.id
+                    WHERE f.id = NEW.chunk_audio_file_id AND c.id = NEW.chunk_id AND f.recording_id = NEW.recording_id
+                    AND f.kind = 'chunk' AND f.deleted_at_ms IS NULL)
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'a voice reference intent needs the live linked slot, segment, revision and retained audio'); END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_end_only BEFORE UPDATE ON voice_reference_intents
+WHEN OLD.ended_reason IS NOT NULL OR NEW.ended_reason IS NULL
+     OR NEW.id IS NOT OLD.id OR NEW.intent_id IS NOT OLD.intent_id OR NEW.preflight_token IS NOT OLD.preflight_token
+     OR NEW.person_id IS NOT OLD.person_id OR NEW.person_revision IS NOT OLD.person_revision
+     OR NEW.recording_id IS NOT OLD.recording_id OR NEW.content_sha256 IS NOT OLD.content_sha256
+     OR NEW.label IS NOT OLD.label OR NEW.speaker_id IS NOT OLD.speaker_id
+     OR NEW.link_linked_at_ms IS NOT OLD.link_linked_at_ms OR NEW.segment_id IS NOT OLD.segment_id
+     OR NEW.chunk_id IS NOT OLD.chunk_id OR NEW.segment_start_ms IS NOT OLD.segment_start_ms
+     OR NEW.segment_end_ms IS NOT OLD.segment_end_ms OR NEW.source_revision_version IS NOT OLD.source_revision_version
+     OR NEW.original_audio_file_id IS NOT OLD.original_audio_file_id
+     OR NEW.chunk_audio_file_id IS NOT OLD.chunk_audio_file_id OR NEW.start_cs IS NOT OLD.start_cs
+     OR NEW.end_cs IS NOT OLD.end_cs OR NEW.audio_expires_at_ms IS NOT OLD.audio_expires_at_ms
+     OR NEW.granted_at_ms IS NOT OLD.granted_at_ms OR NEW.granted_by_token_id IS NOT OLD.granted_by_token_id
+BEGIN SELECT RAISE(ABORT, 'a voice reference intent only changes by one terminal end'); END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_mutation_insert AFTER INSERT ON voice_reference_intents
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_mutation_update AFTER UPDATE ON voice_reference_intents
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_mutation_delete AFTER DELETE ON voice_reference_intents
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+-- Scoped invalidation: each trigger ends only the active intents bound to the changed link, person, segment,
+-- audio file or recording.
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_unlink AFTER DELETE ON recording_speaker_people
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'link_removed'
+      WHERE recording_id = OLD.recording_id AND label = OLD.label AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_person_update AFTER UPDATE ON people
+WHEN NEW.revision IS NOT OLD.revision  -- people_update_guard makes every update increment the revision
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'person_changed'
+      WHERE person_id = OLD.person_id AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_revision AFTER INSERT ON segment_revisions
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'segment_revised'
+      WHERE segment_id = NEW.segment_id AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_segment_speaker AFTER UPDATE OF speaker_label ON segments
+WHEN NEW.speaker_label IS NOT OLD.speaker_label
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'segment_speaker_changed'
+      WHERE segment_id = OLD.id AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_segment_insert AFTER INSERT ON segments
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'segment_overlap'
+      WHERE recording_id = NEW.recording_id AND ended_reason IS NULL
+            AND segment_start_ms < NEW.end_ms AND segment_end_ms > NEW.start_ms; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_purge AFTER UPDATE OF audio_purged_at_ms ON recordings
+WHEN NEW.audio_purged_at_ms IS NOT NULL
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'audio_deleted'
+      WHERE recording_id = NEW.id AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_expiry_change AFTER UPDATE OF audio_expires_at_ms ON recordings
+WHEN NEW.audio_expires_at_ms IS NOT OLD.audio_expires_at_ms
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'audio_retention_changed'
+      WHERE recording_id = NEW.id AND ended_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS voice_reference_intents_on_audio_delete AFTER UPDATE OF deleted_at_ms ON audio_files
+WHEN NEW.deleted_at_ms IS NOT NULL
+BEGIN UPDATE voice_reference_intents SET ended_reason = 'audio_deleted'
+      WHERE (original_audio_file_id = NEW.id OR chunk_audio_file_id = NEW.id) AND ended_reason IS NULL; END;
+"""
+
+SCHEMA += VOICE_REFERENCE_INTENT_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -955,7 +1095,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -16 database to 17 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -17 database to 18 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -1100,6 +1240,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # does so explicitly, so every existing view and search response is as before.
             _execute_statements(conn, PEOPLE_SCHEMA, "schema 17")
             version = 17
+        if version == 17:
+            # 17 -> 18 adds the empty voice_reference_intents table and its triggers in this transaction. No
+            # existing row changes: no intent exists until an admin grants one with the feature enabled.
+            _execute_statements(conn, VOICE_REFERENCE_INTENT_SCHEMA, "schema 18")
+            version = 18
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

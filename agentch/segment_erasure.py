@@ -288,6 +288,9 @@ def _erase(
     delete("DELETE FROM segment_revisions WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.revisions)
     delete("DELETE FROM segment_chunk_speakers WHERE segment_id = ? AND recording_id = ?", (sid, rid),
            plan.chunk_speakers)
+    # Schema 18: voice reference intents of this segment go with it (explicit; CASCADE is a backstop). Not
+    # counted: any intent change bumps the mutation counter, which the preview token covers.
+    conn.execute("DELETE FROM voice_reference_intents WHERE segment_id = ?", (sid,))
     delete("DELETE FROM segments WHERE id = ? AND recording_id = ?", (sid, rid), 1)
     for label in plan.speaker_labels:
         # Schema 17: a removed slot's confirmed-person link goes with it (explicit; CASCADE is a backstop). The

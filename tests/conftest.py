@@ -201,9 +201,34 @@ SCHEMA_17_TRIGGERS = (
 )
 
 
+SCHEMA_18_TRIGGERS = (
+    "voice_reference_intents_end_only", "voice_reference_intents_guard", "voice_reference_intents_mutation_delete",
+    "voice_reference_intents_mutation_insert", "voice_reference_intents_mutation_update",
+    "voice_reference_intents_on_audio_delete", "voice_reference_intents_on_expiry_change",
+    "voice_reference_intents_on_person_update", "voice_reference_intents_on_purge", "voice_reference_intents_on_revision",
+    "voice_reference_intents_on_segment_insert", "voice_reference_intents_on_segment_speaker",
+    "voice_reference_intents_on_unlink",
+)
+
+
+def drop_schema_18_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 18: no voice reference intents or their triggers (several sit on
+    people, recording_speaker_people, segments, segment_revisions, recordings and audio_files). Fails loudly if
+    schema 18 changes or the fixture granted an intent."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'voice\\_reference\\_intents\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_18_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM voice_reference_intents").fetchone()[0] == 0
+    conn.execute("DROP TABLE voice_reference_intents")  # drops its indexes too
+
+
 def drop_schema_17_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 17: no people registry, person links or their triggers.
-    Fails loudly if schema 17 changes or the fixture registered or linked a person."""
+    """Rewinds a current archive to before schema 17 (and therefore 18): no people registry, person links or their
+    triggers. Fails loudly if schema 17 changes or the fixture registered or linked a person."""
+    drop_schema_18_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'people\\_%' ESCAPE '\\' "
         "OR name LIKE 'recording\\_speaker\\_people\\_%' ESCAPE '\\')"

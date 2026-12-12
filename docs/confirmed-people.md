@@ -99,7 +99,9 @@ These include attributes, `link_count` and up to 100 links (`links_truncated` sh
   `confirmed_person` shows the new state.
 - **Person deletion**: `GET /v1/people/{id}` and `GET /v1/search?person_id={id}` return
   `404 person_not_found`, so an agent can tell "deleted or unknown person" from "no matching speech". The id
-  is random and never issued again. Slots, labels, slot display names and other people stay unchanged.
+  is random and never issued again. Slots, labels, slot display names and other people stay unchanged. The
+  person's voice reference intents (schema 18, [voice-reference-intents.md](voice-reference-intents.md)) are
+  deleted in the same transaction.
 - **Transcript erasure** (whole recording) deletes the recording's links together with its slots. The
   people stay in the registry and keep their links to other recordings. A link added or removed after a
   preview changes the `transcript_mutations` counter, so that preview returns `409 stale_preview`.

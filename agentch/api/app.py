@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from agentch import __version__
 from agentch.auday_async import AsyncRuntime, TokenBucket, install_log_redaction, load_result_keys
 from agentch.auday_sync import SyncWaiter
-from agentch.api import admin, auday_async, ingest, read
+from agentch.api import admin, auday_async, ingest, read, voice_reference_intents
 from agentch.api.upload_limit import UploadSizeLimitMiddleware
 from agentch.config import Settings
 from agentch.db import init_db
@@ -55,6 +55,7 @@ def create_app(settings: Settings, *, clock: Clock = utc_now, env: Mapping[str, 
     app.include_router(auday_async.router)
     app.include_router(read.router)
     app.include_router(admin.router)
+    app.include_router(voice_reference_intents.router)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict[str, str]:
