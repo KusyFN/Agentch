@@ -265,6 +265,13 @@ def confirm(
                (SELECT id FROM segments WHERE recording_id = ?1)""",
         (recording_id,),
     )
+    # Schema 18: voice reference intents go with their segments (explicit; CASCADE is a backstop). They hold ids
+    # and offsets only; any intent change bumps the mutation counter, which the preview token covers.
+    conn.execute(
+        """DELETE FROM voice_reference_intents WHERE recording_id = ?1 OR segment_id IN
+               (SELECT id FROM segments WHERE recording_id = ?1)""",
+        (recording_id,),
+    )
     # Rows of another recording that point at these segments were refused by build_plan, so a
     # remaining foreign key reference here fails the statement and rolls everything back.
     conn.execute("DELETE FROM segments WHERE recording_id = ?", (recording_id,))

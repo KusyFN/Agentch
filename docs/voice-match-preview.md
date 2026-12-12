@@ -44,7 +44,8 @@ can run on real audio, the following separate pieces need their own review:
 1. A bounded vector extractor with a fixed model fingerprint that returns vectors for clean, long enough spans.
    A first, unwired version exists; see [voice-span-embedding.md](voice-span-embedding.md).
 2. Human-approved enrollment: consent, which confirmed slots may become templates, and where vectors are stored
-   and how they are encrypted and retained.
+   and how they are encrypted and retained. The authorization part exists, default off and unused:
+   [voice-reference-intents.md](voice-reference-intents.md). Vector storage, encryption and retention do not.
 3. Revocation: unlinking or deleting a person, or erasing a transcript or segment, must delete the derived
    templates too.
 4. The calibration above, then a review flow where an admin confirms or rejects each proposal through the

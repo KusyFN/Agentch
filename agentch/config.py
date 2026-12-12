@@ -189,10 +189,16 @@ class Settings:
     auday_async_max_concurrent_waits: int = 4
     # Per-process token bucket shared by the status and result endpoints (burst = 2 x rate).
     auday_async_requests_per_second: float = 10.0
+    # Admin voice reference intents (docs/voice-reference-intents.md). Disabled by default: preflight and grant
+    # answer 404 voice_reference_intents_disabled and write nothing. Reading and revoking existing intents stay
+    # available to admins in every mode, so turning the feature off never traps a grant.
+    voice_reference_intents_enabled: bool = False
 
     def __post_init__(self) -> None:
         self._validate_auday_sync()
         self._validate_auday_async()
+        if not isinstance(self.voice_reference_intents_enabled, bool):
+            raise ConfigError("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED must be a boolean")
         if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
             raise ConfigError(
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
@@ -445,6 +451,7 @@ class Settings:
             auday_async_requests_per_second=reader.number(
                 "AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND", cls.auday_async_requests_per_second
             ),
+            voice_reference_intents_enabled=reader.boolean("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED", False),
         )
 
 

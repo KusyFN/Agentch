@@ -177,6 +177,8 @@ def delete(conn: sqlite3.Connection, person_id: str, *, expected_revision: int) 
     if row["revision"] != expected_revision:
         raise PersonError(409, "revision_conflict",
                           f"The person is at revision {row['revision']}, not {expected_revision}; read it again.")
+    # Schema 18: voice reference intents of this person go with it (explicit; ON DELETE CASCADE is a backstop).
+    conn.execute("DELETE FROM voice_reference_intents WHERE person_id = ?", (person_id,))
     links = conn.execute("DELETE FROM recording_speaker_people WHERE person_id = ?", (person_id,)).rowcount
     conn.execute("DELETE FROM people WHERE person_id = ?", (person_id,))
     return links

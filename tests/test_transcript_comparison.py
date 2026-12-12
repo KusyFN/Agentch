@@ -359,13 +359,14 @@ def test_version_13_archive_upgrades_unchanged(harness: Harness, transcribed: An
     init_db(db)  # idempotent reopen
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 17
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 18
         assert conn.execute("SELECT COUNT(*) FROM transcript_comparisons").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM auday_async_tasks").fetchone()[0] == 0
     finally:
         conn.close()
     added = ("transcript_comparisons", "auday_async_tasks", "segment_chunk_speakers",
-             "CREATE TABLE people (", "TRIGGER people_", "INDEX people_", "recording_speaker_people")
+             "CREATE TABLE people (", "TRIGGER people_", "INDEX people_", "recording_speaker_people",
+             "voice_reference_intents")
     # Ignore only the new empty schema objects; existing data statements must remain byte-equal.
     after = [line for line in _dump(harness, exclude=("schema_meta",)) if not any(t in line for t in added)]
     assert after == [line for line in before if not any(t in line for t in added)]
