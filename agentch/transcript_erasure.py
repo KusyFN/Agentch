@@ -25,7 +25,8 @@ job is never claimed again and /jobs/{id}/retry refuses transcribed recordings. 
 and failed recordings are refused (failed jobs can be retried and could republish text).
 
 Deleted per recording: task_due_revalidations and task_cancellation_events (incl. private cancel
-/restore reasons; schema 12, counted with their tasks) of its tasks, task_candidates (incl. review and
+/restore reasons; schema 12, counted with their tasks) and follow_up_ledger entries (schema 13, ids and
+keys only, counted with their tasks) of its tasks, task_candidates (incl. review and
 completion notes), segment_revisions (incl. admin notes), segments, recording_speakers (labels
 and admin-entered display names). Kept: the recordings row, audio_files and audio on disk with
 their unchanged retention deadlines, chunks, jobs, usage_events, recording_clock_revisions
@@ -91,6 +92,10 @@ _FINGERPRINT_QUERIES = (
     ("task_cancellations", """SELECT e.id, e.task_id, e.revision, e.action FROM task_cancellation_events AS e
                               WHERE e.recording_id = ?1 OR e.task_id IN
                                   (SELECT id FROM task_candidates WHERE recording_id = ?1) ORDER BY e.id"""),
+    # Schema 13: follow-up ledger entries (ids/keys only) of this recording's tasks.
+    ("follow_up_ledger", """SELECT f.id, f.task_id, f.evidence_key, f.suppression_reason FROM follow_up_ledger AS f
+                            WHERE f.recording_id = ?1 OR f.task_id IN
+                                (SELECT id FROM task_candidates WHERE recording_id = ?1) ORDER BY f.id"""),
 )
 
 
@@ -113,6 +118,10 @@ _CROSS_LINK_QUERIES = (
        WHERE e.recording_id = ?1 AND t.recording_id IS NOT ?1 LIMIT 1""",
     """SELECT 1 FROM task_cancellation_events AS e JOIN task_candidates AS t ON t.id = e.task_id
        WHERE t.recording_id = ?1 AND e.recording_id IS NOT ?1 LIMIT 1""",
+    # Schema 13: a ledger entry whose copied recording/segment differs from its task's.
+    """SELECT 1 FROM follow_up_ledger AS f JOIN task_candidates AS t ON t.id = f.task_id
+       WHERE (f.recording_id = ?1 OR t.recording_id = ?1)
+             AND (f.recording_id IS NOT t.recording_id OR f.segment_id IS NOT t.segment_id) LIMIT 1""",
 )
 
 
@@ -214,6 +223,12 @@ def confirm(
     # their private reasons go with the tasks they belong to.
     conn.execute(
         """DELETE FROM task_cancellation_events WHERE recording_id = ?1 OR task_id IN
+               (SELECT id FROM task_candidates WHERE recording_id = ?1)""",
+        (recording_id,),
+    )
+    # Schema 13: staged follow-up ledger entries go with their tasks (explicit; CASCADE is a backstop).
+    conn.execute(
+        """DELETE FROM follow_up_ledger WHERE recording_id = ?1 OR task_id IN
                (SELECT id FROM task_candidates WHERE recording_id = ?1)""",
         (recording_id,),
     )

@@ -15,7 +15,8 @@ transcript_mutations counter. Two admin POST steps, never a GET:
 
 Deleted: the segment (machine text and text_norm), its segment_revisions (corrections, admin notes),
 its task_candidates (task text, review/completion notes), their task_due_revalidations and
-task_cancellation_events (schema 12; private cancel/restore reasons, counted with the tasks), and a
+task_cancellation_events (schema 12; private cancel/restore reasons, counted with the tasks) and
+follow_up_ledger entries (schema 13; ids/keys only, counted with the tasks), and a
 recording_speakers slot only when no surviving segment or task of the recording still uses its label
 (the admin display name is manual text that may identify the speaker of the erased segment).
 
@@ -69,6 +70,8 @@ class SegmentErasurePlan:
     speaker_labels: tuple[str, ...] = field(default=())
     # Schema 12: cancel/restore events of the erased tasks (deleted with them, reported under "tasks").
     cancellation_events: int = 0
+    # Schema 13: follow-up ledger entries of the erased tasks (deleted with them, reported under "tasks").
+    ledger_entries: int = 0
 
     def counts(self) -> dict[str, int]:
         return {
@@ -152,6 +155,14 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         (segment_id, recording_id),
     ).fetchone() is not None:
         raise _inconsistent()
+    # Schema 13: a ledger entry of these tasks labelled with another recording/segment is a corrupt link.
+    if conn.execute(
+        """SELECT 1 FROM follow_up_ledger AS f JOIN task_candidates AS t ON t.id = f.task_id
+           WHERE (t.segment_id = ?1 OR f.segment_id = ?1)
+                 AND (f.recording_id IS NOT ?2 OR f.segment_id IS NOT t.segment_id) LIMIT 1""",
+        (segment_id, recording_id),
+    ).fetchone() is not None:
+        raise _inconsistent()
 
     revisions =conn.execute(
         "SELECT id, version, action FROM segment_revisions WHERE segment_id = ? ORDER BY id", (segment_id,)
@@ -169,6 +180,11 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
     cancellations = conn.execute(
         """SELECT e.id, e.task_id, e.revision, e.action FROM task_cancellation_events AS e
            JOIN task_candidates AS t ON t.id = e.task_id WHERE t.segment_id = ? ORDER BY e.id""",
+        (segment_id,),
+    ).fetchall()
+    ledger = conn.execute(
+        """SELECT f.id, f.task_id, f.evidence_key, f.suppression_reason FROM follow_up_ledger AS f
+           JOIN task_candidates AS t ON t.id = f.task_id WHERE t.segment_id = ? ORDER BY f.id""",
         (segment_id,),
     ).fetchall()
     labels = sorted({segment["speaker_label"], *(t["owner_label"] for t in tasks)} - {None})
@@ -202,6 +218,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         ("due_revalidations", [tuple(v) for v in due]),
         ("speakers", [tuple(s) for s in removable]),
         ("task_cancellations", [tuple(e) for e in cancellations]),
+        ("follow_up_ledger", [tuple(f) for f in ledger]),
     ):
         digest.update(b"\x1e" + name.encode())
         for row in rows:
@@ -211,6 +228,7 @@ def build_plan(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> 
         chunk_index=segment["chunk_index"], start_ms=segment["start_ms"], end_ms=segment["end_ms"],
         revisions=len(revisions), tasks=len(tasks), due_revalidations=len(due),
         speaker_labels=tuple(s["label"] for s in removable), cancellation_events=len(cancellations),
+        ledger_entries=len(ledger),
     )
 
 
@@ -238,6 +256,11 @@ def _erase(
         """DELETE FROM task_cancellation_events WHERE task_id IN
                (SELECT id FROM task_candidates WHERE segment_id = ? AND recording_id = ?)""",
         (sid, rid), plan.cancellation_events,
+    )
+    delete(
+        """DELETE FROM follow_up_ledger WHERE task_id IN
+               (SELECT id FROM task_candidates WHERE segment_id = ? AND recording_id = ?)""",
+        (sid, rid), plan.ledger_entries,
     )
     delete("DELETE FROM task_candidates WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.tasks)
     delete("DELETE FROM segment_revisions WHERE segment_id = ? AND recording_id = ?", (sid, rid), plan.revisions)

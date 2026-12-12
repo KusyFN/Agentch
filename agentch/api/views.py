@@ -6,6 +6,8 @@ import sqlite3
 from datetime import date
 from typing import Any
 
+from agentch import queries
+from agentch.follow_up_evidence import evidence_key
 from agentch.recording_clock import CLOCK_BASIS_ADMIN, due_depends_on_clock, due_needs_revalidation
 from agentch.task_cancellation import cancellation_view
 from agentch.textutil import build_snippet
@@ -474,5 +476,7 @@ def follow_up_view(row: sqlite3.Row, today: date) -> dict[str, Any]:
         **task_view(row),
         "urgency": urgency,
         "days_until_due": days_until_due,
-        "change_key": f"task-{row['id']}:{row['due_date']}:{row['review_state']}",
+        "change_key": queries.follow_up_change_key(row),
+        # Opaque optimistic snapshot for POST /v1/admin/tasks/{id}/follow-up-ledger; not a dedupe key.
+        "evidence_key": evidence_key(row),
     }

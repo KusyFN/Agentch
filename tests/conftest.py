@@ -173,10 +173,33 @@ SCHEMA_12_TRIGGERS = (
 )
 
 
+SCHEMA_13_TRIGGERS = (
+    "follow_up_ledger_generation", "follow_up_ledger_guard", "follow_up_ledger_mutation_delete", "follow_up_ledger_mutation_insert",
+    "follow_up_ledger_mutation_update", "follow_up_ledger_on_cancellation", "follow_up_ledger_on_clock",
+    "follow_up_ledger_on_revision", "follow_up_ledger_on_task_change", "follow_up_ledger_suppress_only",
+)
+
+
+def drop_schema_13_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 13: no follow-up ledger, none of its triggers (several
+    sit on task_candidates, segment_revisions, recordings and task_cancellation_events, which some
+    fixtures rebuild). Fails loudly if schema 13 changes or the fixture staged anything."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'follow\\_up\\_ledger\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_13_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM follow_up_ledger").fetchone()[0] == 0
+    conn.execute("DROP TABLE follow_up_ledger")  # drops its indexes too
+    conn.execute("DROP TABLE follow_up_task_generations")  # counters only; recreated empty by the upgrade
+
+
 def drop_schema_12_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 12: archives older than 12 have no task cancellation
-    log and none of its triggers (two of which reference task_candidates, which some fixtures rebuild).
-    Fails loudly if schema 12 changes or the fixture canceled anything."""
+    """Rewinds a current archive to before schema 12 (and therefore 13): archives older than 12 have no
+    task cancellation log and none of its triggers (two of which reference task_candidates, which some
+    fixtures rebuild). Fails loudly if schema 12 changes or the fixture canceled anything."""
+    drop_schema_13_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'task\\_cancellation\\_%' ESCAPE '\\'"
     ))
