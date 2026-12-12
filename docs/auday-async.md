@@ -173,3 +173,6 @@ Access only via `127.0.0.1`.
    completion → 409.
 7. Headerless `verbose_json` with `AGENTCH_AUDAY_SYNC_ENABLED=true` still answers synchronously.
 8. Tear down and delete the volume and key file.
+
+For the staged path from this offline run to a bounded trial with the real app (isolated stack,
+operator gate, tailnet-only route, rollback), see [auday-rollout.md](auday-rollout.md).
