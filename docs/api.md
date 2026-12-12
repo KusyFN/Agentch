@@ -176,7 +176,9 @@ A reviewed task whose segment was never revised is unaffected (`needs_recheck: f
 - "Today" is the current time from the server clock, converted to `AGENTCH_TIMEZONE`. The window is `today - overdue_days` to `today + due_within_days`, both inclusive. Both default to 7 and are capped at 30, so an old overdue task leaves the queue instead of repeating forever.
 - Items are ordered by `due.date`, then `task_id`. `next_cursor` is an opaque value for the next page and is null on the last page. `limit` defaults to 20 (max 100).
 - The cursor carries the local date of the first page. Later pages reuse that date for `today`, `window`, `urgency` and `days_until_due`, so a walk that crosses midnight in `AGENTCH_TIMEZONE` neither skips nor repeats items because the window moved. Pass the same `due_within_days` and `overdue_days` on every page. A cursor is accepted on the day it was issued and on the next local day. An older cursor returns 410 Gone (`cursor_expired`: the cursor is too old; request the first page again). A malformed cursor, including the two-part format used before this change, returns 422 (`invalid_cursor`).
-- Each item is a task candidate (with `owner` and the exact `source` segment citation) plus `urgency` (`overdue`, `due_today` or `upcoming`), `days_until_due` and `change_key`.
+- Each item is a task candidate (with `owner` and the exact `source` segment citation) plus `urgency` (`overdue`, `due_today` or `upcoming`), `days_until_due`, `change_key` and `evidence_key`.
+
+`evidence_key` (`fev_` + 64 hex, opaque) is an optimistic snapshot of the follow-up's evidence, used only to stage it in the admin ledger (below). It is **not** a dedupe key: it also changes on transitions that return to the same visible state (complete then reopen, dismiss then re-accept, cancel then restore, a same-date due revalidation, an owner reassignment), because it includes monotonic counters. It hashes only ids, dates, states and counters, never text, names or recipients.
 
 A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<review_state>`). It stays the same across polls and changes only when the due date or review state changes. The adapter must store the keys it has delivered itself, because Agentch keeps no delivery state. Agentch does not choose a notification channel; the user must select one (for example chat, mail or a desktop notification) and configure it in the adapter.
 
@@ -204,12 +206,50 @@ A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<rev
 | `GET /v1/admin/usage/report?from_date&to_date[&rate_provider&rate_model&rate_per_audio_minute&currency]` | Read-only usage and savings report, grouped by `months` (`YYYY-MM`) and `days` (`YYYY-MM-DD`) in `AGENTCH_TIMEZONE`. See [Usage report](#usage-report-get-v1adminusagereport). |
 | `POST /v1/admin/retention/purge` | Runs the audio purge now. The worker also runs it periodically. |
 | `POST /v1/admin/recordings/{id}/transcript-erasure/preview` | Body `{"recording_id"}` (must equal the path). Read-only: returns `would_erase` counts and an opaque `preview_token`, or `already_erased: true` with the marker. 409 `recording_not_erasable` unless the recording is `transcribed` with a succeeded job. |
-| `POST /v1/admin/recordings/{id}/transcript-erasure` | Body `{"recording_id", "preview_token", "confirm": true}`. Deletes all transcript text, revisions, tasks (with their due revalidations and cancel/restore events, including private reasons; counted under `tasks`) and speaker slots of the recording in one transaction; keeps audio and retention. 409 `stale_preview` if any deletable row was inserted, updated or deleted since the preview (including a note-only edit); 409 `inconsistent_transcript_links` (preview too) if a revision or task links segments across recordings, in which case neither recording changes; a repeat returns the marker with `changed: false`. No restore. Read views then show `transcript_erasure` on the recording. See docs/security.md. |
+| `POST /v1/admin/recordings/{id}/transcript-erasure` | Body `{"recording_id", "preview_token", "confirm": true}`. Deletes all transcript text, revisions, tasks (with their due revalidations, cancel/restore events including private reasons, and follow-up ledger entries; counted under `tasks`) and speaker slots of the recording in one transaction; keeps audio and retention. 409 `stale_preview` if any deletable row was inserted, updated or deleted since the preview (including a note-only edit); 409 `inconsistent_transcript_links` (preview too) if a revision or task links segments across recordings, in which case neither recording changes; a repeat returns the marker with `changed: false`. No restore. Read views then show `transcript_erasure` on the recording. See docs/security.md. |
 | `POST /v1/admin/recordings/{id}/segments/{segment_id}/erasure/preview` | Body `{"recording_id", "segment_id"}` (both must equal the path). Read-only: `would_erase` counts and an opaque `preview_token` (`tse_…`), or `already_erased: true` with the tombstone. 404 for a segment of another recording; same eligibility as recording-wide erasure. |
-| `POST /v1/admin/recordings/{id}/segments/{segment_id}/erasure` | Body `{"recording_id", "segment_id", "preview_token", "confirm": true}`. Deletes this segment's text, revisions, tasks, their due revalidations and cancel/restore events, and speaker slots no surviving segment/task uses, and writes a text-free tombstone, in one transaction. 409 `stale_preview` after any transcript change of the recording (siblings and note-only edits included). A repeat returns the tombstone with `changed: false`. Read views show `segments_erased_individually` (a count). |
+| `POST /v1/admin/recordings/{id}/segments/{segment_id}/erasure` | Body `{"recording_id", "segment_id", "preview_token", "confirm": true}`. Deletes this segment's text, revisions, tasks, their due revalidations, cancel/restore events and follow-up ledger entries, and speaker slots no surviving segment/task uses, and writes a text-free tombstone, in one transaction. 409 `stale_preview` after any transcript change of the recording (siblings and note-only edits included). A repeat returns the tombstone with `changed: false`. Read views show `segments_erased_individually` (a count). |
 | `GET /v1/admin/recordings/{id}/segment-erasures` | The recording's tombstones: ids, original chunk index/offsets, counts. Never text. |
 
 Tokens are created and revoked only with the `agentch token` CLI, never over HTTP.
+
+### Local follow-up ledger (schema 13, admin only)
+
+A first, local-only slice of FR-06.6. An admin can intentionally record "this follow-up is staged" in a durable dedupe ledger and inspect it. **Nothing is sent, scheduled or delivered**: there is no adapter, channel, recipient, background job, CLI daemon or "sent" status, and `GET /v1/follow-ups` stays read-only (it only gained the additive `evidence_key` field; `change_key` and its dedupe meaning are unchanged; MCP `list_follow_ups` returns the same). Real delivery (FR-06.7) is not implemented.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /v1/admin/tasks/{task_id}/follow-up-ledger` `{"change_key": "…", "evidence_key": "fev_…", "segment_id": n, "overdue_days": 7, "due_within_days": 7}` (window optional, 0–30, strict integers; `evidence_key` required) | Stages one follow-up. `change_key`, `evidence_key` and `segment_id` must be the task's current values from `GET /v1/follow-ups`; the evidence key is recomputed and compared in the same write transaction, so a request built from a poll taken before any intervening change (even one that restored the same `change_key`, such as complete then reopen) returns 409 `stale_follow_up_key` and writes nothing. The task must be `accepted` (409 `task_not_accepted`) and pass exactly the polling gates for today in `AGENTCH_TIMEZONE` and the given window (409 `follow_up_not_eligible`, with an advisory `reason` such as `completed`, `canceled`, `needs_recheck`, `correction_in_force`, `untrusted_due_date`, `due_needs_revalidation` or `outside_window`). Returns the entry plus `changed`. Repeating with the same still-valid evidence returns the same `entry_id` with `changed: false`, also from another connection or process. |
+| `GET /v1/admin/follow-up-ledger?task_id&cursor&limit` | Read-only, oldest first, `limit` 1–100 (default 20), opaque `next_cursor`. Every entry is rechecked on read. |
+| `GET /v1/admin/follow-up-ledger/{entry_id}` | One entry, rechecked. 404 `ledger_entry_not_found`. |
+
+Both reads use one deferred, query-only snapshot that is always rolled back: they never take the database write reservation (a concurrent writer neither blocks them nor is blocked by them) and never persist anything. In particular `expired` is computed from today's local date on every read; the stored entry stays unsuppressed until a later explicit stage suppresses it as `expired`. A suppressed entry never becomes active again.
+
+An entry has `entry_id` (`ful_` + 32 hex, random, stable), `task_id`, `source` (`recording_id`, `segment_id`), `change_key`, `evidence_key` (opaque `fev_` fingerprint), `due_date`, `staged` (`at`, `local_date`, `overdue_days`, `due_within_days`), `basis` (revision numbers), `status`, `status_reason`, `checked_local_date` and `delivery: "not_implemented"`. It never contains task or transcript text, notes, names, recipients, tokens or audio.
+
+`status` is one of:
+
+- `staged`: the evidence is unchanged and the task still passes the gates today.
+- `expired`: today is after `due_date + overdue_days` (staging again with a wider valid window suppresses it as `expired` and creates a new entry).
+- `stale`: the evidence or gates changed in a way the triggers did not record (fail closed; staging again suppresses it as `evidence_changed`).
+- `suppressed` (terminal; `status_reason` says why): `completed`, `review_changed` (review state or reviewed transcript revision changed), `due_changed` (due fields or due revalidation), `canceled` (any cancel or restore), `transcript_revised` (any correction or clear of the source segment), `recording_clock_corrected` (only for clock-dependent due dates), `evidence_changed` (e.g. the task's owner label was reassigned, also if later reassigned back) or `expired`. Database triggers set this when the event happens and it can never be cleared, so reopening, restoring or re-accepting a task never reactivates an old entry; stage it again to get a new entry. A task has at most one non-suppressed entry (database unique index).
+
+How to stage and inspect (local, admin token only):
+
+```sh
+# 1. Accept the task (if not already), then poll for its current change_key, evidence_key and source segment.
+curl -s -H "Authorization: Bearer $ADMIN" -X PATCH "$BASE/v1/admin/tasks/42" -d '{"review_state":"accepted"}' -H 'Content-Type: application/json'
+curl -s -H "Authorization: Bearer $READ" "$BASE/v1/follow-ups"    # task_id 42: change_key, evidence_key, source.segment_id
+# 2. Stage it with exactly those values (same window as the poll).
+curl -s -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -X POST \
+  "$BASE/v1/admin/tasks/42/follow-up-ledger" \
+  -d '{"change_key":"task-42:2026-12-05:accepted","evidence_key":"fev_<64 hex from the poll>","segment_id":7}'
+# 3. Inspect.
+curl -s -H "Authorization: Bearer $ADMIN" "$BASE/v1/admin/follow-up-ledger?task_id=42"
+curl -s -H "Authorization: Bearer $ADMIN" "$BASE/v1/admin/follow-up-ledger/ful_<32 hex>"
+```
+
+Erasure: entries belong to their task. Recording-wide and per-segment erasure (and manifest replay) delete them with the task (counted under `tasks`), deleting a task cascades, and every stage or suppression bumps the recording's mutation counter, so an erasure preview made before it is stale. The v12 → v13 upgrade adds an empty ledger and changes no existing row.
 
 ### Usage report (`GET /v1/admin/usage/report`)
 

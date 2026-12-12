@@ -15,7 +15,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from agentch import queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
+from agentch import follow_up_ledger, queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -40,7 +40,7 @@ from agentch.api.views import (
 )
 from agentch.auth import Principal
 from agentch.config import Settings
-from agentch.db import transaction
+from agentch.db import read_snapshot, transaction
 from agentch.diarization import new_speaker_id
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
@@ -510,6 +510,98 @@ def list_task_cancellations(
 ) -> dict[str, Any]:
     """The task (whatever its cancellation state) plus its full cancel/restore history with private reasons."""
     return _cancellation_response(conn, task_id)
+
+
+class FollowUpStage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Must repeat the task's current change_key, evidence_key and source.segment_id from GET /v1/follow-ups.
+    change_key: str = Field(min_length=1, max_length=64)
+    evidence_key: str = Field(pattern=r"^fev_[0-9a-f]{64}$")
+    segment_id: StrictInt = Field(ge=1)
+    # The same window as polling; the entry expires once due_date + overdue_days has passed.
+    overdue_days: StrictInt = Field(default=follow_up_ledger.DEFAULT_WINDOW_DAYS, ge=0,
+                                    le=follow_up_ledger.MAX_WINDOW_DAYS)
+    due_within_days: StrictInt = Field(default=follow_up_ledger.DEFAULT_WINDOW_DAYS, ge=0,
+                                       le=follow_up_ledger.MAX_WINDOW_DAYS)
+
+
+def _local_today(clock: Clock, settings: Settings) -> date:
+    return clock().astimezone(settings.tz).date()
+
+
+@router.post("/tasks/{task_id}/follow-up-ledger")
+def stage_follow_up(
+    body: FollowUpStage,
+    task_id: int = Path(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    settings: Settings = Depends(get_settings),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Explicitly stages one currently eligible, accepted follow-up in the local ledger (schema 13).
+
+    Local only: nothing is sent or scheduled. Same still-valid evidence returns the same entry
+    (changed: false). 409 stale_follow_up_key, task_not_accepted or follow_up_not_eligible otherwise.
+    """
+    try:
+        with transaction(conn):
+            now = clock()
+            today = now.astimezone(settings.tz).date()
+            outcome = follow_up_ledger.stage(
+                conn, task_id, change_key=body.change_key, evidence_key=body.evidence_key,
+                segment_id=body.segment_id, today=today,
+                overdue_days=body.overdue_days, due_within_days=body.due_within_days, now_ms=to_ms(now),
+                token_id=principal.token_id,
+            )
+            view = follow_up_ledger.entry_view(conn, outcome.entry, today)
+    except follow_up_ledger.LedgerError as exc:
+        error = api_error(exc.status, exc.code, exc.message)
+        if exc.reason is not None:
+            error.detail["reason"] = exc.reason  # type: ignore[index]
+        raise error from None
+    return {**view, "changed": outcome.changed}
+
+
+@router.get("/follow-up-ledger")
+def list_follow_up_ledger(
+    task_id: int | None = Query(default=None, ge=1),
+    cursor: str | None = Query(default=None, max_length=19, pattern=r"^[0-9]{1,18}$"),
+    limit: int = Query(default=20, ge=1, le=follow_up_ledger.MAX_PAGE),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Read-only, bounded, oldest first. Every entry is rechecked against the current task and date."""
+    today = _local_today(clock, settings)
+    with read_snapshot(conn):  # one consistent snapshot, no writer reservation; nothing is written
+        rows = follow_up_ledger.list_entries(
+            conn, task_id=task_id, after_id=int(cursor) if cursor is not None else None, limit=limit + 1
+        )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        entries = [follow_up_ledger.entry_view(conn, row, today) for row in rows]
+    return {
+        "today": today.isoformat(),
+        "timezone": settings.timezone,
+        "entries": entries,
+        "next_cursor": str(rows[-1]["id"]) if has_more else None,
+    }
+
+
+@router.get("/follow-up-ledger/{entry_id}")
+def get_follow_up_ledger_entry(
+    entry_id: str = Path(pattern=r"^ful_[0-9a-f]{32}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    """Read-only recheck of one entry; an expiry is computed for today and never persisted."""
+    today = _local_today(clock, settings)
+    with read_snapshot(conn):
+        row = follow_up_ledger.get_entry(conn, entry_id)
+        if row is None:
+            raise api_error(404, "ledger_entry_not_found", "No follow-up ledger entry with this id.")
+        return follow_up_ledger.entry_view(conn, row, today)
 
 
 class RecordingClockCorrection(BaseModel):

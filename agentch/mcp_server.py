@@ -207,7 +207,8 @@ TOOLS = (
         description=(
             "List urgent follow-ups: explicit, non-dismissed, not completed, not canceled commitments with a trusted due date that are due "
             "within due_within_days or overdue by at most overdue_days (server timezone). Ordered by due date; "
-            "each item has a stable task_id, change_key for dedupe, owner and source citation. Read-only; "
+            "each item has a stable task_id, change_key for dedupe, an opaque evidence_key (staleness snapshot, not for dedupe), "
+            "owner and source citation. Read-only; "
             "it sends no notifications."
         ),
         input_schema={

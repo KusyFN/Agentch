@@ -77,8 +77,10 @@ SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, 
        ssp.speaker_id AS source_speaker_id, ssp.is_self AS source_speaker_is_self,
        (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = t.recording_id AND x.is_self = 1)
            AS self_label,
+       COALESCE(fg.generation, 0) AS follow_up_generation,
        {CANCELLATION_COLUMNS}
 FROM task_candidates AS t
+LEFT JOIN follow_up_task_generations AS fg ON fg.task_id = t.id
 JOIN segments AS s ON s.id = t.segment_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
 JOIN recordings AS r ON r.id = t.recording_id
@@ -359,8 +361,12 @@ def list_follow_ups(
     latest_due: str,
     after: tuple[str, int] | None,
     limit: int,
+    task_id: int | None = None,
 ) -> list[sqlite3.Row]:
     """Explicit, non-dismissed, open commitments with a trusted due date in [earliest_due, latest_due].
+
+    task_id narrows the exact same gates to one task (the follow-up ledger's recheck); polling never
+    passes it.
 
     Dates are ISO YYYY-MM-DD strings, so text comparison is calendar order. Ordered by
     (due_date, id) with keyset pagination so the order stays stable while rows are added.
@@ -391,10 +397,20 @@ def list_follow_ups(
     if after is not None:
         clauses.append("(t.due_date > ? OR (t.due_date = ? AND t.id > ?))")
         params.extend([after[0], after[0], after[1]])
+    if task_id is not None:
+        clauses.append("t.id = ?")
+        params.append(task_id)
     return conn.execute(
         f"{_TASK_SELECT} WHERE {' AND '.join(clauses)} ORDER BY t.due_date, t.id LIMIT ?",
         [*params, limit],
     ).fetchall()
+
+
+def follow_up_change_key(row: sqlite3.Row) -> str:
+    """The polling dedupe key of a follow-up (also checked when an admin stages it in the ledger).
+
+    Changes only when the due date or review state changes."""
+    return f"task-{row['id']}:{row['due_date']}:{row['review_state']}"
 
 
 def get_task(conn: sqlite3.Connection, task_id: int) -> sqlite3.Row | None:

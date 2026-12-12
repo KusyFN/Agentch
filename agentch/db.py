@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -610,6 +610,131 @@ BEGIN SELECT RAISE(ABORT, 'a canceled task must be restored before its review or
 
 SCHEMA += CANCELLATION_SCHEMA
 
+# Schema 13: local follow-up dedupe ledger (FR-06.6 first slice, see agentch.follow_up_ledger). An admin
+# explicitly stages a currently eligible, accepted follow-up; nothing is sent, scheduled or delivered.
+# Holds ids, keys and bounded basis metadata only: never task/transcript text, notes, names, recipients,
+# tokens or audio. At most one unsuppressed entry per task (partial unique index). Suppression is a
+# one-way, terminal transition set by the triggers below whenever evidence that matters changes (review,
+# completion, due fields/clock revalidation, owner reassignment, cancellation or restore, a transcript
+# revision of the source segment, or a correction of a clock the due date depends on), so a later reopen, restore or
+# re-accept never reactivates an old entry; a new explicit stage creates a new entry. Rows are deleted
+# only with their task (explicit erasure, ON DELETE CASCADE as a backstop); every insert, update and
+# delete bumps the recording's transcript_mutations counter so an earlier erasure preview goes stale.
+LEDGER_SUPPRESSION_REASONS = (
+    "review_changed", "completed", "due_changed", "canceled", "transcript_revised", "recording_clock_corrected",
+    "evidence_changed", "expired",
+)
+LEDGER_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS follow_up_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('ful_' + 32 hex) returned to the admin; never derived from content.
+    entry_id TEXT NOT NULL UNIQUE CHECK (length(entry_id) = 36 AND entry_id GLOB 'ful_*'),
+    task_id INTEGER NOT NULL REFERENCES task_candidates(id) ON DELETE CASCADE,
+    -- Copies of the task's recording and source segment (checked on insert).
+    recording_id TEXT NOT NULL,
+    segment_id INTEGER NOT NULL,
+    -- 'fev_' + SHA-256 over the basis below; equal evidence = same entry.
+    evidence_key TEXT NOT NULL CHECK (length(evidence_key) = 68),
+    change_key TEXT NOT NULL CHECK (length(change_key) <= 64),
+    due_date TEXT NOT NULL CHECK (length(due_date) = 10),
+    staged_local_date TEXT NOT NULL CHECK (length(staged_local_date) = 10),
+    overdue_days INTEGER NOT NULL CHECK (overdue_days BETWEEN 0 AND 30),
+    due_within_days INTEGER NOT NULL CHECK (due_within_days BETWEEN 0 AND 30),
+    source_revision_version INTEGER NOT NULL,
+    cancellation_revision INTEGER NOT NULL,
+    due_clock_revision INTEGER NOT NULL,
+    staged_at_ms INTEGER NOT NULL,
+    staged_by_token_id INTEGER REFERENCES api_tokens(id),
+    -- NULL = not suppressed. Set once, never cleared.
+    suppression_reason TEXT CHECK (suppression_reason IS NULL OR suppression_reason IN
+        ({", ".join(f"'{r}'" for r in LEDGER_SUPPRESSION_REASONS)}))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS follow_up_ledger_one_active ON follow_up_ledger(task_id)
+    WHERE suppression_reason IS NULL;
+-- Per-task monotonic generation of the material follow-up evidence (hashed into the evidence key).
+-- Review state, completion and due fields can return to an earlier value (complete -> reopen,
+-- accepted -> dismissed -> accepted, a same-date due revalidation, an owner reassigned and back), so the
+-- values alone are not an optimistic snapshot. The trigger below bumps this counter on every actual
+-- change of one of those fields, so any such ABA sequence yields a different key, even within one
+-- millisecond. No row = generation 0 (never changed since schema 13). Ledger inserts and suppressions
+-- never touch it, so an identical replay right after staging still matches. Holds ids and counters only.
+CREATE TABLE IF NOT EXISTS follow_up_task_generations (
+    task_id INTEGER PRIMARY KEY REFERENCES task_candidates(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL CHECK (generation >= 1)
+);
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_generation
+AFTER UPDATE OF review_state, completed_at_ms, review_evidence_version, commitment, owner_label, due_date,
+    due_date_basis, due_date_reference, due_clock_revision, segment_id, recording_id ON task_candidates
+WHEN NEW.review_state IS NOT OLD.review_state OR NEW.completed_at_ms IS NOT OLD.completed_at_ms
+     OR NEW.review_evidence_version IS NOT OLD.review_evidence_version OR NEW.commitment IS NOT OLD.commitment
+     OR NEW.owner_label IS NOT OLD.owner_label
+     OR NEW.due_date IS NOT OLD.due_date OR NEW.due_date_basis IS NOT OLD.due_date_basis
+     OR NEW.due_date_reference IS NOT OLD.due_date_reference OR NEW.due_clock_revision IS NOT OLD.due_clock_revision
+     OR NEW.segment_id IS NOT OLD.segment_id OR NEW.recording_id IS NOT OLD.recording_id
+BEGIN INSERT INTO follow_up_task_generations (task_id, generation) VALUES (NEW.id, 1)
+      ON CONFLICT (task_id) DO UPDATE SET generation = generation + 1; END;
+CREATE INDEX IF NOT EXISTS follow_up_ledger_recording ON follow_up_ledger(recording_id);
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_guard BEFORE INSERT ON follow_up_ledger
+WHEN NEW.suppression_reason IS NOT NULL
+     OR NOT EXISTS (SELECT 1 FROM task_candidates AS t WHERE t.id = NEW.task_id AND t.recording_id = NEW.recording_id
+                    AND t.segment_id = NEW.segment_id AND t.review_state = 'accepted' AND t.commitment = 'explicit'
+                    AND t.completed_at_ms IS NULL AND t.due_date IS NEW.due_date)
+     OR (SELECT x.action FROM task_cancellation_events AS x WHERE x.task_id = NEW.task_id
+         ORDER BY x.revision DESC LIMIT 1) IS 'cancel'
+BEGIN SELECT RAISE(ABORT, 'only an accepted, open, active task can be staged'); END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_suppress_only BEFORE UPDATE ON follow_up_ledger
+WHEN OLD.suppression_reason IS NOT NULL OR NEW.suppression_reason IS NULL
+     OR NEW.id IS NOT OLD.id OR NEW.entry_id IS NOT OLD.entry_id OR NEW.task_id IS NOT OLD.task_id
+     OR NEW.recording_id IS NOT OLD.recording_id OR NEW.segment_id IS NOT OLD.segment_id
+     OR NEW.evidence_key IS NOT OLD.evidence_key OR NEW.change_key IS NOT OLD.change_key
+     OR NEW.due_date IS NOT OLD.due_date OR NEW.staged_local_date IS NOT OLD.staged_local_date
+     OR NEW.overdue_days IS NOT OLD.overdue_days OR NEW.due_within_days IS NOT OLD.due_within_days
+     OR NEW.source_revision_version IS NOT OLD.source_revision_version
+     OR NEW.cancellation_revision IS NOT OLD.cancellation_revision
+     OR NEW.due_clock_revision IS NOT OLD.due_clock_revision OR NEW.staged_at_ms IS NOT OLD.staged_at_ms
+     OR NEW.staged_by_token_id IS NOT OLD.staged_by_token_id
+BEGIN SELECT RAISE(ABORT, 'a follow-up ledger entry only changes by one terminal suppression'); END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_mutation_insert AFTER INSERT ON follow_up_ledger
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_mutation_update AFTER UPDATE ON follow_up_ledger
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_mutation_delete AFTER DELETE ON follow_up_ledger
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_on_task_change AFTER UPDATE ON task_candidates
+WHEN NEW.review_state IS NOT OLD.review_state OR NEW.completed_at_ms IS NOT OLD.completed_at_ms
+     OR NEW.review_evidence_version IS NOT OLD.review_evidence_version OR NEW.commitment IS NOT OLD.commitment
+     OR NEW.owner_label IS NOT OLD.owner_label
+     OR NEW.due_date IS NOT OLD.due_date OR NEW.due_date_basis IS NOT OLD.due_date_basis
+     OR NEW.due_date_reference IS NOT OLD.due_date_reference OR NEW.due_clock_revision IS NOT OLD.due_clock_revision
+     OR NEW.segment_id IS NOT OLD.segment_id OR NEW.recording_id IS NOT OLD.recording_id
+BEGIN UPDATE follow_up_ledger SET suppression_reason = CASE
+        WHEN NEW.completed_at_ms IS NOT NULL AND OLD.completed_at_ms IS NULL THEN 'completed'
+        WHEN NEW.review_state IS NOT OLD.review_state OR NEW.review_evidence_version IS NOT OLD.review_evidence_version
+            THEN 'review_changed'
+        WHEN NEW.due_date IS NOT OLD.due_date OR NEW.due_date_basis IS NOT OLD.due_date_basis
+             OR NEW.due_date_reference IS NOT OLD.due_date_reference
+             OR NEW.due_clock_revision IS NOT OLD.due_clock_revision THEN 'due_changed'
+        ELSE 'evidence_changed' END
+      WHERE task_id = OLD.id AND suppression_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_on_cancellation AFTER INSERT ON task_cancellation_events
+BEGIN UPDATE follow_up_ledger SET suppression_reason = 'canceled'
+      WHERE task_id = NEW.task_id AND suppression_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_on_revision AFTER INSERT ON segment_revisions
+BEGIN UPDATE follow_up_ledger SET suppression_reason = 'transcript_revised'
+      WHERE segment_id = NEW.segment_id AND suppression_reason IS NULL; END;
+CREATE TRIGGER IF NOT EXISTS follow_up_ledger_on_clock AFTER UPDATE OF clock_revision ON recordings
+WHEN NEW.clock_revision IS NOT OLD.clock_revision
+BEGIN UPDATE follow_up_ledger SET suppression_reason = 'recording_clock_corrected'
+      WHERE recording_id = NEW.id AND suppression_reason IS NULL AND task_id IN
+          (SELECT t.id FROM task_candidates AS t WHERE t.recording_id = NEW.id AND (t.due_date_reference IS NOT NULL
+           OR COALESCE(t.due_date_basis IN ('relative_to_recording_time', 'month_day_year_inferred'), 0))); END;
+"""
+
+SCHEMA += LEDGER_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -661,7 +786,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -11 database to 12 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -12 database to 13 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -780,6 +905,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # follow-up and view is exactly as before the upgrade.
             _execute_statements(conn, CANCELLATION_SCHEMA, "schema 12")
             version = 12
+        if version == 12:
+            # 12 -> 13 adds the empty follow_up_ledger and its triggers in this transaction. No existing
+            # row changes: nothing is staged by the upgrade, and polling is exactly as before.
+            _execute_statements(conn, LEDGER_SCHEMA, "schema 13")
+            version = 13
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 
@@ -845,3 +975,24 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
     else:
         conn.execute("COMMIT")
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """One consistent read-only snapshot without reserving the writer (unlike transaction()).
+
+    BEGIN DEFERRED takes no write lock; under WAL the first read pins the snapshot, so concurrent
+    writers neither block nor are blocked. PRAGMA query_only makes any write attempt inside fail
+    (sqlite3.OperationalError), and the transaction always ends with ROLLBACK, so nothing a read
+    computes (e.g. a date-based expiry) is ever persisted.
+    """
+    conn.execute("PRAGMA query_only = ON")
+    try:
+        conn.execute("BEGIN DEFERRED")
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # pin the snapshot now
+            yield conn
+        finally:
+            conn.execute("ROLLBACK")
+    finally:
+        conn.execute("PRAGMA query_only = OFF")
