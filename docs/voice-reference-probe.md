@@ -76,7 +76,8 @@ Nothing is enabled by this slice. Before any reference can be enrolled, separate
 1. read the commitment capture setting from the environment, and only after that, decide whether new
    recordings are captured by default; existing chunks stay unattested;
 2. define encrypted storage, retention, revocation-driven deletion and export rules for reference vectors,
-   since nothing persists a vector today;
+   since nothing persists a vector today. The proposed design and its open questions are in
+   [voice-reference-reuse-policy.md](voice-reference-reuse-policy.md);
 3. calibrate the extractor, block size and match thresholds on consented, non-production data, and add a
    noise and overlap detector instead of the asserted `SpanQuality`;
 4. add any admin endpoint or worker step that calls the probe, with its own review.
