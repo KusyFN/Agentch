@@ -31,7 +31,7 @@ This page lists what has **not** been verified. All automated tests use syntheti
 
 ## Agents and MCP
 
-- The MCP server is a small hand-written JSON-RPC implementation, tested in-process. One synthetic search with a real Claude Code client has been verified. Other clients, a full question-and-answer suite and production usage are unverified. It implements tools only (no resources, prompts or streamable HTTP transport).
+- The MCP server is a small hand-written JSON-RPC implementation, tested in-process. One synthetic search with a real Claude Code client has been verified. `tests/test_agent_journeys.py` adds eight scripted (non-LLM) synthetic question plans over the in-process MCP tools (see [Agent user journeys](requirements-v0.2.md#agent-user-journeys-fr-053--agent-02)); it shows the tool shapes support cited/ambiguous/no-evidence answers, not that any model answers well. Other clients, a model-driven question-and-answer evaluation and production usage are unverified. It implements tools only (no resources, prompts or streamable HTTP transport).
 - No end-to-end evaluation shows that LLM agents respect the untrusted-content notice. Prompt-injection resistance depends on the consuming agent.
 
 ## Japanese text processing
