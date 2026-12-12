@@ -129,7 +129,9 @@ source audio that is still retained, so a model change effectively discards refe
 ## Encryption at rest (requirements only)
 
 A first unwired envelope now exists behind an optional extra. It does not manage keys, decide eligibility or
-prevent rollback. See [Voice reference envelope](voice-reference-envelope.md).
+prevent rollback. See [Voice reference envelope](voice-reference-envelope.md). An unwired library that stores
+envelopes in a separate SQLite file now exists too. It does not provision consents, apply stops, erase or manage
+keys. See [Encrypted voice reference store slice](voice-reference-store.md).
 
 No cryptography is implemented here, and no library is added. A later change must meet these requirements:
 
