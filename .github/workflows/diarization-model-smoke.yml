@@ -3,7 +3,9 @@ name: Diarization model smoke
 # Scope: the worker image from the Dockerfile `diarization` target, started through the actual
 # docker-compose.yml + docker-compose.diarization.yml files plus a CI-only override (no network,
 # fake transcription, read-only smoke script). One synthetic voiced tone and one silent input;
-# this proves wiring and native invocation, not speaker-separation quality.
+# this proves wiring and native invocation, not speaker-separation quality. A second, 18 s
+# generated WAV runs through the installed multi-window harness (isolated child) to check
+# window layout, engine calls and an engineered silent overlap, not cluster matching.
 #
 # Model files are fetched on the runner host only (never during docker build or inference),
 # checked against pinned SHA-256 digests, mounted read-only and deleted at the end. They are
@@ -31,6 +33,9 @@ on:
       - agentch/diarization.py
       - agentch/runtime.py
       - agentch/worker.py
+      - agentch/diarization_window_eval.py
+      - agentch/diarization_window_links.py
+      - agentch/pcm_windows.py
       - pyproject.toml
   workflow_dispatch:
 permissions:
@@ -166,7 +171,8 @@ jobs:
           set -euo pipefail
           docker compose up -d --no-deps worker
           ctr=$(docker compose ps -aq worker)
-          if ! rc=$(timeout 120s docker wait "$ctr"); then
+          # Short smoke + multi-window harness (its child has its own 90 s wall-clock limit).
+          if ! rc=$(timeout 210s docker wait "$ctr"); then
             echo "offline worker did not exit before the smoke deadline"; exit 1
           fi
           docker compose logs --no-color --no-log-prefix worker > "$CI_DIR/worker.log"
@@ -211,6 +217,13 @@ jobs:
           assert s["uid"] == 10001, s["uid"]
           assert s["job"]["diarization_status"] == "completed" and s["job"]["native_calls"] == 1, s["job"]
           assert s["silence"]["assignment"] == [None], s["silence"]
+          # Multi-window harness gate: the stage must have run, in the isolated child.
+          w = s["window_eval"]
+          assert w["result"] == "pass" and w["mode"] == "isolated_child", w
+          assert w["engine_calls"] == 3 and w["total_samples"] == 288000, w
+          assert w["windows"] == [[0, 0, 128000, 0, False], [1, 96000, 224000, 128000, False],
+                                  [2, 192000, 288000, 224000, True]], w["windows"]
+          assert w["silent_overlap"] == {"status": "no_active_overlap", "linked_pairs": 0}, w
           print("smoke summary:", json.dumps(s, indent=2, sort_keys=True))
           PY
 
