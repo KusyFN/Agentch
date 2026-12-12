@@ -24,8 +24,14 @@ _COMMIT_JA = re.compile(
     r"確認します|連絡します|準備します|提出します|作成します|作ります|共有します|手配します|まとめます|"
     r"調べます|予約します|返信します)"
 )
-_COMMIT_EN_SINGULAR = re.compile(r"\bI(?:['’]ll| will|['’]m going to| am going to)\b", re.IGNORECASE)
-_COMMIT_EN_PLURAL = re.compile(r"\bwe(?:['’]ll| will|['’]re going to| are going to)\b", re.IGNORECASE)
+# "I will not ..." / "I'll never ..." is a refusal, not a commitment.
+_NOT_NEGATED = r"(?!\s+(?:not|never)\b)"
+_COMMIT_EN_SINGULAR = re.compile(
+    r"\bI(?:['’]ll| will|['’]m going to| am going to)\b" + _NOT_NEGATED, re.IGNORECASE
+)
+_COMMIT_EN_PLURAL = re.compile(
+    r"\bwe(?:['’]ll| will|['’]re going to| are going to)\b" + _NOT_NEGATED, re.IGNORECASE
+)
 _REQUEST = re.compile(
     r"(?:してください|して下さい|(?<!よろしく)(?<!宜しく)お願いします|お願いできますか|お願いできる|"
     r"してもらえますか|してもらえる|しておいて|しといて|\bcan you\b|\bcould you\b|\bplease\b)",
@@ -41,6 +47,52 @@ _THIRD_PARTY_SUBJECT = re.compile(
     r"(?:さん|くん|君|様|部長|課長|先生)(?:が|は)|\b(?:he|she|they)(?:['’]ll| will)\b", re.IGNORECASE
 )
 _QUESTION = re.compile(r"(?:か|\?)\s*$")
+
+# FR-06.1 boundary guards. These are surface-form markers only, not sentiment or intent
+# inference. A sentence with only a refusal or a finished report (no commitment/request
+# form) is not a task. Any guard alongside a commitment/request form keeps the candidate
+# but makes it uncertain with no speaker-derived owner, so it never reaches follow-ups.
+_REFUSAL = re.compile(
+    # Polite negative ～ません, excluding set phrases that are not refusals (すみません,
+    # 構いません, ありません, わかりません) and obligation (いけません, なりません).
+    r"(?<!すみ)(?<!かまい)(?<!構い)(?<!あり)(?<!かり)(?<!いけ)(?<!なり)ません(?!か|でした)"
+    r"|(?:しない|やらない)(?:です)?(?![とでか])"
+    r"|\b(?:I|we)(?:['’]ll| will) (?:not|never)\b|\b(?:I|we) won['’]t\b"
+    r"|\b(?:I|we) (?:can['’]t|cannot|can not)\b|\b(?:I['’]m|I am|we['’]re|we are) not going to\b",
+    re.IGNORECASE,
+)
+_COMPLETED = re.compile(
+    # Past polite ～ました, excluding acknowledgements (わかりました, 承知しました, ...).
+    r"(?<!かり)(?<!承知し)(?<!了解し)(?<!かしこまり)(?<!ござい)ました(?!か)|済み|済んで"
+    r"|\balready\b|\b(?:I|we)(?:['’]ve| have) (?:just )?(?:\w+ed|sent|done|made|written)\b"
+    # Plain past with an unambiguously past-only form (not "read"/"put", which double as present).
+    r"|\b(?:I|we) (?:just )?(?:sent|submitted|finished|completed|delivered|emailed|shared|did)\b",
+    re.IGNORECASE,
+)
+# A finished remark that reports a change (e.g. a moved deadline) is kept as uncertain.
+_CHANGE = re.compile(
+    r"変更|変わ|延期|延び|前倒し|\b(?:changed|moved|postponed|pushed back|rescheduled)\b", re.IGNORECASE
+)
+_REPORTED = re.compile(r"[「」『』\"“”]|って言|と言って|と言われ|\b(?:said|says|told)\b", re.IGNORECASE)
+_CONDITIONAL = re.compile(r"もし|(?<![ばけ])なら(?![なず])|\bif\b|\bunless\b|\bwould\b|\bin case\b", re.IGNORECASE)
+_REVERSAL = re.compile(
+    r"やっぱ|やはり|取り消|\bactually\b|\binstead\b|\bnever ?mind\b|\bscratch that\b", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class _Guards:
+    not_actionable_marker: bool  # refusal or finished report
+    change: bool
+    ambiguous: bool  # quoted, conditional, superseded, or mixed with refusal/finished
+
+
+def _guards(normalized: str) -> _Guards:
+    negative_or_done = bool(_REFUSAL.search(normalized) or _COMPLETED.search(normalized))
+    ambiguous = negative_or_done or bool(
+        _REPORTED.search(normalized) or _CONDITIONAL.search(normalized) or _REVERSAL.search(normalized)
+    )
+    return _Guards(negative_or_done, bool(_CHANGE.search(normalized)), ambiguous)
 _SENTENCE_BREAK = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+|\n+")
 
 _ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
@@ -130,8 +182,42 @@ class TaskCandidateDraft:
 _NO_DUE = DueInfo(None, None, None)
 
 
+_QUOTE_OPEN = "「『“"
+_QUOTE_CLOSE = "」』”"
+_QUOTE_STRAIGHT = "\"＂"
+
+
+def _inside_quote(text: str) -> bool:
+    """True when `text` ends inside an unclosed quotation (unmatched closers are ignored)."""
+    depth, straight_open = 0, False
+    for char in text:
+        if char in _QUOTE_OPEN:
+            depth += 1
+        elif char in _QUOTE_CLOSE:
+            depth = max(0, depth - 1)
+        elif char in _QUOTE_STRAIGHT:
+            straight_open = not straight_open
+    return depth > 0 or straight_open
+
+
 def split_sentences(text: str) -> list[str]:
-    return [sentence.strip() for sentence in _SENTENCE_BREAK.split(text) if sentence and sentence.strip()]
+    """Splits at sentence ends, but never inside a quotation within this text.
+
+    A multi-sentence quotation therefore stays one sentence with its reporting frame,
+    so the quote guard applies to every commitment inside it. Quotations spanning
+    several segments are not tracked (a documented limitation).
+    """
+    sentences: list[str] = []
+    start = 0
+    for match in _SENTENCE_BREAK.finditer(text):
+        if _inside_quote(text[start : match.start()]):
+            continue
+        if piece := text[start : match.start()].strip():
+            sentences.append(piece)
+        start = match.end()
+    if tail := text[start:].strip():
+        sentences.append(tail)
+    return sentences
 
 
 def extract_task_candidates(segments: Iterable[SegmentText], reference: DueReference) -> list[TaskCandidateDraft]:
@@ -156,7 +242,10 @@ def speaker_owns_sentence(sentence: str) -> bool:
     first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
     third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
     question = bool(_QUESTION.search(normalized))
-    return first_person_commitment and not (third_party or question)
+    # Quoted, conditional, superseded or mixed refusal/finished speech never gets a
+    # speaker-derived owner, at extraction or on a later admin speaker reassignment.
+    ambiguous = _guards(normalized).ambiguous
+    return first_person_commitment and not (third_party or question or ambiguous)
 
 
 def _classify_sentence(segment: SegmentText, sentence: str, reference: ReferenceDate) -> TaskCandidateDraft | None:
@@ -172,10 +261,15 @@ def _classify_sentence(segment: SegmentText, sentence: str, reference: Reference
     else:
         return None
 
+    guards = _guards(normalized)
+    if kind == "deadline" and guards.not_actionable_marker and not guards.change:
+        # Only a refusal or a finished report that happens to mention a deadline.
+        return None
+
     third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
     hedged = bool(_HEDGE.search(normalized))
     question = bool(_QUESTION.search(normalized))
-    is_explicit = kind == "commitment" and not (third_party or hedged or question)
+    is_explicit = kind == "commitment" and not (third_party or hedged or question or guards.ambiguous)
     speaker_owns_it = speaker_owns_sentence(sentence)
     return TaskCandidateDraft(
         segment_id=segment.segment_id,
