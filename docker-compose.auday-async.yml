@@ -18,6 +18,7 @@ services:
   api:
     environment:
       AGENTCH_AUDAY_ASYNC_ENABLED: "true"
+      AGENTCH_AUDAY_NATIVE_FILENAME_CLOCK_ENABLED: ${AGENTCH_AUDAY_NATIVE_FILENAME_CLOCK_ENABLED:-false}
       AGENTCH_AUDAY_ASYNC_RESULT_KEY_FILE: /run/secrets/agentch_auday_result_key
       # Inline key variable is deliberately blanked: the file is the only source here.
       AGENTCH_AUDAY_ASYNC_RESULT_KEY: ""

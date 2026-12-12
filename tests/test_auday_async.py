@@ -17,6 +17,8 @@ import sqlite3
 import threading
 import wave
 from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -909,3 +911,53 @@ def test_routes_serve_no_audio(a: AsyncHarness) -> None:
     for response in (a.status(r["task_id"]), a.result(r["task_id"], r["result_token"])):
         assert response.headers["content-type"].startswith("application/json")
         assert b"RIFF" not in response.content
+
+
+@pytest.mark.parametrize(
+    ("enabled", "delta", "use_header", "explicit", "basis"),
+    [
+        (False, -60, True, None, "not_provided"),
+        (True, -60, True, None, "auday_native_filename_utc"),
+        (True, 1, True, None, "not_provided"),
+        (True, -11 * 86400, True, None, "not_provided"),
+        (True, -1, True, None, "not_provided"),  # long WAV with end beyond allowed skew (see fixture)
+        (True, -60, False, None, "not_provided"),
+        (True, -60, True, "invalid", "unparseable_or_missing_utc_offset"),
+        (True, -60, True, "fixture-valid", "client_recorded_at"),
+        (True, -60, True, "1970-01-01T00:00:00Z", "implausibly_old"),
+    ],
+)
+def test_native_auday_filename_clock_opt_in(
+    async_settings, clock, key_env, enabled, delta, use_header, explicit, basis
+):
+    conf = dataclasses.replace(async_settings, auday_native_filename_clock_enabled=enabled,
+                               recorded_at_max_future_skew_seconds=0)
+    basename = (clock() + timedelta(seconds=delta)).strftime("auday_%Y-%m-%d_%H-%M-%S.000Z_")
+    basename += "2e6581ec-ccbf-4bbb-8a3c-2f9e8062cafe.wav"
+    with contextmanager(_make)(conf, clock, key_env) as a:
+        data = {"response_format": "verbose_json" if use_header else "json", "source": "auday"}
+        if explicit is not None:
+            data["recorded_at"] = (clock() - timedelta(seconds=120)).isoformat() if explicit == "fixture-valid" else explicit
+        r = a.h.client.post(PATH, headers={**a.h.auth("ingest"), **(ASYNC if use_header else {})},
+                            data=data, files={"file": (basename, standard_wav(), "audio/wav")})
+        assert r.status_code == 202, r.text
+        rows = a.sql("SELECT recorded_at_basis,recorded_at_trusted,occurred_at_ms FROM recordings")
+        assert len(rows) == 1
+        assert rows[0][0] == basis
+        if explicit == "fixture-valid":
+            assert rows[0][2] == to_ms(clock() - timedelta(seconds=120))
+        if basis == "auday_native_filename_utc":
+            assert rows[0][1] == 1 and rows[0][2] == to_ms(clock() + timedelta(seconds=delta))
+            a.drain()
+            day = clock().date().isoformat()
+            data = a.h.client.get("/v1/search", headers=a.h.auth("read"),
+                                  params={"q":"synthetic","from_date":day,"to_date":day}).json()
+            assert data["results"] and data["results"][0]["time_basis"] == basis
+            duplicate = a.h.client.post(
+                PATH, headers={**a.h.auth("ingest"), **ASYNC},
+                data={"response_format": "verbose_json"},
+                files={"file": ("clip.wav", standard_wav(), "audio/wav")},
+            )
+            assert duplicate.status_code == 202
+            assert a.count("recordings") == 1
+            assert tuple(a.sql("SELECT recorded_at_basis,recorded_at_trusted,occurred_at_ms FROM recordings")[0]) == tuple(rows[0])
