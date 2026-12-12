@@ -60,7 +60,23 @@ Agentch reads environment variables only. `.env` is loaded by Docker Compose, no
 | `AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS` | `60` | ffmpeg is killed when it writes nothing for this long. Must not exceed the ffmpeg timeout. |
 | `AGENTCH_MAX_CHUNKS_PER_RECORDING`, `AGENTCH_MAX_DERIVED_AUDIO_BYTES` | `4096`, 512 MiB | Budgets for speech chunks. They are checked before any chunk is written. If exceeded, the job fails permanently. |
 | `AGENTCH_MIN_FREE_DISK_BYTES` | 256 MiB | Free space that must remain after chunk files are reserved. Otherwise the job is retried. |
-| `AGENTCH_DIARIZER` | `none` | Only `none` is implemented. |
+| `AGENTCH_DIARIZER` | `none` | `none` or `sherpa-onnx` (optional local diarizer, see below). |
+| `AGENTCH_DIARIZER_SEGMENTATION_MODEL`, `AGENTCH_DIARIZER_EMBEDDING_MODEL` | unset | Absolute paths of operator-provided `.onnx` files. Required with `sherpa-onnx`, rejected otherwise. |
+| `AGENTCH_DIARIZER_CLUSTER_THRESHOLD` | `0.5` | sherpa-onnx fast-clustering threshold (0 < value < 2). The number of speakers is not fixed (`num_clusters=-1`). |
+| `AGENTCH_DIARIZER_MAX_AUDIO_SECONDS` | `300` | 1-300. Longer recordings (by measured length) are not diarized. |
+
+### Optional local diarizer
+
+`AGENTCH_DIARIZER=sherpa-onnx` enables a narrow, local speaker diarizer (FR-04.3 first step):
+
+- **Install.** `pip install 'agentch[diarization]'` installs the pinned `sherpa-onnx==1.13.7`. That opt-in pip install is the only download. The worker checks the installed version at start. The Docker image does not include it.
+- **Models.** You provide a pyannote segmentation model and a speaker-embedding model as local `.onnx` files. Agentch never downloads them and needs no Hugging Face token or account. Check each model's license yourself.
+- **Start-up checks.** Before any job is claimed, the worker validates both paths (absolute, readable, `.onnx`), imports the package, builds the official offline config (`OfflineSpeakerDiarizationConfig` with a pyannote segmentation config, `SpeakerEmbeddingExtractorConfig`, `FastClusteringConfig(num_clusters=-1, threshold=…)`, CPU provider, 1 thread), calls `validate()` and loads the models. Any failure stops the worker with a `ConfigError` that names the variable, never the path.
+- **When it runs.** After every chunk is transcribed and before finalization. Only if the measured recording length (from the streaming analysis pass) is at most `AGENTCH_DIARIZER_MAX_AUDIO_SECONDS` is the original decoded again, with a decoder capped at that limit. Unknown or longer lengths are skipped (`diarization_status=not_attempted`) without that decode. The decoded PCM is checked against the limit again and converted to float32 mono 16 kHz.
+- **Lease and retention.** Expired or purged audio is never decoded for diarization. The lease is renewed before the decode, before inference and after inference. If a newer claim took the job meanwhile, the worker writes nothing.
+- **Failures.** Errors in decoding, inference or result validation set `diarization_status=failed`. The transcript is finalized with `unknown` speakers, and the provider is **not** called again. Logs carry only the exception type. Inference error text (which can contain model paths) is dropped.
+- **Result handling.** The whole result is rejected if any turn is malformed: non-finite or negative times, empty spans, a turn outside the audio (more than 0.5 s tolerance at the end), a non-integer or out-of-range speaker, more than 2000 turns or more than 26 speakers. A transcript segment gets a speaker only if exactly one detected speaker intersects it and covers at least 60 % of it. Any second speaker intersecting the segment, even a brief non-overlapping interjection, leaves it `unknown`. So do silence, low coverage and overlapping speech. A turn that only touches a segment boundary does not count. Segments are never split or re-timed. Labels `A`, `B`, … follow first appearance and stay recording-local. They are anonymous clusters, not inferred real-world identities. Manual assignment and naming work as before.
+- **Limits.** OpenAI transcription often returns one segment per chunk, so a chunk with several speakers stays `unknown`. There is no text-aligned split. Recordings above 300 s are not diarized; long-recording support is still pending. Inference time is not bounded by a timeout. A process crash during inference makes the job retry diarization (never transcription) until its attempts run out. Resource use was spot-checked once on synthetic input on an Apple Silicon Mac (about 0.96 s including model load and about 247 MiB process peak for 16 s of audio). It has not been measured on the target Linux host, on real conversations or near the 300 s limit, and accuracy has not been evaluated. See [validation gaps](validation-gaps.md#diarization).
 
 ## Resource limits (Docker Compose)
 
@@ -88,7 +104,7 @@ The worker no longer holds a recording's PCM in memory. It runs ffmpeg twice, on
 1. **Analysis.** 1 s blocks (32 kB) are reduced to one float64 RMS level per 30 ms frame. The existing VAD (a noise-floor percentile over all frames, merging across short silences, padding) then runs on those levels, so regions and chunk plans are the same as before, including for very short inputs and silences that cross block boundaries.
 2. **Writing.** The decode runs again. Only samples inside planned chunks go straight into their WAV files; everything else is dropped. The CRC-32 and sample count of pass 2 must match pass 1, otherwise the files are deleted and the job is retried.
 
-The full PCM is never stored in RAM or on disk. Memory per job is about one block plus 8 bytes per 30 ms frame (about 17.3 MB for the default 18 hours, allocated up front from the duration cap), plus the interpreter, ffmpeg and the provider client. The cost is decoding twice (CPU). This is the frame buffer estimate, not total RSS; see the synthetic benchmark below. The Compose default of 4g has not been lowered yet. Measure first. If a diarizer is ever enabled (only `none` exists today), it would decode in memory again.
+The full PCM is never stored in RAM or on disk. Memory per job is about one block plus 8 bytes per 30 ms frame (about 17.3 MB for the default 18 hours, allocated up front from the duration cap), plus the interpreter, ffmpeg and the provider client. The cost is decoding twice (CPU). This is the frame buffer estimate, not total RSS; see the synthetic benchmark below. The Compose default of 4g has not been lowered yet. Measure first. The optional local diarizer decodes the whole recording into memory again, but only for recordings of at most 300 s (about 9.6 MB of int16 PCM plus a float32 copy), plus the loaded models.
 
 Before the first chunk byte is written, the worker checks:
 

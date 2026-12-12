@@ -146,6 +146,7 @@ class Worker:
         random_fraction: Callable[[], float] = random.random,
         block_source: PcmBlockSource | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        diarization_decoder: AudioDecoder | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -156,6 +157,8 @@ class Worker:
         self._monotonic = monotonic
         self._provider = provider
         self._diarizer = diarizer
+        # Whole-recording decode for the diarizer only; production caps it at the diarizer limit.
+        self._diarization_decoder = diarization_decoder if diarization_decoder is not None else decoder
         self._clock = clock
         self._random_fraction = random_fraction
         self._conn = connect(settings.db_path)
@@ -773,7 +776,7 @@ class Worker:
                WHERE s.recording_id = ? ORDER BY s.start_ms, s.id""",
             (job.recording_id,),
         ).fetchall()
-        labels, used_labels, diarization_status = self._diarize(job.recording_id, segments, pcm)
+        labels, used_labels, diarization_status = self._diarize(job, segments, pcm)
         drafts = extract_task_candidates(
             [
                 SegmentText(row["id"], row["text"], label, row["chunk_start_ms"], row["chunk_end_ms"])
@@ -824,14 +827,58 @@ class Worker:
         )
 
     def _diarize(
-        self, recording_id: str, segments: list[sqlite3.Row], pcm: PcmAudio | None
+        self, job: ClaimedJob, segments: list[sqlite3.Row], pcm: PcmAudio | None
     ) -> tuple[list[str | None], list[str], str]:
-        """Returns (label per segment, labels used, diarization_status). Failure leaves speakers unknown."""
+        """Returns (label per segment, labels used, diarization_status). Failure leaves speakers unknown.
+
+        Runs after every chunk is transcribed, so a diarizer failure never re-runs the provider:
+        it ends as 'failed' and the transcript is finalized without speakers. Only LeaseLostError
+        propagates (another claim owns the job; this worker must write nothing more).
+
+        A diarizer with max_audio_seconds is skipped ('not_attempted') when the recording's
+        measured length (recordings.duration_ms, from pass 1) is unknown or longer, before
+        any whole-recording decode. Decoded and in-memory PCM are checked against it again.
+        """
+        recording_id = job.recording_id
         unknown: list[str | None] = [None] * len(segments)
         if self._diarizer is None or not segments:
             return unknown, [], "not_attempted"
+        limit_seconds = getattr(self._diarizer, "max_audio_seconds", None)
+        limit_ms = None if limit_seconds is None else int(limit_seconds) * 1000
+        if pcm is None and limit_ms is not None:
+            measured = self._conn.execute(
+                "SELECT duration_ms FROM recordings WHERE id = ?", (recording_id,)
+            ).fetchone()
+            duration_ms = None if measured is None else measured["duration_ms"]
+            if duration_ms is None or duration_ms > limit_ms:
+                logger.info(
+                    "diarization skipped for recording %s: measured length unknown or above the %ss diarizer limit",
+                    recording_id, limit_seconds,
+                )
+                return unknown, [], "not_attempted"
+        if pcm is None:
+            try:
+                self._ensure_audio_retained(recording_id)  # never decode expired or purged audio
+                path = self._original_path(recording_id)
+            except PermanentJobError as exc:
+                logger.warning("diarization not run for recording %s (%s); speakers stay unknown", recording_id, exc)
+                return unknown, [], "failed"
+            self._renew_lease(job)  # the decode may run up to the decoder timeout
+            try:
+                audio = self._diarization_decoder.decode(path)
+            except Exception as exc:  # noqa: BLE001 - incl. AudioTooLongError from the capped decoder
+                logger.warning(
+                    "diarization decode failed for recording %s (%s); speakers stay unknown",
+                    recording_id, type(exc).__name__,
+                )
+                return unknown, [], "failed"
+        else:
+            audio = pcm
+        if limit_ms is not None and audio.duration_ms > limit_ms:
+            logger.info("diarization skipped for recording %s: decoded audio above the diarizer limit", recording_id)
+            return unknown, [], "not_attempted"
+        self._renew_lease(job)  # a full lease for local inference
         try:
-            audio = pcm if pcm is not None else self._decoder.decode(self._original_path(recording_id))
             spans = [SegmentSpan(row["id"], row["start_ms"], row["end_ms"]) for row in segments]
             cluster_keys = list(self._diarizer.assign(audio, spans))
             if len(cluster_keys) != len(spans):
@@ -840,6 +887,9 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 - transcription stays valid without speakers
             logger.warning("diarization failed for recording %s (%s); speakers stay unknown", recording_id, type(exc).__name__)
             return unknown, [], "failed"
+        # Expiry guard: if inference outlived the lease and a newer claim took the job, stop here
+        # (LeaseLostError) instead of finalizing with a stale claim.
+        self._renew_lease(job)
         return labels, used, "completed"
 
     def _now_ms(self) -> int:

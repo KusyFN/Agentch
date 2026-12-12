@@ -6,7 +6,7 @@ A self-hosted, AI-agent-first conversation archive for wearable audio.
 
 Agentch receives audio from a wearable (or a manual upload), drops long silences while keeping soft speech, transcribes the speech, and keeps searchable text after the audio itself expires. It has **no web UI and no playback**. Agents use a read-only HTTP API or an MCP server.
 
-> **Status: v0.1, early development.** Apple Watch / Auday compatibility, live transcription API behavior and automatic speaker separation have **not** been validated. A synthetic Claude Code MCP lookup has passed. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
+> **Status: v0.1, early development.** Apple Watch / Auday compatibility has **not** been validated. Live transcription and the optional local diarizer have only had limited manual spot checks on synthetic audio (not accuracy benchmarks); behavior on real conversations is unverified. A synthetic Claude Code MCP lookup has passed. The automated tests run offline. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
 
 ## What v0.1 does
 
@@ -16,7 +16,7 @@ Agentch receives audio from a wearable (or a manual upload), drops long silences
 - **Transcription**: the local quick start and tests use a deterministic fake provider. An OpenAI provider reads your existing `OPENAI_API_KEY` in the worker process only. Usage is **metered, not capped**.
 - **Retention**: tracked audio (the original and its derivatives) expires 10 days after a trusted, manually supplied recording end, never later than receipt + 10 days. Without a trusted end it expires 10 days after the earlier of a trusted recording start and server receipt, or after receipt alone when the recording time is unknown. The purge scheduler deletes due audio while it is running and catches up after a restart; there is no deletion while it is down, and no guarantee of physical (on-disk) erasure or of removal from backups. Transcripts, speaker labels, tasks and provenance remain.
 - **Agent API (read scope)**: Japanese/English substring search with date and speaker filters, newest-first by default or an opt-in literal relevance order (`order=relevance`; not semantic, checked only on a small synthetic fixture with distractors; quality on real conversations is unverified), cited snippets, transcripts and task candidates. No audio URLs.
-- **Speakers**: diarization is pluggable. v0.1 ships no diarizer, so speakers are `unknown`. An admin can assign speakers manually. Labels `A`, `B`, … are fixed per recording. Only an admin sets names, which can be changed and reset later, and can explicitly mark the recording owner. Names and owner identity are never guessed.
+- **Speakers**: diarization is pluggable. By default no diarizer runs (`AGENTCH_DIARIZER=none`), so speakers are `unknown`. An optional local diarizer (`sherpa-onnx`, CPU only, model files you provide) labels **short recordings only (≤ 300 s)**. It labels a transcript segment only when exactly one detected speaker is in it and covers enough of it. Silence, overlapping speech and any second speaker in the segment, even a brief interjection, leave it `unknown`. Labels are anonymous, not inferred identities. Segments are not split by text, and transcription often returns one segment per chunk, so many multi-speaker chunks stay `unknown`. Long recordings are not diarized yet. See [Optional local diarizer](#optional-local-diarizer). An admin can assign speakers manually. Labels `A`, `B`, … are fixed per recording. Only an admin sets names, which can be changed and reset later, and can explicitly mark the recording owner. Names and owner identity are never guessed.
 - **Task candidates**: local rule-based extraction that records the source segment, the owner label, the due date and whether the commitment was explicit or uncertain. Review state is local and has no external side effects.
 - **Untrusted text**: transcripts are treated as data. Control and bidi characters are stripped, every response carries a content notice, and Agentch does not send stored transcripts to a separate LLM.
 
@@ -56,6 +56,19 @@ The API binds to `127.0.0.1:8080`. Put a TLS reverse proxy in front of it before
 ### Using OpenAI for transcription
 
 Set `AGENTCH_TRANSCRIPTION_PROVIDER=openai`. The model defaults to `gpt-transcribe`; set `AGENTCH_OPENAI_MODEL` to use another one. The worker reads `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`) from **its own** environment. The API process never needs the key. Agentch does not enforce a spending cap; set limits in your provider account. See [docs/operations.md](docs/operations.md).
+
+### Optional local diarizer
+
+Off by default. To enable it (local CPU inference, no cloud, no account, no token):
+
+```sh
+pip install -e '.[diarization]'        # includes pinned sherpa-onnx==1.13.7 from PyPI
+export AGENTCH_DIARIZER=sherpa-onnx
+export AGENTCH_DIARIZER_SEGMENTATION_MODEL=/abs/path/segmentation.onnx   # pyannote segmentation model
+export AGENTCH_DIARIZER_EMBEDDING_MODEL=/abs/path/embedding.onnx         # speaker-embedding model
+```
+
+Agentch never downloads model files. Obtain them yourself and check their licenses. A missing package, wrong version or unreadable model makes the worker refuse to start before it claims any job. The diarizer runs after transcription. If it fails, the transcript is kept with `unknown` speakers and `diarization_status=failed`, and the provider is not called again. Recordings longer than `AGENTCH_DIARIZER_MAX_AUDIO_SECONDS` (default and maximum 300) are skipped (`not_attempted`) before any extra decode. Labels are anonymous and per recording. No speaker embedding or identity is stored. See [docs/operations.md](docs/operations.md#optional-local-diarizer) and [what is not verified](docs/validation-gaps.md#diarization).
 
 ### MCP
 
