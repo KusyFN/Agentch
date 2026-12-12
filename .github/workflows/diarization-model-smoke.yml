@@ -35,6 +35,7 @@ on:
       - agentch/worker.py
       - agentch/diarization_window_eval.py
       - agentch/diarization_window_links.py
+      - agentch/diarization_recording_timeline.py
       - agentch/pcm_windows.py
       - pyproject.toml
   workflow_dispatch:
@@ -220,7 +221,7 @@ jobs:
           # Multi-window harness gate: the stage must have run, in the isolated child.
           w = s["window_eval"]
           assert w["result"] == "pass" and w["mode"] == "isolated_child", w
-          assert w["engine_calls"] == 3 and w["total_samples"] == 288000, w
+          assert w["engine_calls"] == 3 and w["total_samples"] == w["preview_covered_samples"] == 288000, w
           assert w["windows"] == [[0, 0, 128000, 0, False], [1, 96000, 224000, 128000, False],
                                   [2, 192000, 288000, 224000, True]], w["windows"]
           assert w["silent_overlap"] == {"status": "no_active_overlap", "linked_pairs": 0}, w

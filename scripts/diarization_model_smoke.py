@@ -138,6 +138,17 @@ def validate_window_report(report: object) -> dict:
     check(report.get("total_samples") == WINDOW_EVAL_TOTAL_SAMPLES, "window eval did not consume exactly the WAV")
     check(report.get("window_samples") == WINDOW_EVAL_WINDOW_SECONDS * SAMPLE_RATE, "window eval window size")
     check(report.get("overlap_samples") == WINDOW_EVAL_OVERLAP_SECONDS * SAMPLE_RATE, "window eval overlap size")
+    preview = report.get("speaker_preview")
+    check(isinstance(preview, dict), "recording-local preview missing")
+    preview_counts = [preview.get(key) for key in (
+        "candidate_samples", "silence_samples", "unknown_unlinked_samples",
+        "unknown_overlap_samples", "unknown_disagreement_samples",
+    )]
+    check(all(type(n) is int and n >= 0 for n in preview_counts), "invalid preview counts")
+    check(
+        sum(preview_counts) == preview.get("covered_samples") == WINDOW_EVAL_TOTAL_SAMPLES,
+        "recording-local preview does not cover the source exactly once",
+    )
     windows, adjacencies = report.get("windows"), report.get("adjacencies")
     check(isinstance(windows, list) and isinstance(adjacencies, list), "window eval lists missing")
     calls = report.get("engine_calls")
@@ -171,6 +182,7 @@ def validate_window_report(report: object) -> dict:
         "mode": "isolated_child",
         "engine_calls": calls,
         "total_samples": report["total_samples"],
+        "preview_covered_samples": preview["covered_samples"],
         "windows": [list(w) for w in layout],
         "turn_counts": [w.get("turn_count") for w in windows],  # reported only
         "adjacency_statuses": statuses,  # only the silent one is asserted
