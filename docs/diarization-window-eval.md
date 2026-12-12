@@ -53,6 +53,9 @@ only the final offset conversion is sample-based.
 * The bundled tests use a fake engine (oracle over authored constant-amplitude PCM); the
   real-model test is skipped unless `AGENTCH_EVAL_SEGMENTATION_MODEL` and
   `AGENTCH_EVAL_EMBEDDING_MODEL` are set.
+* The [Linux model smoke CI](diarization-model-smoke.md) also runs this harness, installed in
+  the offline worker image, on an 18 s generated WAV (layout and silent-overlap checks only).
+  It counts as Linux evidence only after a passing workflow run.
 * Only directly adjacent windows are linked; there is no stitching into recording-wide
   labels.
 * The timeout bounds wall-clock time but not memory; there is no RSS limit on the child.

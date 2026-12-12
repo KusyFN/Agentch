@@ -21,6 +21,14 @@ What it checks (and only this):
    offsets must be valid and every speaker view anonymous (label A-Z or unknown, no
    display name, opaque speaker id, relation unknown).
 
+5. Multi-window harness: an 18 s generated WAV (tone, engineered digital silence around the
+   second window overlap, tone in the final partial window) is written into this run's
+   disposable data directory and evaluated by the installed agentch.diarization_window_eval
+   in its isolated child process (8 s windows, 2 s overlap, same mounted models). Asserted:
+   more than one real engine call, the exact original-sample half-open window layout with a
+   final partial tail, exact overlap ranges, and that the silent overlap is
+   no_active_overlap with zero links. Statuses/turn counts elsewhere are reported only.
+
 What it does NOT claim: a synthetic tone says nothing about speaker-separation quality. Whether
 the tone segment ends up labeled or unknown is reported, not asserted. Mixed/unknown boundary
 alignment is covered deterministically by the unit tests (align_turns_to_spans), not here.
@@ -50,6 +58,25 @@ SPEAKER_ID_RE = re.compile(r"^spk_[0-9a-f]{32}$")
 MAX_JOB_ITERATIONS = 10
 # Leading silence, voiced tone, trailing silence (ms). Short so the whole run stays fast.
 TONE_LAYOUT_MS = (1000, 4000, 1000)
+
+# Multi-window stage. Windows [0,8) [6,14) [12,18) s: overlap 1 (6-8 s) lies inside tone A,
+# overlap 2 (12-14 s) lies inside digital silence (10-15.5 s) with >= 1.5 s margin on both
+# sides; the final window is a 6 s partial tail ending at the source end.
+WINDOW_EVAL_LAYOUT_MS = (("silence", 1000), ("tone", 9000), ("silence", 5500), ("tone", 2500))
+WINDOW_EVAL_WINDOW_SECONDS = 8
+WINDOW_EVAL_OVERLAP_SECONDS = 2
+WINDOW_EVAL_MAX_SECONDS = 20
+WINDOW_EVAL_CHILD_TIMEOUT_SECONDS = 90
+WINDOW_EVAL_TOTAL_SAMPLES = SAMPLE_RATE * sum(ms for _, ms in WINDOW_EVAL_LAYOUT_MS) // 1000
+# (index, start_sample, end_sample, first_new_sample, is_tail), original 16 kHz timeline.
+WINDOW_EVAL_EXPECTED_WINDOWS = (
+    (0, 0, 128_000, 0, False),
+    (1, 96_000, 224_000, 128_000, False),
+    (2, 192_000, 288_000, 224_000, True),
+)
+WINDOW_EVAL_EXPECTED_OVERLAPS = ((0, 1, 96_000, 128_000), (1, 2, 192_000, 224_000))
+WINDOW_EVAL_SILENT_ADJACENCY = 1
+WINDOW_EVAL_STATUSES = {"linked", "partial", "unknown", "no_active_overlap"}
 
 
 class SmokeFailure(Exception):
@@ -85,6 +112,98 @@ def tone_recording_pcm() -> np.ndarray:
     ]
     signal = np.concatenate(pieces)
     return np.clip(np.round(signal * 32767), -32768, 32767).astype(np.int16)
+
+
+def window_eval_pcm() -> np.ndarray:
+    """int16 PCM for the multi-window stage (WINDOW_EVAL_LAYOUT_MS); silence is exact zeros."""
+    pieces = []
+    for number, (kind, ms) in enumerate(WINDOW_EVAL_LAYOUT_MS):
+        if kind == "silence":
+            pieces.append(np.zeros(SAMPLE_RATE * ms // 1000))
+        else:
+            pieces.append(voiced_tone(ms, f0=130.0 + 80.0 * (number // 2), seed=7 + number))
+    signal = np.concatenate(pieces)
+    return np.clip(np.round(signal * 32767), -32768, 32767).astype(np.int16)
+
+
+def validate_window_report(report: object) -> dict:
+    """Checks the harness JSON for the multi-window stage; returns a compact summary.
+
+    Only structure that the harness guarantees for this input is asserted (layout, overlap
+    ranges, engine calls, the engineered silent overlap). Cluster matches are reported only.
+    """
+    check(isinstance(report, dict), "window eval returned no object")
+    check(report.get("result") == "ok", f"window eval failed: {report.get('reason', 'no reason')}")
+    check(report.get("sample_rate") == SAMPLE_RATE, "window eval sample rate")
+    check(report.get("total_samples") == WINDOW_EVAL_TOTAL_SAMPLES, "window eval did not consume exactly the WAV")
+    check(report.get("window_samples") == WINDOW_EVAL_WINDOW_SECONDS * SAMPLE_RATE, "window eval window size")
+    check(report.get("overlap_samples") == WINDOW_EVAL_OVERLAP_SECONDS * SAMPLE_RATE, "window eval overlap size")
+    windows, adjacencies = report.get("windows"), report.get("adjacencies")
+    check(isinstance(windows, list) and isinstance(adjacencies, list), "window eval lists missing")
+    calls = report.get("engine_calls")
+    check(isinstance(calls, int) and calls > 1 and calls == len(windows), f"engine_calls {calls} for {len(windows)} windows")
+    layout = tuple(
+        (w.get("index"), w.get("start_sample"), w.get("end_sample"), w.get("first_new_sample"), w.get("is_tail"))
+        for w in windows
+    )
+    check(layout == WINDOW_EVAL_EXPECTED_WINDOWS, f"unexpected window layout {layout}")
+    # Half-open [start, end): each window overlaps its predecessor, new samples start exactly at
+    # the previous end, and the tail ends exactly at the source end.
+    for prev, cur in zip(layout, layout[1:]):
+        check(cur[1] < prev[2] == cur[3] < cur[2], "windows are not half-open and contiguous")
+    check(layout[-1][2] == WINDOW_EVAL_TOTAL_SAMPLES and layout[-1][4], "final partial window missing")
+    ranges = tuple(
+        (a.get("left_index"), a.get("right_index"), a.get("overlap_start_sample"), a.get("overlap_end_sample"))
+        for a in adjacencies
+    )
+    check(ranges == WINDOW_EVAL_EXPECTED_OVERLAPS, f"unexpected overlap ranges {ranges}")
+    statuses = [a.get("status") for a in adjacencies]
+    check(all(s in WINDOW_EVAL_STATUSES for s in statuses), f"unknown adjacency status {statuses}")
+    silent = adjacencies[WINDOW_EVAL_SILENT_ADJACENCY]
+    check(
+        silent.get("status") == "no_active_overlap" and silent.get("linked_pairs") == 0
+        and silent.get("unlinked_left_clusters") == 0 and silent.get("unlinked_right_clusters") == 0,
+        f"engineered silent overlap was not empty: {silent}",
+    )
+    check(statuses.count("no_active_overlap") >= 1, "no no_active_overlap adjacency")
+    return {
+        "result": "pass",
+        "mode": "isolated_child",
+        "engine_calls": calls,
+        "total_samples": report["total_samples"],
+        "windows": [list(w) for w in layout],
+        "turn_counts": [w.get("turn_count") for w in windows],  # reported only
+        "adjacency_statuses": statuses,  # only the silent one is asserted
+        "linked_pairs": [a.get("linked_pairs") for a in adjacencies],
+        "silent_overlap": {"status": silent["status"], "linked_pairs": silent["linked_pairs"]},
+    }
+
+
+def run_window_eval(work_dir: Path) -> dict:
+    """Writes the generated WAV into the disposable dir and runs the installed harness in its child."""
+    from agentch import diarization_window_eval as harness
+
+    module_path = Path(harness.__file__).resolve()
+    check("site-packages" in module_path.parts, "window eval harness is not the installed package")
+    wav_path = work_dir / "window-eval.wav"
+    child_argv = [
+        "--wav", str(wav_path),
+        "--segmentation-model", SEGMENTATION_TARGET,
+        "--embedding-model", EMBEDDING_TARGET,
+        "--max-seconds", str(WINDOW_EVAL_MAX_SECONDS),
+        "--window-seconds", str(WINDOW_EVAL_WINDOW_SECONDS),
+        "--overlap-seconds", str(WINDOW_EVAL_OVERLAP_SECONDS),
+        "--timeout-seconds", str(WINDOW_EVAL_CHILD_TIMEOUT_SECONDS),
+    ]
+    # Same child entry as the harness CLI, plus -I so neither cwd nor PYTHON* env can shadow it.
+    command = [sys.executable, "-I", "-c",
+               "from agentch.diarization_window_eval import child_main; raise SystemExit(child_main())"]
+    try:
+        wav_path.write_bytes(wav_bytes(window_eval_pcm()))
+        report = harness.run_isolated(child_argv, WINDOW_EVAL_CHILD_TIMEOUT_SECONDS, command=command)
+    finally:
+        wav_path.unlink(missing_ok=True)
+    return validate_window_report(report)
 
 
 def wav_bytes(samples: np.ndarray) -> bytes:
@@ -274,6 +393,10 @@ def run(args: argparse.Namespace) -> dict:
         summary["job"]["segments"] = views
     finally:
         worker.close()
+
+    # 5. Drop references to the short-smoke engine before loading it again in the child.
+    del worker, diarizer, real_engine, counter
+    summary["window_eval"] = run_window_eval(data_dir)
     summary["result"] = "pass"
     return summary
 

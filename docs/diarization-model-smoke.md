@@ -21,6 +21,19 @@ depends on, and when started by hand with `workflow_dispatch`.
   `diarization_status = completed`, so a silent fallback to `not_attempted` or `failed` fails the
   smoke. It also checks that segment offsets are valid and that speakers stay anonymous: label
   A–Z or unknown, no display name, an opaque id, and `relation_to_owner = unknown`.
+- Multi-window stage ([harness docs](diarization-window-eval.md)): an 18 s generated WAV (1 s
+  silence, 9 s tone, 5.5 s digital silence, 2.5 s tone) is written into this run's disposable
+  `/data` directory and deleted afterwards. The **installed** `agentch.diarization_window_eval`
+  runs it in its isolated child (`python -I`, 90 s wall-clock limit, same mounted models) with
+  8 s windows and 2 s overlap. Asserted: 3 real engine calls; half-open windows
+  `[0,128000)`, `[96000,224000)`, `[192000,288000)` in original samples, the last a partial
+  tail; overlap ranges `[96000,128000)` and `[192000,224000)`; and the second overlap, inside
+  the engineered silence, is `no_active_overlap` with zero links. The workflow fails if the
+  `window_eval` summary is missing. Statuses of the active overlap, turn and link counts are
+  reported only. Cluster identity, speech labels and separation quality are not asserted.
+  `tests/test_diarization_model_smoke_static.py` drives the same validator with a fake
+  activity engine and checks that broken reports (linked silence, a single call, a shifted
+  boundary, no tail, short stream, child failure) are rejected.
 
 ## What it does not claim
 
