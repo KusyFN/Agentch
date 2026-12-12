@@ -42,6 +42,7 @@ one recording. Its embeddings stay inside sherpa-onnx and are never returned or 
 can run on real audio, the following separate pieces need their own review:
 
 1. A bounded vector extractor with a fixed model fingerprint that returns vectors for clean, long enough spans.
+   A first, unwired version exists; see [voice-span-embedding.md](voice-span-embedding.md).
 2. Human-approved enrollment: consent, which confirmed slots may become templates, and where vectors are stored
    and how they are encrypted and retained.
 3. Revocation: unlinking or deleting a person, or erasing a transcript or segment, must delete the derived
