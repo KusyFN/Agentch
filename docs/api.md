@@ -213,6 +213,28 @@ A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<rev
 
 Tokens are created and revoked only with the `agentch token` CLI, never over HTTP.
 
+### Re-transcription preflight (FR-03.4 first slice, admin only)
+
+`GET /v1/admin/recordings/{id}/retranscription-preflight` is a read-only snapshot. Agentch has **no** second-transcription path: `execution_supported` is always `false`, including when `preconditions_met` is `true`. The call queues, retries and resets nothing, calls no provider, never opens or reads audio bytes, and changes no recording, segment, revision or task. An empty `blockers` list describes only this one snapshot. It does not grant permission for anything, reserve anything or guarantee a later outcome. Any future action has to check everything again.
+
+Response fields: `recording_id`, `kind: "retranscription_preflight"`, `execution_supported`, `preconditions_met`, `blockers`, `checked_at`, `audio_expires_at`, `recheck_required: true`, `cost_estimate: null`, `preserved` and `notice`. `cost_estimate` is always null because no per-recording measured price is available. `preserved` holds aggregate counts only: `original_duration_ms`, `speech_duration_ms`, `segments`, `revised_segments`, `revision_events`, `task_candidates` and `accepted_tasks`. The response never includes text, notes, reasons, file names, storage paths or the provider/model. A missing recording returns 404 `recording_not_found`.
+
+`blockers` uses this fixed order, and each code appears at most once:
+
+| Code | Condition |
+|---|---|
+| `recording_not_transcribed` | Recording status is not `transcribed` |
+| `job_missing` / `job_not_succeeded` | No job exists, or the job is queued, running or failed |
+| `provider_call_uncertain` | The job still has an in-flight chunk marker (a provider request may have been sent) |
+| `transcript_erased` / `segment_erased` | A recording or segment erasure marker exists |
+| `audio_purged` / `audio_expired` | Audio was purged, or `checked_at >= audio_expires_at` (the worker uses the same boundary) |
+| `original_metadata_missing` | Missing duration or byte size |
+| `original_audio_missing` / `original_audio_conflict` | No live original row, or more than one, or the row's size/expiry differs from the recording's |
+| `original_audio_path_unsafe` | The stored path is not `originals/<id><allowed ext>`, or a directory component or the file itself is a link |
+| `original_audio_file_missing` / `original_audio_size_mismatch` / `original_audio_unreadable` | The storage metadata check failed: file absent, `lstat` size differs, not a regular file, or not readable |
+
+Storage is checked only when there is exactly one consistent, retained original row. The check reads metadata only (`lstat` on each component below the audio root plus an access bit), follows no links below the audio root (the root itself is resolved once, so it may be a link; a root that cannot be resolved, such as a link loop, reports `original_audio_unreadable`) and creates nothing. It does not verify audio content or format. Database facts come from one read snapshot. The filesystem check is not atomic with that snapshot.
+
 ### Local follow-up ledger (schema 13, admin only)
 
 A first, local-only slice of FR-06.6. An admin can intentionally record "this follow-up is staged" in a durable dedupe ledger and inspect it. **Nothing is sent, scheduled or delivered**: there is no adapter, channel, recipient, background job, CLI daemon or "sent" status, and `GET /v1/follow-ups` stays read-only (it only gained the additive `evidence_key` field; `change_key` and its dedupe meaning are unchanged; MCP `list_follow_ups` returns the same). Real delivery (FR-06.7) is not implemented.
