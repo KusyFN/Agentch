@@ -82,6 +82,16 @@ docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --b
 
 Both paths are required, must be distinct absolute paths, and the files must be readable by uid 10001. To roll back, run `docker compose -f docker-compose.yml up -d --build --force-recreate worker` (never `down -v`; data and volumes are kept). See [Diarization with Docker Compose](docs/operations.md#diarization-with-docker-compose-opt-in).
 
+### Speech-preserving VAD mode (opt-in, experimental)
+
+By default the worker uses the energy VAD, and that behavior is unchanged. Set `AGENTCH_VAD_MODE=preserve` in `.env` and recreate the worker (`docker compose up -d --force-recreate worker`) to switch on a recall-first profile. In this mode the worker avoids classifying noise as non-speech and retains potentially relevant sound, including noise and hum. It removes only the inside of near-silent stretches (≤ -65 dBFS for at least 1 s) and keeps 450 ms on each side that borders sound. A final partial frame is always kept. Within each retained region, provider chunks are contiguous and do not overlap. They are at most 60 s long (60000 ms by default in this mode). You can set a shorter length such as `AGENTCH_VAD_MAX_CHUNK_MS=30000`; values above 60000 are rejected. Timestamps stay relative to the original recording.
+
+Notes:
+- This mode does **not** guarantee that every word gets transcribed. It only lowers the risk of quiet speech being dropped before transcription. The provider may still return empty text for noisy or quiet chunks.
+- Shorter chunks mean more provider requests, each with its own overhead and latency. Noise is sent and billed too, so expect more audio to be sent than with the default.
+- In this mode, `speech_ms` (the "kept" figure) means *retained* ms, which includes noise. It is not measured speech.
+- Switching modes affects new preprocessing only. An unfinished pass-1 checkpoint from the other mode is discarded and analysed again. Recordings whose chunks are already registered are never re-chunked or retranscribed.
+
 ### MCP
 
 ```sh

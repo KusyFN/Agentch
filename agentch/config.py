@@ -54,6 +54,12 @@ AUDAY_ASYNC_MAX_CONCURRENT_WAITS_CEILING = 16
 AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING = 100.0
 
 
+# AGENTCH_VAD_MODE: "energy" (default) or "preserve" (opt-in, keeps all non-silent sound).
+VAD_MODES = ("energy", "preserve")
+# Provider chunk ceiling in preserve mode (also its default when AGENTCH_VAD_MAX_CHUNK_MS is unset).
+PRESERVE_MAX_CHUNK_MS = 60_000
+
+
 class ConfigError(ValueError):
     """Configuration is missing or invalid; the process must not start."""
 
@@ -80,8 +86,26 @@ class VadSettings:
     padding_ms: int = 400
     # 10 minutes of 16 kHz mono 16-bit WAV is about 19 MB, below common 25 MB upload limits.
     max_chunk_ms: int = 600_000
+    # "energy" (default, unchanged behaviour) or "preserve": opt-in recall-first profile that keeps
+    # ALL sound (noise included) and removes only long near-digital-silence interiors. Retained
+    # audio in preserve mode is not "speech"; recordings.speech_ms then means retained ms.
+    mode: str = "energy"
+    near_silence_dbfs: float = -65.0
+    near_silence_min_run_ms: int = 1_000
+    near_silence_guard_ms: int = 450
 
     def __post_init__(self) -> None:
+        if self.mode not in VAD_MODES:
+            raise ConfigError(f"AGENTCH_VAD_MODE must be one of {VAD_MODES}, got {self.mode!r}")
+        if self.mode == "preserve" and self.max_chunk_ms > PRESERVE_MAX_CHUNK_MS:
+            raise ConfigError(
+                f"AGENTCH_VAD_MAX_CHUNK_MS must be at most {PRESERVE_MAX_CHUNK_MS} with AGENTCH_VAD_MODE=preserve"
+            )
+        if self.mode == "preserve":
+            if not -90 <= self.near_silence_dbfs <= -55:
+                raise ConfigError("preserve near-silence threshold must be between -90 and -55 dBFS")
+            if self.near_silence_min_run_ms < max(1000, self.frame_ms) or self.near_silence_guard_ms < 450:
+                raise ConfigError("preserve near-silence needs at least a 1s run and 450ms guards")
         if self.frame_ms <= 0 or self.max_chunk_ms <= 0:
             raise ConfigError("VAD frame_ms and max_chunk_ms must be positive")
         if self.min_speech_ms < 0 or self.min_silence_ms < 0 or self.padding_ms < 0:
@@ -302,11 +326,14 @@ class Settings:
         source = os.environ if env is None else env
         reader = _EnvReader(source)
         data_dir = Path(source.get("AGENTCH_DATA_DIR", "data")).expanduser()
+        vad_mode = source.get("AGENTCH_VAD_MODE", "").strip().lower() or VadSettings.mode
+        default_max_chunk_ms = PRESERVE_MAX_CHUNK_MS if vad_mode == "preserve" else VadSettings.max_chunk_ms
         vad = VadSettings(
             min_silence_ms=reader.integer("AGENTCH_VAD_MIN_SILENCE_MS", VadSettings.min_silence_ms),
             padding_ms=reader.integer("AGENTCH_VAD_PADDING_MS", VadSettings.padding_ms),
             margin_db=reader.number("AGENTCH_VAD_MARGIN_DB", VadSettings.margin_db),
-            max_chunk_ms=reader.integer("AGENTCH_VAD_MAX_CHUNK_MS", VadSettings.max_chunk_ms),
+            max_chunk_ms=reader.integer("AGENTCH_VAD_MAX_CHUNK_MS", default_max_chunk_ms),
+            mode=vad_mode,
         )
         language = source.get("AGENTCH_TRANSCRIPTION_LANGUAGE", "ja").strip()
         return cls(

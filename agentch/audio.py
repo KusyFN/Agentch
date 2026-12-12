@@ -193,6 +193,8 @@ def detect_speech_regions_from_levels(levels: np.ndarray, duration_ms: int, sett
     syllables) survives as one region. The noise floor is a percentile over *all*
     frames, so callers must pass levels for the entire recording, not a window.
     """
+    if settings.mode == "preserve":
+        return detect_retained_regions_from_levels(levels, duration_ms, settings)
     if levels.size == 0:
         return VadResult((), settings.threshold_floor_dbfs, _SILENT_FRAME_DBFS)
     noise_floor = float(np.percentile(levels, settings.noise_percentile))
@@ -209,6 +211,47 @@ def detect_speech_regions_from_levels(levels: np.ndarray, duration_ms: int, sett
     ]
     regions = _merge_regions(padded, merge_if_gap_below_ms=1)
     return VadResult(tuple(regions), threshold, noise_floor)
+
+
+def detect_retained_regions_from_levels(levels: np.ndarray, duration_ms: int, settings: VadSettings) -> VadResult:
+    """Preserve mode: keep everything except long near-silent interiors (not a speech detector).
+
+    A run of complete frames at or below near_silence_dbfs lasting >= near_silence_min_run_ms is
+    removed, minus near_silence_guard_ms on every side that borders sound (a run touching the clip
+    start/end needs no guard there). A trailing partial frame (zero-padded, so biased quiet) is never
+    judged silent. Noise, hum and weak/far speech are all retained. Same principle as the
+    near_silence_only comparator of agentch.vad_recall_eval (PR #58).
+    """
+    threshold = settings.near_silence_dbfs
+    frame_ms = settings.frame_ms
+    if levels.size == 0 or duration_ms <= 0:
+        return VadResult((), threshold, _SILENT_FRAME_DBFS)
+    noise_floor = float(np.percentile(levels, settings.noise_percentile))
+    has_tail = levels.size * frame_ms > duration_ms
+    full_frames = levels.size - 1 if has_tail else levels.size
+    silent = (levels[:full_frames] <= threshold).tolist()
+    kept: list[SpeechRegion] = []
+    cursor = 0
+    i = 0
+    while i < full_frames:
+        if not silent[i]:
+            i += 1
+            continue
+        j = i
+        while j < full_frames and silent[j]:
+            j += 1
+        start, end = i * frame_ms, min(j * frame_ms, duration_ms)
+        if end - start >= settings.near_silence_min_run_ms:
+            cut_s = start + (settings.near_silence_guard_ms if i > 0 else 0)
+            cut_e = end - (settings.near_silence_guard_ms if (j < full_frames or has_tail) else 0)
+            if cut_e > cut_s:
+                if cut_s > cursor:
+                    kept.append(SpeechRegion(cursor, cut_s))
+                cursor = cut_e
+        i = j
+    if duration_ms > cursor:
+        kept.append(SpeechRegion(cursor, duration_ms))
+    return VadResult(tuple(kept), threshold, noise_floor)
 
 
 def _active_runs(active: np.ndarray, frame_ms: int, duration_ms: int) -> list[SpeechRegion]:

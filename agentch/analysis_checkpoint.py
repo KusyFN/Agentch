@@ -75,9 +75,23 @@ def analysis_fingerprint(vad: VadSettings, *, sample_rate: int, max_samples: int
         "algorithm": ANALYSIS_ALGORITHM_VERSION,
         "sample_rate": sample_rate,
         "max_samples": max_samples,
-        "vad": asdict(vad),
+        "vad": _vad_payload(vad),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+_PRESERVE_ONLY_FIELDS = ("mode", "near_silence_dbfs", "near_silence_min_run_ms", "near_silence_guard_ms")
+
+
+def _vad_payload(vad: VadSettings) -> dict[str, object]:
+    """Every VAD field. In the default energy mode the preserve-only fields are omitted, so default
+    fingerprints stay identical to those written before AGENTCH_VAD_MODE existed (no needless pass-1
+    rerun); switching modes either way always changes the fingerprint and discards the row."""
+    payload = asdict(vad)
+    if vad.mode == "energy":
+        for name in _PRESERVE_ONLY_FIELDS:
+            payload.pop(name, None)
+    return payload
 
 
 def file_sha256(path: Path) -> str:
@@ -193,7 +207,10 @@ def validate_checkpoint(
     threshold, noise_floor = row["threshold_dbfs"], row["noise_floor_dbfs"]
     if not (_finite(threshold) and _finite(noise_floor)):
         raise CheckpointRejected("levels")
-    if not vad.threshold_floor_dbfs <= threshold <= vad.threshold_ceiling_dbfs:
+    if vad.mode == "preserve":
+        if threshold != vad.near_silence_dbfs:
+            raise CheckpointRejected("levels")
+    elif not vad.threshold_floor_dbfs <= threshold <= vad.threshold_ceiling_dbfs:
         raise CheckpointRejected("levels")
     duration_ms = samples_to_ms(total_samples, sample_rate)
     regions = _decode_regions(row["regions_json"], duration_ms, max_regions)
