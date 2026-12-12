@@ -711,7 +711,7 @@ def test_version_17_archive_upgrades_without_changing_rows_or_views(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 18
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 19
         assert conn.execute("SELECT COUNT(*) FROM voice_reference_intents").fetchone()[0] == 0
         for table, rows in before.items():
             assert conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows

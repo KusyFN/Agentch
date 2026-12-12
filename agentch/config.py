@@ -193,12 +193,19 @@ class Settings:
     # answer 404 voice_reference_intents_disabled and write nothing. Reading and revoking existing intents stay
     # available to admins in every mode, so turning the feature off never traps a grant.
     voice_reference_intents_enabled: bool = False
+    # Writer-side WAV block commitments for newly streamed chunks (docs/wav-block-commitments.md, Issue #66).
+    # Disabled by default, and deliberately not read from the environment yet: only code that builds Settings
+    # explicitly (tests, a later reviewed integration) can turn it on, so no deployment switches it on by accident.
+    # Off: the worker writes exactly what it wrote before and stores no commitments.
+    wav_block_commitments_enabled: bool = False
 
     def __post_init__(self) -> None:
         self._validate_auday_sync()
         self._validate_auday_async()
         if not isinstance(self.voice_reference_intents_enabled, bool):
             raise ConfigError("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED must be a boolean")
+        if not isinstance(self.wav_block_commitments_enabled, bool):
+            raise ConfigError("wav_block_commitments_enabled must be a boolean")
         if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
             raise ConfigError(
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
