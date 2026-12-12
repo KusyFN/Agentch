@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -843,6 +843,67 @@ BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recor
 
 SCHEMA += CHUNK_SPEAKER_SCHEMA
 
+# Schema 17: an admin-curated registry of confirmed people and explicit links from recording-local speaker
+# slots to them (Issue #66, see agentch.people and docs/confirmed-people.md). Only an admin creates a person
+# and only an admin links one slot of one recording to one person; nothing links automatically: not equal
+# chunk-local ordinals, not equal slot display names, not audio (no embeddings or voiceprints are stored).
+# people.attributes_json is private admin text, never returned by read-scope views or MCP. The normalized
+# display name is unique so the same person is not registered twice by accident; two different people with
+# the same name need distinguishable names. A link binds the slot's exact speaker_id (checked on insert), is
+# never updated (a correction is delete + insert in one transaction), is deleted with its slot (explicit
+# erasure, ON DELETE CASCADE as a backstop) and with its person (explicit deletion). Every link insert and
+# delete bumps the recording's transcript_mutations counter, so an earlier erasure preview goes stale.
+PEOPLE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS people (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('per_' + 32 hex), random, never derived from the name or audio.
+    person_id TEXT NOT NULL UNIQUE CHECK (length(person_id) = 36 AND person_id GLOB 'per_*'),
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 64),
+    display_name_norm TEXT NOT NULL CHECK (length(display_name_norm) >= 1),
+    -- Private admin JSON object of short string attributes (validated by agentch.people); NULL = none.
+    attributes_json TEXT CHECK (attributes_json IS NULL OR length(attributes_json) <= 4096),
+    -- 1, 2, ... incremented by every admin update (optimistic expected_revision of the admin API).
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS people_display_name ON people(display_name_norm);
+CREATE TRIGGER IF NOT EXISTS people_update_guard BEFORE UPDATE ON people
+WHEN NEW.id IS NOT OLD.id OR NEW.person_id IS NOT OLD.person_id OR NEW.created_at_ms IS NOT OLD.created_at_ms
+     OR NEW.created_by_token_id IS NOT OLD.created_by_token_id OR NEW.revision IS NOT OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'a person keeps its id and each update increments its revision by one'); END;
+CREATE TABLE IF NOT EXISTS recording_speaker_people (
+    recording_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    -- Copy of the slot's speaker_id at link time (checked on insert): the link names one exact slot.
+    speaker_id TEXT NOT NULL,
+    person_id TEXT NOT NULL REFERENCES people(person_id),
+    linked_at_ms INTEGER NOT NULL,
+    linked_by_token_id INTEGER REFERENCES api_tokens(id),
+    PRIMARY KEY (recording_id, label),
+    -- One slot per person per recording: merge split slots by segment reassignment first.
+    UNIQUE (recording_id, person_id),
+    FOREIGN KEY (recording_id, label) REFERENCES recording_speakers(recording_id, label) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS recording_speaker_people_person ON recording_speaker_people(person_id);
+CREATE TRIGGER IF NOT EXISTS recording_speaker_people_no_update BEFORE UPDATE ON recording_speaker_people
+BEGIN SELECT RAISE(ABORT, 'a person link is never updated; unlink and link again'); END;
+CREATE TRIGGER IF NOT EXISTS recording_speaker_people_guard BEFORE INSERT ON recording_speaker_people
+WHEN NOT EXISTS (SELECT 1 FROM recording_speakers AS sp WHERE sp.recording_id = NEW.recording_id
+                 AND sp.label = NEW.label AND sp.speaker_id = NEW.speaker_id)
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'a person link needs the existing speaker slot of this recording'); END;
+CREATE TRIGGER IF NOT EXISTS recording_speaker_people_mutation_insert AFTER INSERT ON recording_speaker_people
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS recording_speaker_people_mutation_delete AFTER DELETE ON recording_speaker_people
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+"""
+
+SCHEMA += PEOPLE_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -894,7 +955,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -15 database to 16 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -16 database to 17 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -1033,6 +1094,12 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # existing row changes: existing segments have no chunk-local speaker and every view is as before.
             _execute_statements(conn, CHUNK_SPEAKER_SCHEMA, "schema 16")
             version = 16
+        if version == 16:
+            # 16 -> 17 adds the empty people registry, the empty slot-to-person link table and their triggers in
+            # this transaction. No existing row changes: no person exists and no slot is linked until an admin
+            # does so explicitly, so every existing view and search response is as before.
+            _execute_statements(conn, PEOPLE_SCHEMA, "schema 17")
+            version = 17
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

@@ -195,9 +195,32 @@ SCHEMA_16_TRIGGERS = (
 )
 
 
+SCHEMA_17_TRIGGERS = (
+    "people_update_guard", "recording_speaker_people_guard", "recording_speaker_people_mutation_delete",
+    "recording_speaker_people_mutation_insert", "recording_speaker_people_no_update",
+)
+
+
+def drop_schema_17_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 17: no people registry, person links or their triggers.
+    Fails loudly if schema 17 changes or the fixture registered or linked a person."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'people\\_%' ESCAPE '\\' "
+        "OR name LIKE 'recording\\_speaker\\_people\\_%' ESCAPE '\\')"
+    ))
+    assert tuple(names) == SCHEMA_17_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    for table in ("recording_speaker_people", "people"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        conn.execute(f"DROP TABLE {table}")  # drops its indexes too
+
+
 def drop_schema_16_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 16: no chunk-local speaker table or triggers. Fails loudly
-    if schema 16 changes or the fixture stored a chunk speaker (the default fake provider never does)."""
+    """Rewinds a current archive to before schema 16 (and therefore 17): no chunk-local speaker table or
+    triggers. Fails loudly if schema 16 changes or the fixture stored a chunk speaker (the default fake
+    provider never does)."""
+    drop_schema_17_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'segment\\_chunk\\_speakers\\_%' ESCAPE '\\'"
     ))

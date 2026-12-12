@@ -41,13 +41,18 @@ SELECT {extra_columns}s.id AS segment_id, s.recording_id, s.start_ms, s.end_ms, 
        sp.speaker_id AS speaker_id, sp.is_self AS speaker_is_self,
        (SELECT x.label FROM recording_speakers AS x WHERE x.recording_id = s.recording_id AND x.is_self = 1)
            AS self_label,
-       c.chunk_index AS chunk_index, csp.ordinal AS chunk_speaker_ordinal, csp.source AS chunk_speaker_source
+       c.chunk_index AS chunk_index, csp.ordinal AS chunk_speaker_ordinal, csp.source AS chunk_speaker_source,
+       pp.person_id AS confirmed_person_id, pp.display_name AS confirmed_person_name
 FROM segments AS s
 JOIN recordings AS r ON r.id = s.recording_id
 LEFT JOIN chunks AS c ON c.id = s.chunk_id
 LEFT JOIN recording_speakers AS sp ON sp.recording_id = s.recording_id AND sp.label = s.speaker_label
 -- Schema 16: chunk-local provider speaker, only when it belongs to this segment's own chunk.
 LEFT JOIN segment_chunk_speakers AS csp ON csp.segment_id = s.id AND csp.chunk_id = s.chunk_id
+-- Schema 17: the admin-confirmed person of exactly this slot (same recording, label and speaker_id).
+LEFT JOIN recording_speaker_people AS lp
+    ON lp.recording_id = sp.recording_id AND lp.label = sp.label AND lp.speaker_id = sp.speaker_id
+LEFT JOIN people AS pp ON pp.person_id = lp.person_id
 {_LATEST_REVISION_JOIN}
 """
 
@@ -112,6 +117,8 @@ class SearchFilters:
     end_ms: int | None = None  # exclusive
     speaker_label: str | None = None  # 'A'..'Z' or 'unknown'
     speaker_name_norm: str | None = None
+    # Schema 17: only segments of slots an admin explicitly linked to this confirmed person.
+    person_id: str | None = None
     limit: int = 20
     offset: int = 0
     # 'current': the human correction where one is in force, else the machine transcript.
@@ -183,6 +190,9 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
     if filters.speaker_name_norm is not None:
         clauses.append("sp.display_name_norm = ?")
         params.append(filters.speaker_name_norm)
+    if filters.person_id is not None:
+        clauses.append("pp.person_id = ?")
+        params.append(filters.person_id)
     where = " AND ".join(clauses) if clauses else "1 = 1"
     if filters.order == ORDER_RELEVANCE and filters.terms:
         # Same candidate set as the default; only the order of the matched rows changes.

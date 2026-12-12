@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Path, Query
 
-from agentch import queries
+from agentch import people, queries
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     api_error,
@@ -70,12 +70,23 @@ def search(
             "evidence (contiguous phrase, then tight term window, then match share); ties keep time order."
         ),
     ),
+    person_id: str | None = Query(
+        default=None, pattern=people.PERSON_ID_PATTERN,
+        description="Only segments whose speaker slot an admin explicitly linked to this confirmed person.",
+    ),
+    include_person: bool = Query(
+        default=False,
+        description="Add confirmed_person ({person_id, display_name} or null) to each result. Off by default.",
+    ),
     conn: sqlite3.Connection = Depends(get_connection),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     terms = search_terms(q)
     if not terms:
         raise api_error(422, "empty_query", "q must contain at least one visible character")
+    if person_id is not None and people.get(conn, person_id) is None:
+        # Distinguishes "this person was deleted or never existed" from "no matching speech".
+        raise api_error(404, "person_not_found", "No confirmed person with this id.")
     start_ms, end_ms = date_window(settings, from_date, to_date)
     filters = queries.SearchFilters(
         terms=terms,
@@ -83,6 +94,7 @@ def search(
         end_ms=end_ms,
         speaker_label=speaker_label,
         speaker_name_norm=normalize_for_search(clean_text(speaker_name)) if speaker_name else None,
+        person_id=person_id,
         limit=limit + 1,
         offset=offset,
         text_source=text_source,
@@ -101,9 +113,36 @@ def search(
                 "window_chars": row["rank_window_chars"],
                 "match_permille": row["rank_match_permille"],
             }
+    if include_person or person_id is not None:
+        # Opt-in only, so the default response shape stays exactly as before schema 17.
+        body["include_person"] = True
+        for result, row in zip(results, rows):
+            result["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
     body["results"] = results
     body["next_offset"] = next_offset
     return body
+
+
+@router.get("/v1/people")
+def list_people(
+    limit: int = Query(default=50, ge=1, le=people.MAX_PAGE),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Admin-confirmed people, by name. Only {person_id, display_name}: attributes stay admin-only."""
+    rows, next_offset = _page(people.list_people(conn, limit=limit + 1, offset=offset), limit, offset)
+    return {"people": [people.read_view(r["person_id"], r["display_name"]) for r in rows], "next_offset": next_offset}
+
+
+@router.get("/v1/people/{person_id}")
+def get_person(
+    person_id: str = Path(pattern=people.PERSON_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    row = people.get(conn, person_id)
+    if row is None:
+        raise api_error(404, "person_not_found", "No confirmed person with this id.")
+    return people.read_view(row["person_id"], row["display_name"])  # type: ignore[return-value]
 
 
 @router.get("/v1/recordings")

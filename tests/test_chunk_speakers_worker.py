@@ -239,7 +239,7 @@ def test_version_15_archive_upgrades_without_changing_rows(harness: Harness) -> 
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 16
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 17
         assert conn.execute("SELECT COUNT(*) FROM segment_chunk_speakers").fetchone()[0] == 0
         for table, rows in before.items():
             assert conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() == rows
