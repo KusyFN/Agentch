@@ -1,0 +1,229 @@
+name: Diarization model smoke
+# Linux x86_64 smoke of the opt-in sherpa-onnx diarizer with the two real public upstream models.
+# Scope: the worker image from the Dockerfile `diarization` target, started through the actual
+# docker-compose.yml + docker-compose.diarization.yml files plus a CI-only override (no network,
+# fake transcription, read-only smoke script). One synthetic voiced tone and one silent input;
+# this proves wiring and native invocation, not speaker-separation quality.
+#
+# Model files are fetched on the runner host only (never during docker build or inference),
+# checked against pinned SHA-256 digests, mounted read-only and deleted at the end. They are
+# never committed, cached or uploaded as artifacts. No secret, token or paid API is used.
+# Model licenses: see docs/diarization-model-smoke.md (Agentch's license does not cover them).
+on:
+  pull_request:
+    paths:
+      - scripts/diarization_model_smoke.py
+      - .github/workflows/diarization-model-smoke.yml
+      - Dockerfile
+      - docker-compose.yml
+      - docker-compose.diarization.yml
+      - agentch/api/**
+      - agentch/audio.py
+      - agentch/auth.py
+      - agentch/config.py
+      - agentch/db.py
+      - agentch/jobs.py
+      - agentch/providers.py
+      - agentch/storage.py
+      - agentch/streaming_*.py
+      - agentch/timeutil.py
+      - agentch/diarizer_sherpa.py
+      - agentch/diarization.py
+      - agentch/runtime.py
+      - agentch/worker.py
+      - pyproject.toml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: diarization-model-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  diarization-model-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OPENAI_API_KEY: ""
+      OPENAI_API_KEY_FILE: ""
+      AGENTCH_OPENAI_API_KEY_SECRET_FILE: ""
+      TESTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      SEG_URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2
+      SEG_ARCHIVE_SHA256: 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
+      SEG_MEMBER: sherpa-onnx-pyannote-segmentation-3-0/model.onnx
+      SEG_MODEL_SHA256: 220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079
+      EMB_URL: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx
+      EMB_MODEL_SHA256: f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify the two public model files on the runner host
+        run: |
+          set -euo pipefail
+          dl="${RUNNER_TEMP}/diar-download"   # fresh, empty, outside the checkout
+          models="${RUNNER_TEMP}/diar-models"
+          rm -rf "$dl" "$models"
+          mkdir -m 0700 "$dl"
+          mkdir -m 0755 "$models"
+          echo "MODELS_DIR=$models" >> "$GITHUB_ENV"
+          printf 'Checkout: %s; PR head: %s\n' "$(git rev-parse HEAD)" "${TESTED_PR_HEAD:-n/a}"
+          fetch() { # url, output, max bytes. HTTPS only (also on redirect), bounded time and size.
+            timeout 85s curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+              --connect-timeout 15 --max-time 60 --max-filesize "$3" --retry 1 --retry-delay 2 \
+              -o "$2" "$1"
+          }
+          fetch "$SEG_URL" "$dl/segmentation.tar.bz2" 8388608
+          echo "$SEG_ARCHIVE_SHA256  $dl/segmentation.tar.bz2" | sha256sum --strict -c -
+          # Only the named member is extracted, to stdout; nothing else in the archive is written.
+          tar -xOf "$dl/segmentation.tar.bz2" "$SEG_MEMBER" > "$models/segmentation.onnx"
+          echo "$SEG_MODEL_SHA256  $models/segmentation.onnx" | sha256sum --strict -c -
+          fetch "$EMB_URL" "$dl/embedding.onnx" 44040192
+          echo "$EMB_MODEL_SHA256  $dl/embedding.onnx" | sha256sum --strict -c -
+          mv "$dl/embedding.onnx" "$models/embedding.onnx"
+          rm -rf "$dl"
+          chmod 0444 "$models/segmentation.onnx" "$models/embedding.onnx"
+          ls -l "$models"
+
+      - name: Prepare an isolated CI-only Compose project
+        run: |
+          set -euo pipefail
+          project="agentch-diar-model-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ci_dir="${RUNNER_TEMP}/agentch-diar-model-ci"
+          rm -rf "$ci_dir"
+          mkdir -p "$ci_dir"
+          cat > "$ci_dir/ci.env" <<EOF
+          AGENTCH_TRANSCRIPTION_PROVIDER=fake
+          AGENTCH_TIMEZONE=UTC
+          AGENTCH_OPENAI_MODEL=
+          OPENAI_API_KEY=
+          AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE=${MODELS_DIR}/segmentation.onnx
+          AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE=${MODELS_DIR}/embedding.onnx
+          EOF
+          # CI-only: the worker is offline, publishes nothing, runs the smoke once and is not restarted.
+          cat > "$ci_dir/ci-override.yml" <<EOF
+          services:
+            worker:
+              network_mode: none
+              restart: "no"
+              ports: !reset []
+              command:
+                - python
+                - -I
+                - /smoke/diarization_model_smoke.py
+                - --require-no-network
+                - --segmentation-sha256
+                - "${SEG_MODEL_SHA256}"
+                - --embedding-sha256
+                - "${EMB_MODEL_SHA256}"
+              volumes:
+                - type: bind
+                  source: ${GITHUB_WORKSPACE}/scripts/diarization_model_smoke.py
+                  target: /smoke/diarization_model_smoke.py
+                  read_only: true
+                  bind:
+                    create_host_path: false
+          EOF
+          # GITHUB_ENV is only applied to subsequent steps; export for this config check too.
+          export COMPOSE_PROJECT_NAME="$project"
+          export COMPOSE_FILE="docker-compose.yml:docker-compose.diarization.yml:$ci_dir/ci-override.yml"
+          export COMPOSE_ENV_FILES="$ci_dir/ci.env"
+          export CI_DIR="$ci_dir"
+          {
+            echo "COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME"
+            echo "COMPOSE_FILE=$COMPOSE_FILE"
+            echo "COMPOSE_ENV_FILES=$COMPOSE_ENV_FILES"
+            echo "CI_DIR=$CI_DIR"
+          } >> "$GITHUB_ENV"
+          docker compose version
+          docker compose config --format json > "$ci_dir/config.json"
+          python3 - "$ci_dir/config.json" <<'PY'
+          import json, sys
+          w = json.load(open(sys.argv[1]))["services"]["worker"]
+          assert w["build"]["target"] == "diarization", w["build"]
+          assert w["network_mode"] == "none", w.get("network_mode")
+          assert not w.get("ports"), w.get("ports")
+          assert w["restart"] == "no", w["restart"]
+          env = w["environment"]
+          assert env["AGENTCH_TRANSCRIPTION_PROVIDER"] == "fake"
+          assert env["AGENTCH_DIARIZER"] == "sherpa-onnx"
+          assert env.get("OPENAI_API_KEY", "") == "" and "OPENAI_API_KEY_FILE" not in env, "OpenAI key wiring"
+          binds = {v["target"]: v for v in w["volumes"] if v["type"] == "bind"}
+          assert set(binds) == {"/models/diarization/segmentation.onnx", "/models/diarization/embedding.onnx",
+                                "/smoke/diarization_model_smoke.py"}, sorted(binds)
+          assert all(b.get("read_only") is True for b in binds.values()), binds
+          print("CI worker config OK: diarization target, network none, no ports, read-only binds, fake provider")
+          PY
+          rm -f "$ci_dir/config.json"
+
+      - name: Build the diarization worker (no model access during build)
+        run: |
+          set -euo pipefail
+          timeout 240s docker compose build worker
+
+      - name: Run the real-model smoke in the offline worker container
+        run: |
+          set -euo pipefail
+          docker compose up -d --no-deps worker
+          ctr=$(docker compose ps -aq worker)
+          if ! rc=$(timeout 120s docker wait "$ctr"); then
+            echo "offline worker did not exit before the smoke deadline"; exit 1
+          fi
+          docker compose logs --no-color --no-log-prefix worker > "$CI_DIR/worker.log"
+          cat "$CI_DIR/worker.log"
+          docker inspect "$ctr" > "$CI_DIR/inspect.json"
+          python3 - "$CI_DIR/inspect.json" "$COMPOSE_PROJECT_NAME" "$MODELS_DIR" "$GITHUB_WORKSPACE" <<'PY'
+          import json, sys
+          (c,), project, models, workspace = json.load(open(sys.argv[1])), *sys.argv[2:5]
+          host = c["HostConfig"]
+          print("NetworkMode:", host["NetworkMode"])
+          print("Networks:", sorted((c["NetworkSettings"].get("Networks") or {}).keys()))
+          print("PortBindings:", host["PortBindings"])
+          print("User:", c["Config"]["User"])
+          for m in c["Mounts"]:
+              print("Mount:", m["Type"], m["Destination"], "RW" if m["RW"] else "RO")
+          assert host["NetworkMode"] == "none", host["NetworkMode"]
+          assert set((c["NetworkSettings"].get("Networks") or {}).keys()) <= {"none"}, c["NetworkSettings"]["Networks"]
+          assert not host["PortBindings"], host["PortBindings"]
+          assert host["PublishAllPorts"] is False, "EXPOSE must not be published"
+          assert c["Config"]["User"] == "agentch", c["Config"]["User"]
+          assert "no-new-privileges:true" in (host["SecurityOpt"] or [])
+          binds = {m["Destination"]: (m["Source"], m["RW"]) for m in c["Mounts"] if m["Type"] == "bind"}
+          assert binds == {
+              "/models/diarization/segmentation.onnx": (f"{models}/segmentation.onnx", False),
+              "/models/diarization/embedding.onnx": (f"{models}/embedding.onnx", False),
+              "/smoke/diarization_model_smoke.py": (f"{workspace}/scripts/diarization_model_smoke.py", False),
+          }, binds
+          data = [m for m in c["Mounts"] if m["Destination"] == "/data"]
+          assert len(data) == 1 and data[0]["Type"] == "volume" and data[0]["Name"] == f"{project}_agentch-data", data
+          env = dict(e.split("=", 1) for e in c["Config"]["Env"])
+          assert env.get("OPENAI_API_KEY", "") == "" and "OPENAI_API_KEY_FILE" not in env
+          assert env["AGENTCH_TRANSCRIPTION_PROVIDER"] == "fake"
+          print("inspect OK: network none, no ports, non-root, read-only model/script binds, project volume")
+          PY
+          [ "$rc" = 0 ] || { echo "smoke container exited $rc"; exit 1; }
+          summary=$(grep '^{' "$CI_DIR/worker.log" | tail -n 1)
+          python3 - "$summary" <<'PY'
+          import json, sys
+          s = json.loads(sys.argv[1])
+          assert s["result"] == "pass", s
+          assert s["network_interfaces"] == ["lo"], s["network_interfaces"]
+          assert s["uid"] == 10001, s["uid"]
+          assert s["job"]["diarization_status"] == "completed" and s["job"]["native_calls"] == 1, s["job"]
+          assert s["silence"]["assignment"] == [None], s["silence"]
+          print("smoke summary:", json.dumps(s, indent=2, sort_keys=True))
+          PY
+
+      - name: Show state on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color --tail 200 worker || true
+
+      - name: Remove only this run's project and model files
+        if: always()
+        run: |
+          if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
+            docker compose down --volumes --remove-orphans --rmi local --timeout 20 || true
+          fi
+          rm -rf "${CI_DIR:-/nonexistent}" "${MODELS_DIR:-/nonexistent}" "${RUNNER_TEMP}/diar-download"
