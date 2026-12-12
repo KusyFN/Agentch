@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 from fastapi import FastAPI
 
 from agentch import __version__
+from agentch.auday_sync import SyncWaiter
 from agentch.api import admin, ingest, read
 from agentch.api.upload_limit import UploadSizeLimitMiddleware
 from agentch.config import Settings
@@ -22,6 +26,12 @@ def create_app(settings: Settings, *, clock: Clock = utc_now) -> FastAPI:
     app.state.settings = settings
     app.state.store = store
     app.state.clock = clock
+    # Bounded synchronous Auday waits; sleep/monotonic are replaceable by tests only.
+    app.state.auday_sync = SyncWaiter(
+        slots=threading.BoundedSemaphore(settings.auday_sync_max_concurrent),
+        sleep=time.sleep,
+        monotonic=time.monotonic,
+    )
     app.add_middleware(UploadSizeLimitMiddleware)
     app.include_router(ingest.router)
     app.include_router(read.router)

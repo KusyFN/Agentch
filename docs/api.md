@@ -45,6 +45,8 @@ Transcription is asynchronous. The response is intentionally **not** a transcrip
 | 422 Unprocessable Entity | `recording_already_expired` | The trusted `recorded_at` is older than the retention window. |
 | 422 Unprocessable Entity | `empty_upload`, `invalid_source`, `invalid_idempotency_key`, `unsupported_response_format` | The input is invalid. |
 
+**Opt-in synchronous Auday mode.** When the operator sets `AGENTCH_AUDAY_SYNC_ENABLED=true`, a request with `response_format=verbose_json` on this same route (same `ingest` token and pre-parse guard) waits for the worker and answers `200` with `{"text", "segments":[{"start","end","text"}]}` in seconds relative to the uploaded file, or an explicit 4xx/5xx — never a generic 202. Bounds, errors, token isolation and the not-yet-implemented native async contract are in [auday-sync.md](auday-sync.md). Disabled by default; `json`/`text` behave as above in every mode.
+
 ## Agent API (read)
 
 Every response that contains transcript or task text includes `content_notice`. That text is **untrusted quoted data**.
