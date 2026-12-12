@@ -5,7 +5,8 @@ named by the database and that it did not change while open, but it cannot tell 
 same-sized canonical WAV that was installed before the first open. A later enrollment step can close that gap if the
 worker records, right after writing each chunk, what the chunk's PCM bytes were. This module provides the
 primitives for that. The opt-in worker capture and the database registry live in
-:mod:`agentch.chunk_block_commitments`; nothing reads the stored commitments yet, and nothing exposes them.
+:mod:`agentch.chunk_block_commitments`. Only the library-only voice reference probe reads the stored commitments,
+and nothing exposes them.
 
 * :func:`commit_wav_blocks` reads a finished chunk once, through a descriptor the caller holds, and returns
   :class:`BlockCommitments`: one SHA-256 digest per fixed-size block of 1 to 4 seconds of PCM.

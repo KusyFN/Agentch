@@ -4,6 +4,10 @@ All audio is synthesized tones written by the test worker, and the embedding bac
 fixed-size list. No real recording, person, model, key, network or native library is used. The probe returns only
 a status: these tests check that it reads exactly the granted span of the exact registered chunk, refuses every
 other source, and discards its result when the source or the authorization changes while the backend runs.
+
+The chunks are written by the real streaming worker with the WAV block commitment capture enabled, so every
+successful probe goes from the writer's own commitments through the grant to the verified span. Chunks written by
+the in-memory path or with the capture off are refused as unattested; nothing is attested after the fact.
 """
 
 from __future__ import annotations
@@ -20,9 +24,12 @@ from typing import Any
 
 import numpy as np
 import pytest
-from conftest import Harness, synth_samples
+from conftest import Harness, WaveDecoder, synth_samples, texts_script, wav_bytes
+from test_speakers_and_tasks import SequenceDiarizer
+from test_streaming_worker import WaveBlockSource
 from test_voice_reference_intents import (
     LONG_PARTS,
+    TEXTS,
     _admin,
     _body,
     _create_person,
@@ -37,7 +44,10 @@ from test_voice_reference_intents import (
 
 from agentch import voice_reference_probe as probe
 from agentch.db import connect
+from agentch.providers import FakeTranscriptionProvider
+from agentch.storage import AudioStore
 from agentch.timeutil import from_ms
+from agentch.worker import Worker
 from agentch.voice_embedding import VoiceEmbeddingError, embed_wav_span
 from agentch.voice_match_preview import ExtractorSpec, SpanQuality
 from agentch.wav_span import WavSpanError, read_wav_span_from_descriptor
@@ -77,12 +87,13 @@ class Granted:
         return dataclasses.replace(self.harness.settings, voice_reference_intents_enabled=True)
 
     def chunk(self, label: str) -> dict[str, Any]:
-        rows = _rows(self.harness, """SELECT c.chunk_index, c.start_ms, c.end_ms, f.id, f.relative_path, f.byte_size
+        rows = _rows(self.harness, """SELECT c.id, c.chunk_index, c.start_ms, c.end_ms, f.id, f.relative_path,
+                                             f.byte_size
                                       FROM voice_reference_intents AS i JOIN chunks AS c ON c.id = i.chunk_id
                                       JOIN audio_files AS f ON f.id = c.audio_file_id WHERE i.intent_id = ?""",
                      self.intents[label])
-        index, start_ms, end_ms, file_id, relative_path, byte_size = rows[0]
-        return {"index": index, "start_ms": start_ms, "end_ms": end_ms, "file_id": file_id,
+        chunk_id, index, start_ms, end_ms, file_id, relative_path, byte_size = rows[0]
+        return {"chunk_id": chunk_id, "index": index, "start_ms": start_ms, "end_ms": end_ms, "file_id": file_id,
                 "relative_path": relative_path, "byte_size": byte_size,
                 "path": self.harness.settings.audio_dir / relative_path}
 
@@ -92,17 +103,54 @@ class Granted:
         return start_cs * 10, end_cs * 10
 
 
-@pytest.fixture
-def granted(harness: Harness) -> Granted:
-    """Recording 1: slot A linked to Person Alpha and slot B to Person Beta, one 4 s intent each (A lies in chunk 0,
-    B in a later chunk). Recording 2 is processed but has no intent."""
-    _enable(harness)
-    rid, other = _process(harness, [SEED, SEED + 1])
+def _process_streamed(harness: Harness, seeds: list[int], *, capture: bool) -> list[str]:
+    """Uploads and processes recordings with the real streaming worker; ``capture`` turns on its commitments."""
+    texts: dict[str, list[str]] = {}
+    worker = Worker(
+        settings=dataclasses.replace(harness.settings, wav_block_commitments_enabled=capture),
+        store=AudioStore(harness.settings.audio_dir),
+        decoder=WaveDecoder(),  # read only by the diarization step; chunks come from the two streaming passes
+        provider=FakeTranscriptionProvider(script=texts_script(texts)),
+        diarizer=SequenceDiarizer(["c1", "c2"]),
+        clock=harness.clock,
+        random_fraction=lambda: 1.0,
+        block_source=WaveBlockSource(),
+    )
+    harness.workers.append(worker)
+    ids = []
+    for seed in seeds:
+        recording_id = harness.upload_ok(wav_bytes(synth_samples(LONG_PARTS, seed)),
+                                         recorded_at="2026-11-30T10:00:00+09:00")
+        texts[recording_id] = list(TEXTS)
+        ids.append(recording_id)
+    harness.drain(worker)
+    return ids
+
+
+def _grant_both(harness: Harness, rid: str) -> dict[str, str]:
     ids = {}
     for label, name in (("A", "Person Alpha"), ("B", "Person Beta")):
         person = _create_person(harness, name)
         _link(harness, rid, label, person["person_id"])
         ids[label] = _grant(harness, _body(harness, rid, label, person))["intent_id"]
+    return ids
+
+
+def _commitment_count(harness: Harness) -> int:
+    return _rows(harness, "SELECT COUNT(*) FROM chunk_block_commitments")[0][0]
+
+
+@pytest.fixture
+def granted(harness: Harness) -> Granted:
+    """Recording 1: slot A linked to Person Alpha and slot B to Person Beta, one 4 s intent each (A lies in chunk 0,
+    B in a later chunk). Recording 2 is processed but has no intent. Every chunk carries writer commitments."""
+    _enable(harness)
+    rid, other = _process_streamed(harness, [SEED, SEED + 1], capture=True)
+    ids = _grant_both(harness, rid)
+    attested = _rows(harness, """SELECT COUNT(*) FROM chunks AS c JOIN chunk_block_commitments AS b ON b.chunk_id = c.id
+                                 WHERE c.recording_id = ?""", rid)[0][0]
+    total = _rows(harness, "SELECT COUNT(*) FROM chunks WHERE recording_id = ?", rid)[0][0]
+    assert attested == total >= 2, "the streaming worker must have attested every chunk it wrote"
     return Granted(harness, rid, other, ids)
 
 
@@ -123,7 +171,7 @@ def _run(granted: Granted, conn: sqlite3.Connection, label: str, backend: Any, *
 
 def _state(harness: Harness) -> dict[str, list[tuple]]:
     tables = ("voice_reference_intents", "transcript_mutations", "audio_files", "chunks", "recordings", "segments",
-              "jobs", "people", "recording_speaker_people")
+              "jobs", "people", "recording_speaker_people", "chunk_block_commitments")
     return {t: _rows(harness, f"SELECT * FROM {t} ORDER BY rowid") for t in tables}
 
 
@@ -172,10 +220,7 @@ def test_lease_generation_layout_is_accepted_and_other_generations_are_refused(
     assert lease >= 1
     name = f"{chunk['index']:04d}.wav"
     generation_dir = harness.settings.audio_dir / "chunks" / rid / f"generation-{lease}"
-    generation_dir.mkdir(mode=0o700)
-    os.replace(chunk["path"], generation_dir / name)
-    _execute(harness, "UPDATE audio_files SET relative_path = ? WHERE id = ?",
-             f"chunks/{rid}/generation-{lease}/{name}", chunk["file_id"])
+    assert chunk["relative_path"] == f"chunks/{rid}/generation-{lease}/{name}"  # written there by the worker
     assert _run(granted, conn, "B", FakeBackend()).succeeded
 
     (generation_dir.parent / f"generation-{lease + 1}").mkdir(mode=0o700)
@@ -186,6 +231,158 @@ def test_lease_generation_layout_is_accepted_and_other_generations_are_refused(
         backend = FakeBackend()
         assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "source_not_canonical"), relative
         assert backend.seen == []
+
+
+def test_attested_chunk_moved_to_another_canonical_layout_is_refused(
+    granted: Granted, conn: sqlite3.Connection,
+) -> None:
+    # The same bytes under an older generation or the in-memory layout pass the path check, but the commitments
+    # name the generation path the worker wrote, so they no longer describe the row: refused before any read.
+    harness, rid = granted.harness, granted.recording_id
+    chunk = granted.chunk("B")
+    name = f"{chunk['index']:04d}.wav"
+    older = harness.settings.audio_dir / "chunks" / rid / "generation-0"
+    older.mkdir(mode=0o700)
+    shutil.copy(chunk["path"], older / name)
+    shutil.copy(chunk["path"], harness.settings.audio_dir / "chunks" / rid / name)
+    for relative in (f"chunks/{rid}/generation-0/{name}", f"chunks/{rid}/{name}"):
+        _execute(harness, "UPDATE audio_files SET relative_path = ? WHERE id = ?", relative, chunk["file_id"])
+        backend = FakeBackend()
+        assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "commitments_invalid"), relative
+        assert backend.seen == []
+
+
+# --- writer attestation ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("writer", ["in_memory", "streaming_capture_off"])
+def test_chunks_without_writer_commitments_are_unattested_and_never_backfilled(
+    harness: Harness, conn: sqlite3.Connection, writer: str,
+) -> None:
+    _enable(harness)
+    if writer == "in_memory":
+        (rid,) = _process(harness, [SEED])
+    else:
+        (rid,) = _process_streamed(harness, [SEED], capture=False)
+    ids = _grant_both(harness, rid)
+    assert _commitment_count(harness) == 0
+    settings = dataclasses.replace(harness.settings, voice_reference_intents_enabled=True)
+    for intent_id in ids.values():
+        backend = FakeBackend()
+        result = probe.probe_reference_extraction(conn, settings, intent_id, backend, clock=harness.clock)
+        assert result == probe.ProbeResult(False, "source_unattested")
+        assert backend.seen == []
+    assert _commitment_count(harness) == 0  # the probe never computes or stores commitments itself
+
+
+def test_same_size_canonical_substitute_installed_before_opening_is_refused(
+    granted: Granted, conn: sqlite3.Connection,
+) -> None:
+    chunk = granted.chunk("B")
+    path: Path = chunk["path"]
+    samples = (chunk["end_ms"] - chunk["start_ms"]) * 16
+    substitute = synth_samples(LONG_PARTS, SEED + 99)[chunk["start_ms"] * 16:chunk["start_ms"] * 16 + samples]
+    replacement = path.with_name("substitute.tmp")
+    replacement.write_bytes(wav_bytes(substitute))
+    assert replacement.stat().st_size == chunk["byte_size"]  # canonical header, same length, one link
+    os.replace(replacement, path)
+
+    backend = FakeBackend()
+    assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "source_content_mismatch")
+    assert backend.seen == []  # no unverified sample ever reaches the extractor
+
+
+def test_missing_commitments_row_is_unattested(granted: Granted, conn: sqlite3.Connection) -> None:
+    _execute(granted.harness, "DELETE FROM chunk_block_commitments WHERE chunk_id = ?", granted.chunk("B")["chunk_id"])
+    backend = FakeBackend()
+    assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "source_unattested")
+    assert backend.seen == []
+    assert _run(granted, conn, "A", FakeBackend()).succeeded  # other chunks keep their own commitments
+
+
+def _tamper_commitments(granted: Granted, chunk_id: int, **columns: object) -> None:
+    """Test-only: rewrites a stored row as an attacker with database write access could (drops the update guard)."""
+    _execute(granted.harness, "DROP TRIGGER IF EXISTS chunk_block_commitments_no_update")
+    assignments = ", ".join(f"{name} = ?" for name in columns)
+    _execute(granted.harness, f"UPDATE chunk_block_commitments SET {assignments} WHERE chunk_id = ?",
+             *columns.values(), chunk_id)
+
+
+@pytest.mark.parametrize("wrong", ["flipped_digests", "malformed_blob", "other_generation", "other_chunk_blob"])
+def test_wrong_commitments_are_refused_without_extraction(
+    granted: Granted, conn: sqlite3.Connection, wrong: str,
+) -> None:
+    chunk = granted.chunk("B")
+    (blob, lease) = _rows(granted.harness, "SELECT commitments, lease_generation FROM chunk_block_commitments "
+                                           "WHERE chunk_id = ?", chunk["chunk_id"])[0]
+    if wrong == "flipped_digests":  # still a valid encoding of the right geometry, but every digest is wrong
+        changed = bytearray(blob)
+        for offset in range(26, len(changed), 32):
+            changed[offset] ^= 0x01
+        _tamper_commitments(granted, chunk["chunk_id"], commitments=bytes(changed))
+        expected = "source_content_mismatch"
+    elif wrong == "malformed_blob":
+        _tamper_commitments(granted, chunk["chunk_id"], commitments=b"XXXX" + bytes(blob[4:]))
+        expected = "commitments_invalid"
+    elif wrong == "other_generation":  # a row claiming another claim's generation and path
+        rid = granted.recording_id
+        _tamper_commitments(granted, chunk["chunk_id"], lease_generation=lease + 1,
+                            relative_path=f"chunks/{rid}/generation-{lease + 1}/{chunk['index']:04d}.wav")
+        expected = "commitments_invalid"
+    else:  # chunk A's genuine digests under B's header and geometry: made for another context and other bytes
+        a_blob = _rows(granted.harness, "SELECT commitments FROM chunk_block_commitments WHERE chunk_id = ?",
+                       granted.chunk("A")["chunk_id"])[0][0]
+        a_digests = [a_blob[i:i + 32] for i in range(26, len(a_blob), 32)]
+        b_count = (len(blob) - 26) // 32
+        borrowed = b"".join(a_digests[i % len(a_digests)] for i in range(b_count))
+        _tamper_commitments(granted, chunk["chunk_id"], commitments=bytes(blob[:26]) + borrowed)
+        expected = "source_content_mismatch"
+    backend = FakeBackend()
+    assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, expected)
+    assert backend.seen == []
+
+
+def test_commitments_removed_while_computing_discard_the_result(granted: Granted, conn: sqlite3.Connection) -> None:
+    chunk_id = granted.chunk("B")["chunk_id"]
+    backend = FakeBackend(during=lambda: _execute(granted.harness,
+                                                  "DELETE FROM chunk_block_commitments WHERE chunk_id = ?", chunk_id))
+    assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "authorization_changed")
+    assert len(backend.seen) == 1
+
+
+def test_end_boundary_block_is_verified_and_later_blocks_are_not_read(
+    granted: Granted, conn: sqlite3.Connection,
+) -> None:
+    chunk = granted.chunk("B")
+    path: Path = chunk["path"]
+    pristine = path.read_bytes()
+    total = (chunk["end_ms"] - chunk["start_ms"]) * 16
+    (block,) = _rows(granted.harness, "SELECT block_samples FROM chunk_block_commitments WHERE chunk_id = ?",
+                     chunk["chunk_id"])[0]
+    start_ms, end_ms = granted.span_ms("B")
+    span_end = (end_ms - chunk["start_ms"]) * 16  # exclusive, on the chunk's own timeline
+    last_block_end = min(-(-span_end // block) * block, total)
+
+    def flip(sample: int) -> None:
+        changed = bytearray(pristine)
+        changed[44 + 2 * sample] ^= 0x01
+        with open(path, "r+b") as handle:  # same file, same size: only the commitments can notice
+            handle.write(bytes(changed))
+
+    # The span's last sample and the last sample of the block holding it are both checked.
+    for sample in sorted({span_end - 1, last_block_end - 1}):
+        flip(sample)
+        backend = FakeBackend()
+        assert _run(granted, conn, "B", backend) == probe.ProbeResult(False, "source_content_mismatch"), sample
+        assert backend.seen == []
+    # The first sample after the last overlapped block is neither read nor checked, and never reaches the backend.
+    if last_block_end < total:
+        flip(last_block_end)
+        backend = FakeBackend()
+        assert _run(granted, conn, "B", backend).succeeded
+        original = synth_samples(LONG_PARTS, SEED)
+        expected = original[start_ms * 16:end_ms * 16].astype(np.float32) / np.float32(32768.0)
+        assert len(backend.seen) == 1 and np.array_equal(backend.seen[0], expected)
 
 
 def test_canonical_chunk_paths_are_exactly_the_worker_layouts() -> None:
@@ -325,6 +522,22 @@ def test_backend_failure_is_a_status_without_details(granted: Granted, conn: sql
 
 
 # --- changes while the backend runs ------------------------------------------------------------------------------
+
+
+def test_disk_reads_and_extractor_run_outside_the_database_snapshot(
+    granted: Granted, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_span = probe.read_committed_span
+
+    def checked_read(*args, **kwargs):
+        assert not conn.in_transaction
+        return read_span(*args, **kwargs)
+
+    def checked_backend() -> None:
+        assert not conn.in_transaction
+
+    monkeypatch.setattr(probe, "read_committed_span", checked_read)
+    assert _run(granted, conn, "B", FakeBackend(during=checked_backend)) == probe.ProbeResult(True, "succeeded")
 
 
 def test_revoke_while_computing_discards_the_result(granted: Granted, conn: sqlite3.Connection) -> None:

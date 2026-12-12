@@ -14,8 +14,8 @@ variable yet.
 
 What this does **not** do:
 
-- Nothing reads the stored commitments yet. The probe still uses the plain reader, and no API route, CLI command
-  or MCP tool returns, accepts or mentions them.
+- Only the library-only [voice reference probe](voice-reference-probe.md) reads the stored commitments, and only
+  tests call it. No API route, CLI command or MCP tool returns, accepts or mentions them.
 - No digest is logged, returned by an endpoint or used as an identity of a recording, chunk, person or voice.
 - It does not prove where audio came from. See [What a match proves](#what-a-match-proves).
 
@@ -252,10 +252,13 @@ retention and media sanitization themselves (see [retention operations](retentio
 
 Each step is a separate change with its own review.
 
-1. Switch the probe to `load_chunk_commitments` and `read_committed_span`, in the same read snapshot that binds
-   the intent to the chunk. A chunk without commitments, including every existing recording, is refused rather
-   than trusted.
-2. Only after that integration has been reviewed for isolation, read the setting from the environment.
+1. Done: the probe uses `load_chunk_commitments` and `read_committed_span`, in the same read snapshot that binds
+   the intent to the chunk. A chunk without commitments, including every existing recording, is refused as
+   `source_unattested` rather than trusted (see [voice-reference-probe.md](voice-reference-probe.md)).
+2. Only after that integration has been reviewed for isolation, read the setting from the environment. Until then
+   the capture stays off in every deployment.
+3. Persisting a reference vector and calibrating the extractor are separate requirements, listed in
+   [voice-reference-probe.md](voice-reference-probe.md#rollout-and-remaining-requirements).
 
 ## Tests
 

@@ -21,22 +21,38 @@ Order of steps (each failure ends the probe with its code):
 3. The stored ``byte_size`` must equal the documented chunk size: ``WAV_HEADER_BYTES + 2 * samples``, where the
    chunk holds samples ``[start_ms * 16, end_ms * 16)`` of the original timeline (``write_wav_slice`` and
    ``write_planned_chunks`` both floor ``ms * rate // 1000``, which is exact at 16 kHz).
-4. Outside the snapshot, the file is opened by walking from the audio root one component at a time with
+4. Still in the same snapshot and at the same clock reading,
+   :func:`agentch.chunk_block_commitments.load_chunk_commitments` reads the block commitments the streaming worker
+   stored when it wrote the chunk. No live commitments is ``source_unattested``: every in-memory chunk, every chunk
+   written before schema 19 or with the capture off or failed, and every expired, deleted, purged or erased chunk.
+   Commitments that do not decode, no longer match the live rows, or do not name exactly the grant's chunk, file,
+   recording, chunk index, offsets, path and a generation no later than the job's are ``commitments_invalid``.
+   The probe never computes commitments itself, so nothing written earlier is attested after the fact.
+5. Outside the snapshot, the file is opened by walking from the audio root one component at a time with
    directory descriptors and ``O_NOFOLLOW`` (no ``Path.resolve`` followed by a reopen, so a symlinked component
    cannot redirect the read). The opened descriptor must be a regular file with one link whose size equals the stored size.
-   The span is read through that same descriptor, and the WAV header must declare exactly the chunk's sample
-   count. The span offset inside the chunk is ``intent start_ms - chunk start_ms``, an exact integer; nothing is
-   clamped and the whole recording is never decoded.
-5. The backend runs with no database transaction open.
-6. Afterwards the same descriptor and a fresh walk of the path must show the same file (device, inode, size,
+   The span is read through that same descriptor with :func:`agentch.wav_block_commitments.read_committed_span`:
+   the header must be the canonical header for the chunk's sample count, each block that overlaps the span is
+   read once and compared with its commitment, and the samples handed on are cut from those same checked bytes.
+   A same-size canonical WAV installed in place of the chunk before the open is ``source_content_mismatch``. There
+   is no second read, no reopen and no fallback to unverified bytes. The span offset inside the chunk is
+   ``intent start_ms - chunk start_ms``, an exact integer; nothing is clamped and the whole recording is never
+   decoded.
+6. The backend runs with no database transaction open and receives only those verified samples.
+7. Afterwards the same descriptor and a fresh walk of the path must show the same file (device, inode, size,
    mtime, ctime, mode, link count); a replaced, removed or modified file is ``source_changed``. Then, with a new
-   reading of the clock, step 2 runs again in a new snapshot and must produce exactly the same binding;
-   a revoke, an automatic end, the audio deadline passing, or any change of the intent, chunk or file row is
-   ``authorization_changed``. In every such case the computed vector is discarded.
+   reading of the clock, steps 2 to 4 run again in a new snapshot and must produce exactly the same binding,
+   commitments included; a revoke, an automatic end, the audio deadline passing, any change of the intent, chunk
+   or file row, or commitments removed by deletion, purge or erasure is ``authorization_changed``. In every such
+   case the computed vector is discarded.
+
+Refusal codes are fixed strings. Neither the result nor any exception message carries a digest, the commitment
+context, a path, an id or audio values.
 
 Limitations: the probe asserts ``SpanQuality(speech_ms=span length, overlap=False, noisy=False)`` from the grant
 itself (the admin confirmed a single speaker for the whole span, and the preflight excluded overlapping segments).
-No noise detector exists; the extractor's silence guard still applies.
+No noise detector exists; the extractor's silence guard still applies. Commitments prove only that the overlapped
+blocks equal the bytes the streaming worker wrote; blocks outside the span are not read.
 """
 
 from __future__ import annotations
@@ -45,11 +61,12 @@ import os
 import re
 import sqlite3
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from agentch import voice_reference_intents as intents
 from agentch.audio import ms_to_sample
+from agentch.chunk_block_commitments import StoredChunkCommitments, load_chunk_commitments
 from agentch.config import Settings
 from agentch.db import read_snapshot
 from agentch.storage import AudioStore
@@ -57,7 +74,8 @@ from agentch.streaming_chunks import BYTES_PER_SAMPLE, WAV_HEADER_BYTES
 from agentch.timeutil import Clock, to_ms
 from agentch.voice_embedding import EmbeddingBackend, VoiceEmbeddingError, embed_wav_span, require_backend_spec
 from agentch.voice_match_preview import SpanQuality
-from agentch.wav_span import SAMPLE_RATE, WavSpanError, read_wav_span_from_descriptor
+from agentch.wav_block_commitments import BlockCommitmentError, read_committed_span
+from agentch.wav_span import SAMPLE_RATE, WavSpan
 
 SUCCEEDED = "succeeded"
 # Fixed, non-identifying outcome codes, in the order the steps above can produce them.
@@ -68,8 +86,11 @@ FAILURE_CODES = (
     "intent_not_usable",       # ended, expired, no longer eligible, or its bound facts changed
     "source_not_canonical",    # the chunk or file row is not the exact retained chunk of this intent
     "source_size_mismatch",    # stored or on-disk size differs from the documented chunk size
+    "source_unattested",       # no live writer-issued block commitments for this chunk (never backfilled)
+    "commitments_invalid",     # stored commitments are malformed or do not name exactly the grant's source
     "source_unavailable",      # missing, linked, not a regular file, or unreadable
     "source_layout_mismatch",  # the WAV is not the canonical layout or not the chunk's sample count
+    "source_content_mismatch",  # an overlapped block differs from its commitment (e.g. a same-size substitute)
     "extraction_refused",      # silence, a backend failure or an invalid vector
     "source_changed",          # the file was replaced, removed or modified during the probe
     "authorization_changed",   # the intent or its source rows changed, ended or expired during the probe
@@ -101,13 +122,16 @@ class _Refused(Exception):
 class _Binding:
     """Everything the probe read in one snapshot; compared whole before and after the extraction."""
 
-    intent: tuple[tuple[str, Any], ...]
-    source: tuple[tuple[str, Any], ...]
-    path_parts: tuple[str, ...]
+    intent: tuple[tuple[str, Any], ...] = field(repr=False)
+    source: tuple[tuple[str, Any], ...] = field(repr=False)
+    path_parts: tuple[str, ...] = field(repr=False)
     byte_size: int
     chunk_samples: int
     local_start_ms: int  # span offsets on the chunk file's own timeline
     local_end_ms: int
+    # Compared whole (digests included) before and after the extraction; kept out of repr so that no digest,
+    # context or path can reach a log through this object.
+    commitments: StoredChunkCommitments = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -165,12 +189,7 @@ def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend
             raise _Refused("source_unavailable")
         if opened.size != binding.byte_size:
             raise _Refused("source_size_mismatch")
-        try:
-            pcm = read_wav_span_from_descriptor(fd, binding.local_start_ms, binding.local_end_ms)
-        except WavSpanError:
-            raise _Refused("source_layout_mismatch") from None
-        if pcm.source_samples != binding.chunk_samples:
-            raise _Refused("source_layout_mismatch")
+        pcm = _read_verified_span(fd, binding)
 
         span_ms = binding.local_end_ms - binding.local_start_ms
         quality = SpanQuality(speech_ms=span_ms, overlap=False, noisy=False)  # see "Limitations" above
@@ -193,6 +212,30 @@ def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend
         raise _Refused("authorization_changed") from None
     if after != binding:
         raise _Refused("authorization_changed")
+
+
+# read_committed_span error code -> probe code. Any other code (an invalid span request, a file of another length
+# or a non-canonical header) is a layout refusal.
+_READ_REFUSALS = {
+    "content_mismatch": "source_content_mismatch",
+    "source_unavailable": "source_unavailable",
+    "malformed_commitments": "commitments_invalid",
+}
+
+
+def _read_verified_span(fd: int, binding: _Binding) -> WavSpan:
+    """The span's samples, cut from blocks of this same descriptor that matched the writer's commitments."""
+    stored = binding.commitments
+    try:
+        pcm = read_committed_span(
+            fd, stored.commitments, expected_samples=stored.expected_samples, context=stored.context_bytes,
+            start_ms=binding.local_start_ms, end_ms=binding.local_end_ms,
+        )
+    except BlockCommitmentError as exc:
+        raise _Refused(_READ_REFUSALS.get(exc.code, "source_layout_mismatch")) from None
+    if pcm.source_samples != binding.chunk_samples:
+        raise _Refused("source_layout_mismatch")
+    return pcm
 
 
 # --- database binding ------------------------------------------------------------------------------------------
@@ -238,6 +281,7 @@ def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _
     chunk_samples = ms_to_sample(source["end_ms"], SAMPLE_RATE) - ms_to_sample(source["start_ms"], SAMPLE_RATE)
     if source["byte_size"] != WAV_HEADER_BYTES + BYTES_PER_SAMPLE * chunk_samples:
         raise _Refused("source_size_mismatch")
+    commitments = _load_attestation(conn, source, recording_id, chunk_samples, now_ms=now_ms)
     return _Binding(
         intent=tuple(sorted(dict(row).items())),
         source=tuple(sorted(dict(source).items())),
@@ -246,7 +290,34 @@ def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _
         chunk_samples=chunk_samples,
         local_start_ms=span_start_ms - source["start_ms"],
         local_end_ms=span_end_ms - source["start_ms"],
+        commitments=commitments,
     )
+
+
+def _load_attestation(
+    conn: sqlite3.Connection, source: sqlite3.Row, recording_id: str, chunk_samples: int, *, now_ms: int,
+) -> StoredChunkCommitments:
+    """The writer-issued commitments of exactly the grant's source. Run in the snapshot that checked the intent."""
+    try:
+        stored = load_chunk_commitments(conn, source["chunk_id"], now_ms=now_ms)
+    except BlockCommitmentError:
+        raise _Refused("commitments_invalid") from None
+    if stored is None:
+        raise _Refused("source_unattested")
+    context = stored.context
+    names_grant_source = (
+        stored.chunk_id == source["chunk_id"]
+        and stored.audio_file_id == source["file_id"]
+        and context.recording_id == recording_id
+        and context.chunk_index == source["chunk_index"]
+        and (context.start_ms, context.end_ms) == (source["start_ms"], source["end_ms"])
+        and context.relative_path == source["relative_path"]
+        and context.lease_generation <= source["lease_generation"]
+        and stored.expected_samples == chunk_samples
+    )
+    if not names_grant_source:
+        raise _Refused("commitments_invalid")
+    return stored
 
 
 _RECORDING_ID = re.compile(r"rec_[0-9a-f]{32}")
