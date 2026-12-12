@@ -69,6 +69,8 @@ An admin can requeue a failed job with `POST /v1/admin/jobs/{id}/retry` while it
 | `streaming_analysis_checkpoints` | Schema 11. At most one small row per unfinished streaming job: the verified pass-1 result (sample count, CRC-32, VAD threshold and regions) plus the original, decoder and analysis identity it belongs to. Lets a retry or restart during pass 2 skip pass 1; removed on chunk registration, job failure, purge, expiry shortening, original deletion and erasure. See [Operations](operations.md#pass-1-checkpoint-what-can-be-resumed). |
 | `segments` | Transcript text, NFKC/casefolded search text, original offsets and an immutable `speaker_label`, which is NULL when the speaker is unknown. |
 | `recording_speakers` | Per-recording labels with an optional admin-assigned display name. |
+| `people` | Schema 17. Admin-registered confirmed people: an opaque `person_id`, one unique display name, and optional private attributes that only the admin scope can read. See [Confirmed people](confirmed-people.md). |
+| `recording_speaker_people` | Schema 17. Explicit admin links from one recording slot (label + `speaker_id`) to one person. A link is never created automatically and is deleted with its slot or its person. |
 | `task_candidates` | Extracted tasks with source segment, owner label, due date, commitment level and review state. |
 | `usage_events` | One row per provider call: audio milliseconds, bytes, outcome and tokens. |
 | `api_tokens` | SHA-256 digests of tokens, each with exactly one scope. |

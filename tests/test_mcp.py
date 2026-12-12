@@ -32,6 +32,8 @@ def test_initialize_and_list_read_only_tools(harness: Harness) -> None:
     assert {tool["name"] for tool in tools} == {
         "search_transcripts", "list_recordings", "get_transcript", "list_task_candidates",
         "list_follow_ups", "get_segment_context", "get_segment_revision",
+        # Schema 17: separate tools, so the pinned search_transcripts schema below is unchanged.
+        "list_confirmed_people", "search_confirmed_person",
     }
     assert all(tool["annotations"]["readOnlyHint"] is True for tool in tools)
 
@@ -75,10 +77,11 @@ def test_tool_descriptions_carry_date_and_owner_guidance(harness: Harness) -> No
     assert "owner_relation 'self'" in tasks and "answer unknown, not no" in tasks
     assert "not identity" in tasks and "review.state is 'accepted'" in tasks
 
-    # Guidance only: schemas keep their existing shape.
+    # Keep the legacy search schema; confirmed-person queries use a separate tool.
     assert set(search["inputSchema"]["properties"]) == {
         "query", "from_date", "to_date", "speaker_label", "speaker_name", "limit", "offset", "text_source", "order",
     }
+    assert "person_id" in tools["search_confirmed_person"]["inputSchema"]["required"]
     assert "include_original" in tools["get_segment_context"]["inputSchema"]["properties"]
 
 

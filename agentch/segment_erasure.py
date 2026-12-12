@@ -290,6 +290,9 @@ def _erase(
            plan.chunk_speakers)
     delete("DELETE FROM segments WHERE id = ? AND recording_id = ?", (sid, rid), 1)
     for label in plan.speaker_labels:
+        # Schema 17: a removed slot's confirmed-person link goes with it (explicit; CASCADE is a backstop). The
+        # link count is not checked: any link change bumps the mutation counter, which the preview token covers.
+        conn.execute("DELETE FROM recording_speaker_people WHERE recording_id = ? AND label = ?", (rid, label))
         delete("DELETE FROM recording_speakers WHERE recording_id = ? AND label = ?", (rid, label), 1)
     conn.execute(
         """INSERT INTO segment_erasures (segment_id, recording_id, erasure_id, origin, chunk_index, start_ms, end_ms,

@@ -15,6 +15,7 @@ from agentch.timeutil import Clock
 
 RECORDING_ID_PATTERN = r"^rec_[0-9a-f]{32}$"
 SPEAKER_LABEL_PATTERN = r"^[A-Z]$"
+SPEAKER_ID_PATTERN = r"^spk_[0-9a-f]{32}$"
 
 
 def api_error(status_code: int, code: str, message: str, headers: dict[str, str] | None = None) -> HTTPException:

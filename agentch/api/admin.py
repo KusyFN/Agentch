@@ -15,11 +15,20 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from agentch import follow_up_ledger, queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
+from agentch import (
+    follow_up_ledger,
+    people,
+    queries,
+    recording_clock,
+    segment_erasure,
+    task_cancellation,
+    transcript_erasure,
+)
 from agentch import retranscription_preflight as retranscription_preflight_module
 from agentch import transcript_comparison
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
+    SPEAKER_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
     api_error,
     get_clock,
@@ -176,6 +185,172 @@ def _update_speaker_name(
         )
     if cursor.rowcount == 0:
         raise api_error(404, "speaker_not_found", "This recording has no speaker with that label.")
+
+
+class PersonCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str = Field(min_length=1, max_length=people.MAX_NAME_CHARS)
+    # Private admin attributes (e.g. {"team": "...", "note": "..."}); never shown to read scope or MCP.
+    attributes: dict[str, str] | None = Field(default=None, max_length=people.MAX_ATTRIBUTES)
+
+
+class PersonUpdate(BaseModel):
+    """Omitted fields keep their value; attributes null or {} clears them."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: StrictInt = Field(ge=1)
+    display_name: str | None = Field(default=None, min_length=1, max_length=people.MAX_NAME_CHARS)
+    attributes: dict[str, str] | None = Field(default=None, max_length=people.MAX_ATTRIBUTES)
+
+
+class SpeakerPersonLink(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    person_id: str = Field(pattern=people.PERSON_ID_PATTERN)
+    # Must repeat the slot's current speaker_id, so a link always names one exact slot of this recording.
+    speaker_id: str = Field(pattern=SPEAKER_ID_PATTERN)
+    # Required optimistic check: the person the slot is linked to now (null = not linked).
+    expected_person_id: str | None = Field(pattern=people.PERSON_ID_PATTERN)
+
+
+def _person_error(exc: people.PersonError) -> Exception:
+    return api_error(exc.status, exc.code, exc.message)
+
+
+@router.post("/people", status_code=201)
+def create_person(
+    body: PersonCreate,
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Registers one confirmed person (see agentch.people). 409 person_name_taken for a duplicate name."""
+    try:
+        with transaction(conn):
+            row = people.create(conn, display_name=body.display_name, attributes=body.attributes,
+                                now_ms=to_ms(clock()), token_id=principal.token_id)
+            return people.admin_view(conn, row)
+    except people.PersonError as exc:
+        raise _person_error(exc) from None
+
+
+@router.get("/people")
+def list_people_admin(
+    limit: int = Query(default=50, ge=1, le=people.MAX_PAGE),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    with read_snapshot(conn):
+        rows = people.list_people(conn, limit=limit + 1, offset=offset)
+        page = rows[:limit]
+        return {
+            "people": [people.admin_view(conn, row) for row in page],
+            "next_offset": offset + limit if len(rows) > limit else None,
+        }
+
+
+@router.get("/people/{person_id}")
+def get_person_admin(
+    person_id: str = Path(pattern=people.PERSON_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    with read_snapshot(conn):
+        try:
+            return people.admin_view(conn, people.require(conn, person_id))
+        except people.PersonError as exc:
+            raise _person_error(exc) from None
+
+
+@router.patch("/people/{person_id}")
+def update_person(
+    body: PersonUpdate,
+    person_id: str = Path(pattern=people.PERSON_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Renames and/or replaces private attributes. Links stay; read views show the new name at once."""
+    changes: dict[str, Any] = {}
+    if "display_name" in body.model_fields_set:
+        changes["display_name"] = body.display_name
+    if "attributes" in body.model_fields_set:
+        changes["attributes"] = body.attributes
+    try:
+        with transaction(conn):
+            row, outcome = people.update(conn, person_id, expected_revision=body.expected_revision,
+                                         now_ms=to_ms(clock()), **changes)
+            return {**people.admin_view(conn, row), "changed": outcome.changed}
+    except people.PersonError as exc:
+        raise _person_error(exc) from None
+
+
+@router.delete("/people/{person_id}")
+def delete_person(
+    person_id: str = Path(pattern=people.PERSON_ID_PATTERN),
+    expected_revision: int = Query(ge=1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Deletes the person, its attributes and all its slot links in one transaction. Slots stay unlinked."""
+    try:
+        with transaction(conn):
+            links_removed = people.delete(conn, person_id, expected_revision=expected_revision)
+    except people.PersonError as exc:
+        raise _person_error(exc) from None
+    return {"person_id": person_id, "deleted": True, "links_removed": links_removed}
+
+
+def _speaker_person_response(
+    conn: sqlite3.Connection, recording_id: str, label: str, changed: bool
+) -> dict[str, Any]:
+    link = people.current_link(conn, recording_id, label)
+    person = people.get(conn, link["person_id"]) if link is not None else None
+    return {
+        "recording_id": recording_id,
+        "speaker": _speaker_response(conn, recording_id, label),
+        "confirmed_person": people.read_view(person["person_id"], person["display_name"]) if person else None,
+        "linked_at": iso_from_ms(link["linked_at_ms"]) if link is not None else None,
+        "changed": changed,
+    }
+
+
+@router.put("/recordings/{recording_id}/speakers/{label}/person")
+def link_speaker_person(
+    body: SpeakerPersonLink,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    label: str = Path(pattern=SPEAKER_LABEL_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Explicitly confirms that this one slot is this person, or corrects the slot's link.
+
+    Labels, slot names, segments, task owners and every other recording are unchanged.
+    """
+    try:
+        with transaction(conn):
+            outcome = people.link(
+                conn, recording_id, label, speaker_id=body.speaker_id, person_id=body.person_id,
+                expected_person_id=body.expected_person_id, now_ms=to_ms(clock()), token_id=principal.token_id,
+            )
+            return _speaker_person_response(conn, recording_id, label, outcome.changed)
+    except people.PersonError as exc:
+        raise _person_error(exc) from None
+
+
+@router.delete("/recordings/{recording_id}/speakers/{label}/person")
+def unlink_speaker_person(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    label: str = Path(pattern=SPEAKER_LABEL_PATTERN),
+    speaker_id: str = Query(pattern=SPEAKER_ID_PATTERN),
+    expected_person_id: str = Query(pattern=people.PERSON_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Removes this slot's confirmation. Already unlinked: changed false."""
+    try:
+        with transaction(conn):
+            outcome = people.unlink(conn, recording_id, label, speaker_id=speaker_id,
+                                    expected_person_id=expected_person_id)
+            return _speaker_person_response(conn, recording_id, label, outcome.changed)
+    except people.PersonError as exc:
+        raise _person_error(exc) from None
 
 
 class SegmentSpeakerUpdate(BaseModel):

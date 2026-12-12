@@ -106,6 +106,9 @@ _FINGERPRINT_QUERIES = (
     ("chunk_speakers", """SELECT k.segment_id, k.chunk_id, k.ordinal FROM segment_chunk_speakers AS k
                           WHERE k.recording_id = ?1 OR k.segment_id IN
                               (SELECT id FROM segments WHERE recording_id = ?1) ORDER BY k.segment_id"""),
+    # Schema 17: confirmed-person links (ids only) of this recording's slots.
+    ("person_links", """SELECT label, speaker_id, person_id, linked_at_ms FROM recording_speaker_people
+                        WHERE recording_id = ? ORDER BY label"""),
 )
 
 
@@ -265,6 +268,9 @@ def confirm(
     # Rows of another recording that point at these segments were refused by build_plan, so a
     # remaining foreign key reference here fails the statement and rolls everything back.
     conn.execute("DELETE FROM segments WHERE recording_id = ?", (recording_id,))
+    # Schema 17: confirmed-person links of these slots go with the slots (explicit; CASCADE is a backstop).
+    # The people themselves are not transcript-derived and stay in the registry.
+    conn.execute("DELETE FROM recording_speaker_people WHERE recording_id = ?", (recording_id,))
     conn.execute("DELETE FROM recording_speakers WHERE recording_id = ?", (recording_id,))
     conn.execute(
         """INSERT INTO transcript_erasures (recording_id, erasure_id, erased_at_ms, segments_erased, revisions_erased,
