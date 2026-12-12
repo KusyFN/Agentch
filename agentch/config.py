@@ -35,6 +35,12 @@ JOB_LEASE_MARGIN_SECONDS = 120
 #   "dedicated": `agentch retention` purges; the worker skips its periodic purge but still refuses
 #                expired audio and keeps its lease fences. Standard Compose uses this mode.
 RETENTION_MODES = ("worker", "dedicated")
+# Opt-in synchronous Auday compatibility (response_format=verbose_json). Hard ceilings keep the
+# mode limited to short clips such as the app's Connect & Save probe; see docs/auday-sync.md.
+AUDAY_SYNC_MAX_UPLOAD_BYTES_CEILING = 8 * 1024 * 1024
+AUDAY_SYNC_MAX_AUDIO_SECONDS_CEILING = 120
+AUDAY_SYNC_WAIT_SECONDS_CEILING = 60.0
+AUDAY_SYNC_MAX_CONCURRENT_CEILING = 8
 
 
 class ConfigError(ValueError):
@@ -120,8 +126,16 @@ class Settings:
     # Chunk files are only written if this much disk space stays free afterwards.
     min_free_disk_bytes: int = 256 * 1024 * 1024
     vad: VadSettings = field(default_factory=VadSettings)
+    # Synchronous Auday mode. Disabled by default: verbose_json is then rejected (422) exactly as
+    # before and json/text keep the asynchronous 202 contract.
+    auday_sync_enabled: bool = False
+    auday_sync_max_upload_bytes: int = 1024 * 1024
+    auday_sync_max_audio_seconds: int = 30
+    auday_sync_wait_seconds: float = 25.0
+    auday_sync_max_concurrent: int = 2
 
     def __post_init__(self) -> None:
+        self._validate_auday_sync()
         if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
             raise ConfigError(
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
@@ -157,6 +171,26 @@ class Settings:
             ZoneInfo(self.timezone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ConfigError(f"AGENTCH_TIMEZONE is not a known IANA zone: {self.timezone!r}") from exc
+
+    def _validate_auday_sync(self) -> None:
+        if not isinstance(self.auday_sync_enabled, bool):
+            raise ConfigError("AGENTCH_AUDAY_SYNC_ENABLED must be a boolean")
+        if not 1 <= self.auday_sync_max_upload_bytes <= AUDAY_SYNC_MAX_UPLOAD_BYTES_CEILING:
+            raise ConfigError(
+                f"AGENTCH_AUDAY_SYNC_MAX_UPLOAD_BYTES must be between 1 and {AUDAY_SYNC_MAX_UPLOAD_BYTES_CEILING}"
+            )
+        if not 1 <= self.auday_sync_max_audio_seconds <= AUDAY_SYNC_MAX_AUDIO_SECONDS_CEILING:
+            raise ConfigError(
+                f"AGENTCH_AUDAY_SYNC_MAX_AUDIO_SECONDS must be between 1 and {AUDAY_SYNC_MAX_AUDIO_SECONDS_CEILING}"
+            )
+        if not 0 < self.auday_sync_wait_seconds <= AUDAY_SYNC_WAIT_SECONDS_CEILING:
+            raise ConfigError(
+                f"AGENTCH_AUDAY_SYNC_WAIT_SECONDS must be greater than 0 and at most {AUDAY_SYNC_WAIT_SECONDS_CEILING:.0f}"
+            )
+        if not 1 <= self.auday_sync_max_concurrent <= AUDAY_SYNC_MAX_CONCURRENT_CEILING:
+            raise ConfigError(
+                f"AGENTCH_AUDAY_SYNC_MAX_CONCURRENT must be between 1 and {AUDAY_SYNC_MAX_CONCURRENT_CEILING}"
+            )
 
     def _validate_diarizer_options(self) -> None:
         """Shape checks only (no file access); agentch.diarizer_sherpa checks the files at worker start.
@@ -253,6 +287,17 @@ class Settings:
             max_derived_audio_bytes=reader.integer("AGENTCH_MAX_DERIVED_AUDIO_BYTES", cls.max_derived_audio_bytes),
             min_free_disk_bytes=reader.integer("AGENTCH_MIN_FREE_DISK_BYTES", cls.min_free_disk_bytes),
             vad=vad,
+            auday_sync_enabled=reader.boolean("AGENTCH_AUDAY_SYNC_ENABLED", False),
+            auday_sync_max_upload_bytes=reader.integer(
+                "AGENTCH_AUDAY_SYNC_MAX_UPLOAD_BYTES", cls.auday_sync_max_upload_bytes
+            ),
+            auday_sync_max_audio_seconds=reader.integer(
+                "AGENTCH_AUDAY_SYNC_MAX_AUDIO_SECONDS", cls.auday_sync_max_audio_seconds
+            ),
+            auday_sync_wait_seconds=reader.number("AGENTCH_AUDAY_SYNC_WAIT_SECONDS", cls.auday_sync_wait_seconds),
+            auday_sync_max_concurrent=reader.integer(
+                "AGENTCH_AUDAY_SYNC_MAX_CONCURRENT", cls.auday_sync_max_concurrent
+            ),
         )
 
 
@@ -276,6 +321,17 @@ class _EnvReader:
             return int(raw)
         except ValueError as exc:
             raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+    def boolean(self, name: str, default: bool) -> bool:
+        raw = self._env.get(name)
+        if raw is None or raw.strip() == "":
+            return default
+        value = raw.strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"{name} must be a boolean (true/false), got {raw!r}")
 
     def number(self, name: str, default: float) -> float:
         raw = self._env.get(name)
