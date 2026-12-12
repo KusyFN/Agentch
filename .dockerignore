@@ -11,3 +11,7 @@ tests
 *.wav
 *.flac
 *.mp3
+
+# Model weights are operator-supplied bind mounts, never build inputs.
+*.onnx
+**/*.onnx

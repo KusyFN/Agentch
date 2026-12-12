@@ -1,0 +1,39 @@
+# Opt-in local speaker diarization (sherpa-onnx) for the worker. Use only together with the
+# base file (and optionally docker-compose.secrets.yml):
+#
+#   AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE=/abs/path/outside/repo/segmentation.onnx \
+#   AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE=/abs/path/outside/repo/embedding.onnx \
+#     docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --build worker
+#
+# Only the worker changes: it is built from the Dockerfile `diarization` target (base image +
+# the pinned agentch[diarization] extra) and receives exactly two read-only file mounts at
+# fixed paths. Agentch never downloads model files or creates missing host paths. Provide
+# two distinct absolute paths to existing model files readable by uid 10001. The api and retention services are untouched: no build target,
+# no mount, no variable. Resource limits, user, ports (none) and keys are unchanged.
+# Rollback: start again without this file (see docs/operations.md); data and volumes stay.
+services:
+  worker:
+    build:
+      context: .
+      target: diarization
+    environment:
+      AGENTCH_DIARIZER: sherpa-onnx
+      AGENTCH_DIARIZER_SEGMENTATION_MODEL: /models/diarization/segmentation.onnx
+      AGENTCH_DIARIZER_EMBEDDING_MODEL: /models/diarization/embedding.onnx
+      # Blank means the built-in default (0.5).
+      AGENTCH_DIARIZER_CLUSTER_THRESHOLD: ${AGENTCH_DIARIZER_CLUSTER_THRESHOLD:-}
+      # Recordings longer than this (max 300 s, enforced by Agentch) are not diarized.
+      AGENTCH_DIARIZER_MAX_AUDIO_SECONDS: ${AGENTCH_DIARIZER_MAX_AUDIO_SECONDS:-300}
+    volumes:
+      - type: bind
+        source: ${AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE:?set to the absolute host path of the segmentation .onnx file}
+        target: /models/diarization/segmentation.onnx
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE:?set to the absolute host path of the speaker-embedding .onnx file}
+        target: /models/diarization/embedding.onnx
+        read_only: true
+        bind:
+          create_host_path: false

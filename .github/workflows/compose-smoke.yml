@@ -11,7 +11,7 @@ permissions:
 jobs:
   compose-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       # Explicitly blank anything the stack could pick up; nothing comes from repository secrets.
       OPENAI_API_KEY: ""
@@ -292,6 +292,176 @@ jobs:
             | python3 -c 'import json,sys; s=json.load(sys.stdin)["status"]; print("after restart:", s); assert s == "transcribed"'
           [ "$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$api")" = 128 ]
 
+      - name: Opt-in diarization overlay (config, read-only mounts, offline import, fail-closed)
+        # Synthetic placeholder files only: they are never handed to sherpa-onnx (an invalid model
+        # can abort in native code). Real ONNX validation is a separate, manual opt-in run.
+        run: |
+          set -euo pipefail
+          diar_project="agentch-ci-diar-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          models="$CI_DIR/models"
+          mkdir -p "$models"
+          printf 'synthetic placeholder, not a model\n' > "$models/segmentation.onnx"
+          printf 'synthetic placeholder, not a model\n' > "$models/embedding.onnx"
+          chmod 0644 "$models/segmentation.onnx" "$models/embedding.onnx"
+          {
+            echo "DIAR_PROJECT=$diar_project"
+            echo "AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE=$models/segmentation.onnx"
+            echo "AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE=$models/embedding.onnx"
+          } >> "$GITHUB_ENV"
+          export AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE="$models/segmentation.onnx"
+          export AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE="$models/embedding.onnx"
+          dummy="$CI_DIR/dummy_secret"
+          printf 'not-a-real-key\n' > "$dummy"
+          export AGENTCH_OPENAI_API_KEY_SECRET_FILE="$dummy"
+
+          # 1. Opt-in is explicit: without the host paths the overlay refuses to render.
+          if env -u AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE docker compose -p "$diar_project" \
+              -f docker-compose.yml -f docker-compose.diarization.yml config > /dev/null 2>&1; then
+            echo "overlay rendered without a segmentation host path"; exit 1
+          fi
+          if env -u AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE docker compose -p "$diar_project" \
+              -f docker-compose.yml -f docker-compose.diarization.yml config > /dev/null 2>&1; then
+            echo "overlay rendered without an embedding host path"; exit 1
+          fi
+
+          # 2. Effective config: base vs overlay vs overlay + file secret.
+          docker compose -p "$diar_project" -f docker-compose.yml config --format json > "$CI_DIR/base.json"
+          docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.diarization.yml \
+            config --format json > "$CI_DIR/diar.json"
+          docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.secrets.yml \
+            -f docker-compose.diarization.yml config --format json > "$CI_DIR/diar-secrets.json"
+          docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.diarization.yml \
+            -f docker-compose.secrets.yml config --format json > "$CI_DIR/diar-reverse.json"
+          python3 - "$CI_DIR/base.json" "$CI_DIR/diar.json" "$CI_DIR/diar-secrets.json" "$models" "$CI_DIR/diar-reverse.json" <<'PY'
+          import json, sys
+          base, diar, both = (json.load(open(p)) for p in sys.argv[1:4])
+          models = sys.argv[4]
+          with open(sys.argv[5]) as f:
+              assert json.load(f) == both, "secret and diarization overlays should commute"
+          want_mounts = {
+              "/models/diarization/segmentation.onnx": f"{models}/segmentation.onnx",
+              "/models/diarization/embedding.onnx": f"{models}/embedding.onnx",
+          }
+          for name in ("api", "retention"):
+              assert diar["services"][name] == base["services"][name], f"overlay changed {name}"
+              assert both["services"][name] == base["services"][name], f"overlay+secrets changed {name}"
+              assert "target" not in (base["services"][name].get("build") or {}), f"{name} builds a target"
+              env = diar["services"][name].get("environment") or {}
+              assert not any(k.startswith("AGENTCH_DIARIZER") for k in env), f"{name} got diarizer vars"
+              assert not any(v.get("type") == "bind" for v in diar["services"][name].get("volumes") or []), name
+          assert not both["services"]["api"].get("secrets"), "api must not receive the secret"
+          assert "target" not in (base["services"]["worker"].get("build") or {}), "base worker builds a target"
+          for cfg, label in ((diar, "overlay"), (both, "overlay+secrets")):
+              w, bw = cfg["services"]["worker"], base["services"]["worker"]
+              assert w["build"]["target"] == "diarization", (label, w["build"])
+              for key in ("cpus", "mem_limit", "memswap_limit", "pids_limit", "security_opt", "logging",
+                          "restart", "command", "user", "ports", "network_mode", "cap_drop", "healthcheck"):
+                  assert w.get(key) == bw.get(key), f"{label}: worker {key} changed: {w.get(key)} vs {bw.get(key)}"
+              env = w["environment"]
+              assert env["AGENTCH_DIARIZER"] == "sherpa-onnx"
+              assert env["AGENTCH_DIARIZER_SEGMENTATION_MODEL"] == "/models/diarization/segmentation.onnx"
+              assert env["AGENTCH_DIARIZER_EMBEDDING_MODEL"] == "/models/diarization/embedding.onnx"
+              assert env["AGENTCH_DIARIZER_MAX_AUDIO_SECONDS"] == "300", env["AGENTCH_DIARIZER_MAX_AUDIO_SECONDS"]
+              base_env = bw["environment"]
+              for k, v in base_env.items():
+                  if k.startswith("OPENAI") and label == "overlay+secrets":
+                      continue
+                  assert env.get(k) == v, f"{label}: worker {k} changed"
+              vols = w["volumes"]
+              data = [v for v in vols if v["target"] == "/data"]
+              assert len(data) == 1 and data[0]["type"] == "volume", (label, data)
+              binds = [v for v in vols if v["type"] == "bind"]
+              assert {b["target"]: b["source"] for b in binds} == want_mounts, (label, binds)
+              assert len(set(b["source"] for b in binds)) == 2, "host paths must be distinct"
+              for b in binds:
+                  assert b["source"].startswith("/") and b["source"].endswith(".onnx"), b
+                  assert b.get("read_only") is True, (label, b)
+                  assert not (b.get("bind") or {}).get("create_host_path", False), (label, b)
+              assert not w.get("ports"), f"{label}: worker publishes a port"
+          w = both["services"]["worker"]
+          assert [s["source"] for s in w["secrets"]] == ["openai_api_key"], w.get("secrets")
+          assert w["environment"]["OPENAI_API_KEY"] == ""
+          assert w["environment"]["OPENAI_API_KEY_FILE"] == "/run/secrets/openai_api_key"
+          print("diarization overlay config OK (worker only; api/retention identical to base)")
+          PY
+          rm -f "$dummy" "$CI_DIR/base.json" "$CI_DIR/diar.json" "$CI_DIR/diar-secrets.json" "$CI_DIR/diar-reverse.json"
+          unset AGENTCH_OPENAI_API_KEY_SECRET_FILE
+
+          # 3. The base stack images (still running from the steps above) lack the optional package.
+          for svc in api worker retention; do
+            img=$(docker inspect -f '{{.Image}}' "$(docker compose ps -q "$svc")")
+            docker run --rm --network none "$img" python -c \
+              "import importlib.util, sys; sys.exit(importlib.util.find_spec('sherpa_onnx') is not None)" \
+              || { echo "base $svc image contains sherpa_onnx"; exit 1; }
+          done
+          echo "base api/worker/retention images have no sherpa_onnx"
+
+          # 4. Build the worker's optional target via the overlay and create (not start) it.
+          docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.diarization.yml build worker
+          docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.diarization.yml create worker
+          ctr=$(docker compose -p "$diar_project" -f docker-compose.yml -f docker-compose.diarization.yml ps -aq worker)
+          docker inspect "$ctr" > "$CI_DIR/diar-inspect.json"
+          python3 - "$CI_DIR/diar-inspect.json" "$models" <<'PY'
+          import json, sys
+          (c,), models = json.load(open(sys.argv[1])), sys.argv[2]
+          host = c["HostConfig"]
+          assert c["Config"]["User"] == "agentch", c["Config"]["User"]
+          assert host["NanoCpus"] == 1_000_000_000 and host["Memory"] == 4 * 1024**3, host
+          assert host["MemorySwap"] == host["Memory"] and host["PidsLimit"] == 64, host
+          assert "no-new-privileges:true" in (host["SecurityOpt"] or [])
+          assert not host["PortBindings"], "worker publishes a port"
+          binds = [m for m in c["Mounts"] if m["Type"] == "bind"]
+          got = {m["Destination"]: (m["Source"], m["RW"]) for m in binds}
+          assert got == {
+              "/models/diarization/segmentation.onnx": (f"{models}/segmentation.onnx", False),
+              "/models/diarization/embedding.onnx": (f"{models}/embedding.onnx", False),
+          }, got
+          print("created diarization worker: read-only single-file binds, limits and user OK")
+          PY
+          image=$(docker inspect -f '{{.Image}}' "$ctr")
+
+          # 5. Native import as uid 10001 with no network; no model is loaded.
+          # /data is the image's anonymous volume (owned by uid 10001), removed with --rm.
+          run=(docker run --rm --network none --security-opt no-new-privileges:true "$image")
+          [ "$("${run[@]}" id -u)" = 10001 ]
+          "${run[@]}" python -c "from agentch.diarizer_sherpa import import_sherpa_onnx as i; m = i(); print('imported', m.__name__)"
+
+          # 6. Fail closed before any model reaches native code (exit 2, no path echoed).
+          expect_config_error() {
+            local label=$1 pattern=$2; shift 2
+            set +e
+            docker run --rm --network none --security-opt no-new-privileges:true \
+              -e AGENTCH_TRANSCRIPTION_PROVIDER=fake -e AGENTCH_DIARIZER=sherpa-onnx \
+              "$@" "$image" agentch worker --once > "$CI_DIR/fail.log" 2>&1
+            rc=$?
+            set -e
+            cat "$CI_DIR/fail.log"
+            [ "$rc" = 2 ] || { echo "$label: exit $rc, want 2"; exit 1; }
+            grep -q "$pattern" "$CI_DIR/fail.log" || { echo "$label: missing '$pattern'"; exit 1; }
+            if grep -q "$models" "$CI_DIR/fail.log"; then echo "$label: host path echoed"; exit 1; fi
+            echo "$label: fails closed"
+          }
+          expect_config_error "missing model variables" "is required when AGENTCH_DIARIZER=sherpa-onnx"
+          expect_config_error "missing model files" "does not name a readable model file" \
+            -e AGENTCH_DIARIZER_SEGMENTATION_MODEL=/models/diarization/segmentation.onnx \
+            -e AGENTCH_DIARIZER_EMBEDDING_MODEL=/models/diarization/embedding.onnx
+          # Synthetic invalid model: wrong file type, rejected by the wrapper's path check.
+          printf 'synthetic\n' > "$models/not-a-model.bin"
+          expect_config_error "non-.onnx model file" "must name an .onnx model file" \
+            --mount "type=bind,src=$models/not-a-model.bin,dst=/models/diarization/segmentation.bin,readonly" \
+            --mount "type=bind,src=$models/embedding.onnx,dst=/models/diarization/embedding.onnx,readonly" \
+            -e AGENTCH_DIARIZER_SEGMENTATION_MODEL=/models/diarization/segmentation.bin \
+            -e AGENTCH_DIARIZER_EMBEDDING_MODEL=/models/diarization/embedding.onnx
+          # Host file not readable by uid 10001 (Linux permissions): rejected before import.
+          cp "$models/segmentation.onnx" "$models/private.onnx"
+          chmod 0600 "$models/private.onnx"
+          expect_config_error "unreadable model file" "does not name a readable model file" \
+            --mount "type=bind,src=$models/private.onnx,dst=/models/diarization/segmentation.onnx,readonly" \
+            --mount "type=bind,src=$models/embedding.onnx,dst=/models/diarization/embedding.onnx,readonly" \
+            -e AGENTCH_DIARIZER_SEGMENTATION_MODEL=/models/diarization/segmentation.onnx \
+            -e AGENTCH_DIARIZER_EMBEDDING_MODEL=/models/diarization/embedding.onnx
+          # The CI-only diarization project is removed in the cleanup step.
+
       - name: Show CI stack state and logs on failure
         if: failure()
         run: |
@@ -304,5 +474,10 @@ jobs:
           # COMPOSE_PROJECT_NAME is unique to this run; nothing else on the runner is touched.
           if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
             docker compose down --volumes --remove-orphans --rmi local --timeout 20 || true
+          fi
+          # The CI-only diarization project (unique name; its own volume, network and built image).
+          if [ -n "${DIAR_PROJECT:-}" ]; then
+            docker compose -p "$DIAR_PROJECT" -f docker-compose.yml -f docker-compose.diarization.yml \
+              down --volumes --remove-orphans --rmi local --timeout 20 || true
           fi
           rm -rf "${CI_DIR:-/nonexistent}"

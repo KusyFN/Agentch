@@ -217,3 +217,43 @@ def test_image_pins_numeric_thread_pools() -> None:
 
     for variable in ("OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "MKL_NUM_THREADS=1"):
         assert variable in dockerfile
+
+
+def test_dockerfile_default_target_is_plain_base_and_extra_is_opt_in() -> None:
+    dockerfile = _read("Dockerfile")
+    stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
+
+    assert stages == ["FROM python:3.12-slim AS base", "FROM base AS diarization", "FROM base AS runtime"]
+    base, rest = dockerfile.split("FROM base AS diarization", 1)
+    diarization, runtime = rest.split("FROM base AS runtime", 1)
+    base_stage = base.split("FROM python:3.12-slim AS base", 1)[1]
+    assert "sherpa" not in base_stage and "diarization" not in base_stage
+    assert '".[diarization]"' in diarization and "--only-binary=:all:" in diarization
+    instructions = [line for line in diarization.splitlines() if line.strip() and not line.startswith("#")]
+    assert instructions[-1] == "USER agentch"  # back to uid 10001
+    assert not [line for line in runtime.splitlines() if line.strip() and not line.startswith("#")]
+    assert {"*.onnx", "**/*.onnx"} <= set(_read(".dockerignore").splitlines())
+    for forbidden in ("curl", "wget", "huggingface", "http://", "https://", "build-essential", "gcc"):
+        assert forbidden not in dockerfile, forbidden
+
+
+def test_diarization_overlay_is_worker_only_with_read_only_single_file_mounts() -> None:
+    compose = _read("docker-compose.yml")
+    overlay = _read("docker-compose.diarization.yml")
+    body = overlay.split("\nservices:\n", 1)[1]
+
+    assert "AGENTCH_DIARIZER" not in compose and "target:" not in compose  # base unchanged
+    assert [line for line in body.splitlines() if line.startswith("  ") and not line.startswith("   ")] == ["  worker:"]
+    for key in ("ports:", "secrets:", "OPENAI", "cpus:", "mem_limit:", "pids_limit:", "user:", "network_mode:"):
+        assert key not in body, key
+    assert "target: diarization" in body
+    assert body.count("type: bind") == 2 and body.count("read_only: true") == 2
+    assert body.count("create_host_path: false") == 2
+    assert "source: ${AGENTCH_DIARIZER_SEGMENTATION_MODEL_HOST_FILE:?" in body
+    assert "source: ${AGENTCH_DIARIZER_EMBEDDING_MODEL_HOST_FILE:?" in body
+    assert "target: /models/diarization/segmentation.onnx" in body
+    assert "target: /models/diarization/embedding.onnx" in body
+    assert "AGENTCH_DIARIZER_SEGMENTATION_MODEL: /models/diarization/segmentation.onnx" in body
+    assert "AGENTCH_DIARIZER_EMBEDDING_MODEL: /models/diarization/embedding.onnx" in body
+    assert "AGENTCH_DIARIZER_MAX_AUDIO_SECONDS: ${AGENTCH_DIARIZER_MAX_AUDIO_SECONDS:-300}" in body
+    assert "http" not in body
