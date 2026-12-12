@@ -17,7 +17,9 @@ from agentch.providers import TranscriptionError
 from agentch.streaming_chunks import analyze_pcm_stream
 
 SR = TARGET_SAMPLE_RATE
-PRESERVE = VadSettings(mode="preserve", max_chunk_ms=PRESERVE_MAX_CHUNK_MS)
+# Existing end-to-end assertions keep the PR #59 behaviour via an explicit 60000 ms opt-in.
+PRESERVE = VadSettings(mode="preserve", max_chunk_ms=60_000)
+PRESERVE_5MIN = VadSettings(mode="preserve", max_chunk_ms=PRESERVE_MAX_CHUNK_MS)
 
 
 def _audio(parts: list[tuple[int, int, float]], total_ms: int, seed: int = 1, tail_samples: int = 0) -> np.ndarray:
@@ -104,13 +106,20 @@ def test_env_opt_in_and_chunk_cap(tmp_path) -> None:  # type: ignore[no-untyped-
     default = Settings.from_env(base)
     assert default.vad == VadSettings() and default.vad.max_chunk_ms == 600_000
     preserve = Settings.from_env({**base, "AGENTCH_VAD_MODE": "preserve"})
-    assert preserve.vad.mode == "preserve" and preserve.vad.max_chunk_ms == 60_000
-    short = Settings.from_env({**base, "AGENTCH_VAD_MODE": "preserve", "AGENTCH_VAD_MAX_CHUNK_MS": "30000"})
-    assert short.vad.max_chunk_ms == 30_000
-    with pytest.raises(ConfigError):
-        Settings.from_env({**base, "AGENTCH_VAD_MODE": "preserve", "AGENTCH_VAD_MAX_CHUNK_MS": "60001"})
+    assert PRESERVE_MAX_CHUNK_MS == 300_000
+    assert preserve.vad.mode == "preserve" and preserve.vad.max_chunk_ms == 300_000
+    for explicit in ("30000", "60000", "300000"):
+        chosen = Settings.from_env({**base, "AGENTCH_VAD_MODE": "preserve", "AGENTCH_VAD_MAX_CHUNK_MS": explicit})
+        assert chosen.vad.max_chunk_ms == int(explicit)
+    for too_long in ("300001", "600000"):
+        with pytest.raises(ConfigError):
+            Settings.from_env({**base, "AGENTCH_VAD_MODE": "preserve", "AGENTCH_VAD_MAX_CHUNK_MS": too_long})
     with pytest.raises(ConfigError):
         Settings.from_env({**base, "AGENTCH_VAD_MODE": "silero"})
+    # energy mode defaults and explicit values are untouched by the preserve cap
+    energy = Settings.from_env({**base, "AGENTCH_VAD_MODE": "energy"})
+    assert energy.vad == VadSettings() and energy.vad.max_chunk_ms == 600_000
+    assert Settings.from_env({**base, "AGENTCH_VAD_MAX_CHUNK_MS": "600000"}).vad.max_chunk_ms == 600_000
 
 
 # --- checkpoint fingerprint ---------------------------------------------------------------
@@ -126,6 +135,20 @@ def test_fingerprint_default_unchanged_and_mode_sensitive() -> None:
     assert fp(replace(PRESERVE, near_silence_dbfs=-70.0)) != fp(PRESERVE)
     assert fp(replace(PRESERVE, near_silence_guard_ms=500)) != fp(PRESERVE)
     assert fp(replace(PRESERVE, near_silence_min_run_ms=2000)) != fp(PRESERVE)
+    # an old 60 s preserve fingerprint is stable but differs from the new 5 min default, so a
+    # leftover 60 s checkpoint is rejected rather than reused under the new cap
+    assert fp(VadSettings(mode="preserve", max_chunk_ms=60_000)) == fp(PRESERVE)
+    assert fp(PRESERVE_5MIN) != fp(PRESERVE)
+
+
+def test_five_minute_default_sends_one_chunk_where_60s_opt_in_sends_five() -> None:
+    samples = _audio([(0, 300_000, -50.0)], 300_000)  # steady noise: nothing is removed
+    regions = detect_speech_regions(PcmAudio(samples, SR), PRESERVE_5MIN).regions
+    assert [(r.start_ms, r.end_ms) for r in regions] == [(0, 300_000)]
+    five_min = plan_chunks(regions, PRESERVE_5MIN.max_chunk_ms)
+    assert [(p.start_ms, p.end_ms) for p in five_min] == [(0, 300_000)]
+    sixty = plan_chunks(regions, PRESERVE.max_chunk_ms)
+    assert [(p.start_ms, p.end_ms) for p in sixty] == [(i * 60_000, (i + 1) * 60_000) for i in range(5)]
 
 
 # --- worker end to end (fake provider) ------------------------------------------------------
@@ -180,7 +203,39 @@ def test_mode_switch_discards_checkpoint_but_never_retranscribes_registered_chun
     assert again.opened == [] and _chunks(harness, recording_id) == registered
     assert len(calls) == len(registered)
 
-def test_resume_with_different_mode_keeps_completed_provider_chunks(harness: Harness) -> None:
+
+def test_new_five_minute_default_never_rewrites_chunks_registered_at_60s(harness: Harness) -> None:
+    samples = _samples()  # 75 s: 60 s opt-in yields >= 2 chunks, 5 min default would yield fewer
+    recording_id = harness.upload_ok(wav_bytes(samples))
+    calls: list[tuple[str, int]] = []
+    first = _streaming_worker(harness, FingerprintedSource(), settings=replace(harness.settings, vad=PRESERVE))
+    first._provider = CountingProvider(calls)  # noqa: SLF001
+    assert first.run_once() is True
+    registered = _chunks(harness, recording_id)
+    assert len(registered) >= 2 and all(e - s <= 60_000 for s, e, _ in registered)
+    again = FingerprintedSource()
+    later = _streaming_worker(harness, again, settings=replace(harness.settings, vad=PRESERVE_5MIN))
+    later._provider = CountingProvider(calls)  # noqa: SLF001
+    later.run_once()
+    assert again.opened == [] and _chunks(harness, recording_id) == registered
+    assert sorted(calls) == [(recording_id, i) for i in range(len(registered))]  # no duplicates
+
+
+def test_streaming_worker_with_five_minute_default_sends_one_chunk_per_region(harness: Harness) -> None:
+    samples = _samples()
+    recording_id = harness.upload_ok(wav_bytes(samples))
+    calls: list[tuple[str, int]] = []
+    worker = _streaming_worker(harness, FingerprintedSource(), settings=replace(harness.settings, vad=PRESERVE_5MIN))
+    worker._provider = CountingProvider(calls)  # noqa: SLF001
+    assert worker.run_once() is True
+    regions = detect_speech_regions(PcmAudio(samples, SR), PRESERVE_5MIN).regions
+    chunks = _chunks(harness, recording_id)
+    assert [(s, e) for s, e, _ in chunks] == [(r.start_ms, r.end_ms) for r in regions]
+    assert sorted(calls) == [(recording_id, i) for i in range(len(chunks))]
+
+
+@pytest.mark.parametrize("new_vad", [VadSettings(), PRESERVE_5MIN], ids=["energy", "preserve-5min"])
+def test_resume_with_new_settings_keeps_completed_provider_chunks(harness: Harness, new_vad: VadSettings) -> None:
     recording_id = harness.upload_ok(wav_bytes(_samples()))
     calls: list[tuple[str, int]] = []
 
@@ -200,7 +255,7 @@ def test_resume_with_different_mode_keeps_completed_provider_chunks(harness: Har
 
     _retry_delay(harness)
     reopened = FingerprintedSource()
-    resumed = _streaming_worker(harness, reopened)
+    resumed = _streaming_worker(harness, reopened, settings=replace(harness.settings, vad=new_vad))
     resumed._provider = CountingProvider(calls)
     assert resumed.run_once()
     assert harness.job_for(recording_id)["status"] == "succeeded"
