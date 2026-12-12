@@ -65,8 +65,8 @@ services:
       AGENTCH_MIN_FREE_DISK_BYTES: ${AGENTCH_MIN_FREE_DISK_BYTES:-268435456}
       AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS: ${AGENTCH_FFMPEG_IDLE_TIMEOUT_SECONDS:-60}
       # Opt-in recall-first preprocessing (README "Speech-preserving VAD mode"). Blank = default
-      # energy VAD, unchanged. preserve: keeps all sound except long near-silence, chunks <= 60 s
-      # (blank max chunk = 60000 in preserve mode, 600000 otherwise).
+      # energy VAD, unchanged. preserve: keeps all sound except long near-silence, chunks <= 5 min
+      # (blank max chunk = 300000 in preserve mode, 600000 otherwise; 60000/30000 still allowed).
       AGENTCH_VAD_MODE: ${AGENTCH_VAD_MODE:-}
       AGENTCH_VAD_MAX_CHUNK_MS: ${AGENTCH_VAD_MAX_CHUNK_MS:-}
       # The `retention` service below owns the periodic audio purge. The worker still refuses

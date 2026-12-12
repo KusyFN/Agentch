@@ -57,7 +57,7 @@ AUDAY_ASYNC_REQUESTS_PER_SECOND_CEILING = 100.0
 # AGENTCH_VAD_MODE: "energy" (default) or "preserve" (opt-in, keeps all non-silent sound).
 VAD_MODES = ("energy", "preserve")
 # Provider chunk ceiling in preserve mode (also its default when AGENTCH_VAD_MAX_CHUNK_MS is unset).
-PRESERVE_MAX_CHUNK_MS = 60_000
+PRESERVE_MAX_CHUNK_MS = 300_000  # 5 min; explicit shorter values (e.g. 60000, 30000) still allowed
 
 
 class ConfigError(ValueError):
