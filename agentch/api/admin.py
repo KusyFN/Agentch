@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from agentch import follow_up_ledger, queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
+from agentch import retranscription_preflight as retranscription_preflight_module
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     SPEAKER_LABEL_PATTERN,
@@ -882,6 +883,24 @@ def list_segment_erasures(
     _require_recording(conn, recording_id)
     rows = segment_erasure.list_tombstones(conn, recording_id)
     return {"recording_id": recording_id, "segment_erasures": [segment_erasure.tombstone_view(r) for r in rows]}
+
+
+@router.get("/recordings/{recording_id}/retranscription-preflight")
+def retranscription_preflight(
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    conn: sqlite3.Connection = Depends(get_connection),
+    store: AudioStore = Depends(get_store),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Read-only preflight snapshot (see agentch.retranscription_preflight). execution_supported is
+    always false: nothing is queued, retried, sent to a provider or changed, and audio is never read.
+    """
+    now_ms = to_ms(clock())
+    with read_snapshot(conn):  # one consistent snapshot, no writer reservation; nothing is written
+        try:
+            return retranscription_preflight_module.build(conn, store, recording_id, now_ms)
+        except retranscription_preflight_module.RecordingNotFound:
+            raise api_error(404, "recording_not_found", "No recording with this id.") from None
 
 
 @router.get("/jobs")
