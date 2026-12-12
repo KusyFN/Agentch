@@ -319,7 +319,8 @@ def test_child_output_is_bounded_and_has_no_paths_or_labels(tmp_path):
     text = json.dumps(result)
     assert result["result"] == "ok" and result["engine_calls"] == 3
     assert str(tmp_path) not in text and "fixture-private-name" not in text
-    assert "cluster\"" not in text and "speaker" not in text and "scope" not in text
+    assert all(f'"{key}"' not in text for key in ("cluster", "speaker", "scope", "candidate", "label"))
+    assert "candidate-" not in text
     assert len(text) < 8192
 
 

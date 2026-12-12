@@ -47,11 +47,11 @@ from typing import Any
 
 from agentch.audio import PcmAudio, samples_to_ms
 from agentch.diarization import MAX_DIARIZATION_TURNS, DiarizationError, normalize_pcm, validate_turns
+from agentch.diarization_recording_timeline import RecordingTimeline, RecordingTimelineBuilder, TimelineError
 from agentch.diarization_window_links import (
     AdjacentWindowLinks,
     WindowDiarization,
     WindowTurn,
-    link_adjacent_windows,
 )
 from agentch.pcm_windows import SAMPLE_RATE, PcmWindow, PcmWindowConfig, iter_pcm_windows
 from agentch.streaming_pcm import PcmBlock
@@ -233,6 +233,31 @@ class AdjacencySummary:
 
 
 @dataclass(frozen=True)
+class SpeakerPreviewSummary:
+    """Counters of the recording-local anonymous timeline preview (no IDs, labels or segments)."""
+
+    covered_samples: int  # each original sample counted once (first-new ownership)
+    segment_count: int
+    candidate_count: int  # anonymous chains; NOT a count of distinct people
+    linked_nodes: int
+    unlinked_nodes: int
+    silence_samples: int
+    candidate_samples: int
+    unknown_unlinked_samples: int
+    unknown_overlap_samples: int
+    unknown_disagreement_samples: int
+
+    @classmethod
+    def from_timeline(cls, timeline: RecordingTimeline) -> SpeakerPreviewSummary:
+        return cls(
+            timeline.silence_samples + timeline.candidate_samples + timeline.unknown_samples,
+            len(timeline.segments), timeline.candidate_count,
+            timeline.linked_nodes, timeline.unlinked_nodes, timeline.silence_samples, timeline.candidate_samples,
+            timeline.unknown_unlinked_samples, timeline.unknown_overlap_samples, timeline.unknown_disagreement_samples,
+        )
+
+
+@dataclass(frozen=True)
 class EvalReport:
     sample_rate: int
     total_samples: int
@@ -241,6 +266,7 @@ class EvalReport:
     engine_calls: int
     windows: tuple[WindowSummary, ...]
     adjacencies: tuple[AdjacencySummary, ...]
+    speaker_preview: SpeakerPreviewSummary
 
     def to_json_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -291,6 +317,7 @@ def evaluate_windows(
     windows: list[WindowSummary] = []
     adjacencies: list[AdjacencySummary] = []
     previous: WindowDiarization | None = None
+    timeline = RecordingTimelineBuilder()  # calls link_adjacent_windows once per adjacent pair
     calls = 0
     total = 0
     for window in iter_pcm_windows(blocks, config):
@@ -304,13 +331,19 @@ def evaluate_windows(
         )
         total = window.end_sample
         del window  # drop the PCM before the next window is filled
+        links = timeline.add(current)
         if previous is not None:
-            adjacencies.append(_summarize_link(previous, current, link_adjacent_windows(previous, current)))
+            assert links is not None
+            adjacencies.append(_summarize_link(previous, current, links))
         previous = current
     if expected_total_samples is not None and total != expected_total_samples:
         raise EvalInputError("stream length does not match the declared length")
+    preview = SpeakerPreviewSummary.from_timeline(timeline.finish())
+    if preview.covered_samples != total:
+        raise TimelineError("timeline preview does not cover the stream exactly once")
     return EvalReport(
-        SAMPLE_RATE, total, config.window_samples, config.overlap_samples, calls, tuple(windows), tuple(adjacencies)
+        SAMPLE_RATE, total, config.window_samples, config.overlap_samples, calls, tuple(windows), tuple(adjacencies),
+        preview,
     )
 
 
@@ -402,7 +435,7 @@ def run_child(args: argparse.Namespace, engine_factory: Callable[[argparse.Names
         with ValidatedWav(args.wav, max_samples=config.max_source_samples) as wav:
             engine = engine_factory(args)
             report = evaluate_windows(wav.blocks(), engine, config, expected_total_samples=wav.total_samples)
-    except (EvalInputError, DiarizationError) as exc:
+    except (EvalInputError, DiarizationError, TimelineError) as exc:
         return _fail(f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 - unknown text may echo paths
         return _fail(type(exc).__name__)
