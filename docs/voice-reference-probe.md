@@ -55,7 +55,7 @@ above.
   excluded overlapping segments. No automatic noise detector exists. The extractor's silence guard still applies.
 - The audio root itself may be a symlink placed by the operator, as for `AudioStore`. Links below it are refused.
 - A file changed and restored to identical metadata between two checks cannot be detected. The audio directory
-  must be writable only by Agentch, as for the rest of the archive. No per-chunk content hash is recorded, so the probe cannot attest that a same-sized canonical WAV installed before its first check is the original chunk.
+  must be writable only by Agentch, as for the rest of the archive. No per-chunk content hash is recorded, so the probe cannot attest that a same-sized canonical WAV installed before its first check is the original chunk. [wav-block-commitments.md](wav-block-commitments.md) describes an unconnected building block for that check and the plan for using it.
 - The probe needs `os.open` with `dir_fd`, `O_NOFOLLOW` and `O_DIRECTORY` (Linux and macOS). Without them it
   refuses with `source_unavailable`.
 
