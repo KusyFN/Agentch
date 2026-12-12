@@ -186,9 +186,29 @@ SCHEMA_14_TRIGGERS = (
 )
 
 
+SCHEMA_15_TRIGGERS = (
+    "retranscription_intents_guard", "retranscription_intents_mutation_delete",
+    "retranscription_intents_mutation_insert", "retranscription_intents_no_update",
+)
+
+
+def drop_schema_15_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 15: no retranscription intent table or triggers. Fails
+    loudly if schema 15 changes or the fixture recorded an intent."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'retranscription\\_intents\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_15_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM retranscription_intents").fetchone()[0] == 0
+    conn.execute("DROP TABLE retranscription_intents")  # drops its index too
+
+
 def drop_schema_14_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 14: no transcript comparison table or triggers. Fails
-    loudly if schema 14 changes or the fixture registered a comparison."""
+    """Rewinds a current archive to before schema 14 (and therefore 15): no transcript comparison table or
+    triggers. Fails loudly if schema 14 changes or the fixture registered a comparison."""
+    drop_schema_15_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'transcript\\_comparisons\\_%' ESCAPE '\\'"
     ))

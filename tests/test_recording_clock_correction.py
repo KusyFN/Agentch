@@ -474,7 +474,7 @@ def test_populated_version_7_archive_upgrades_unchanged_and_reopens(harness: Har
 
     conn = sqlite3.connect(harness.settings.db_path)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 14
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 15
         assert _snapshot(conn) == before
         assert conn.execute(
             "SELECT clock_revision, clock_start_at_ms, clock_end_at_ms, audio_expiry_clock_revision FROM recordings"

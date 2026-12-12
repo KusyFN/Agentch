@@ -12,10 +12,11 @@ from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Header, Path, Query
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from agentch import follow_up_ledger, queries, recording_clock, segment_erasure, task_cancellation, transcript_erasure
+from agentch import retranscription_intent
 from agentch import retranscription_preflight as retranscription_preflight_module
 from agentch import transcript_comparison
 from agentch.api.deps import (
@@ -769,6 +770,8 @@ def preview_transcript_erasure(
         "already_erased": False,
         "preview_token": plan.preview_token,
         "would_erase": plan.counts(),
+        # Schema 15: admin re-transcription intents (ids/offsets/hashes only) deleted with the segments.
+        "retranscription_intents": plan.intents,
         "kept": ["recording", "audio_files", "audio_retention_deadline", "chunks", "jobs", "usage_events",
                  "recording_clock_revisions"],
     }
@@ -817,7 +820,9 @@ class SegmentErasureConfirm(SegmentErasurePreview):
         return value
 
 
-def _require_same_segment(recording_id: str, segment_id: int, body: SegmentErasurePreview) -> None:
+def _require_same_segment(
+    recording_id: str, segment_id: int, body: SegmentErasurePreview | RetranscriptionIntentCreate
+) -> None:
     _require_same_recording(recording_id, body.recording_id)
     if body.segment_id != segment_id:
         raise api_error(422, "segment_id_mismatch", "segment_id in the body must equal the segment in the path.")
@@ -849,6 +854,8 @@ def preview_segment_erasure(
         "would_erase": plan.counts(),
         # Schema 14: admin comparison artifacts (alternate text and notes) deleted with the segment.
         "comparison_artifacts": plan.comparisons,
+        # Schema 15: admin re-transcription intents (ids/offsets/hashes only) deleted with the segment.
+        "retranscription_intents": plan.intents,
         "kept": ["recording", "audio_files", "audio_retention_deadline", "chunks", "jobs", "usage_events",
                  "recording_clock_revisions", "other_segments", "speaker_slots_used_by_other_segments"],
     }
@@ -907,6 +914,73 @@ def retranscription_preflight(
             return retranscription_preflight_module.build(conn, store, recording_id, now_ms)
         except retranscription_preflight_module.RecordingNotFound:
             raise api_error(404, "recording_not_found", "No recording with this id.") from None
+
+
+class RetranscriptionIntentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Both must repeat the path exactly, so a mistyped or copied URL alone cannot select a segment.
+    recording_id: str = Field(pattern=RECORDING_ID_PATTERN)
+    segment_id: StrictInt = Field(ge=1)
+    # Required, strict: the segment's latest revision version the admin saw (0 = never revised).
+    expected_revision: StrictInt = Field(ge=0)
+
+
+@router.post("/recordings/{recording_id}/segments/{segment_id}/retranscription-intents")
+def record_retranscription_intent(
+    body: RetranscriptionIntentCreate,
+    recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    segment_id: int = Path(ge=1),
+    # Validated by hand (never via a pattern constraint) so a 422 never echoes the raw key back.
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    store: AudioStore = Depends(get_store),
+    clock: Clock = Depends(get_clock),
+    principal: Principal = Depends(require_admin),
+) -> dict[str, Any]:
+    """Records an admin intent to re-transcribe ONE segment (see agentch.retranscription_intent).
+
+    A record only: nothing is queued, sent to a provider, read from audio or changed. The preflight is
+    re-run in the same write transaction with the same clock reading. An exact replay of the same
+    Idempotency-Key while still eligible returns the same intent with changed: false.
+    """
+    _require_same_segment(recording_id, segment_id, body)
+    if idempotency_key is None or not retranscription_intent.valid_key(idempotency_key):
+        raise api_error(
+            422, "invalid_idempotency_key",
+            "Idempotency-Key is required: 32-128 characters of [A-Za-z0-9_-] (a random, client-generated value).",
+        )
+    try:
+        with transaction(conn):
+            # Sampled only after the write reservation is held: a request that waited behind another
+            # writer past the audio deadline is judged at the time it actually checks, never earlier.
+            now_ms = to_ms(clock())
+            outcome = retranscription_intent.record(
+                conn, store, recording_id, segment_id, expected_revision=body.expected_revision,
+                idempotency_key=idempotency_key, now_ms=now_ms, token_id=principal.token_id,
+            )
+            view = retranscription_intent.view(conn, store, outcome.row, now_ms)
+    except retranscription_intent.IntentError as exc:
+        error = api_error(exc.status, exc.code, exc.message)
+        if exc.blockers is not None:
+            error.detail["blockers"] = exc.blockers  # type: ignore[index]
+        raise error from None
+    return {**view, "changed": outcome.changed}
+
+
+@router.get("/retranscription-intents/{intent_id}")
+def get_retranscription_intent(
+    intent_id: str = Path(pattern=r"^rti_[0-9a-f]{32}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    store: AudioStore = Depends(get_store),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Read-only recheck of one intent. eligible_now is computed for now and never persisted."""
+    now_ms = to_ms(clock())
+    with read_snapshot(conn):
+        row = retranscription_intent.get(conn, intent_id)
+        if row is None:
+            raise api_error(404, "intent_not_found", "No retranscription intent with this id.")
+        return retranscription_intent.view(conn, store, row, now_ms)
 
 
 class TranscriptComparisonCreate(BaseModel):

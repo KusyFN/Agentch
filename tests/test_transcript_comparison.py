@@ -359,11 +359,14 @@ def test_version_13_archive_upgrades_unchanged(harness: Harness, transcribed: An
     init_db(db)  # idempotent reopen
     conn = sqlite3.connect(db)
     try:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 14
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 15
         assert conn.execute("SELECT COUNT(*) FROM transcript_comparisons").fetchone()[0] == 0
     finally:
         conn.close()
-    after = [line for line in _dump(harness, exclude=("schema_meta",)) if "transcript_comparisons" not in line]
-    assert after == [line for line in before if "transcript_comparisons" not in line]
+    def legacy(lines: list[str]) -> list[str]:
+        return [line for line in lines if "transcript_comparisons" not in line and "retranscription_intents" not in line]
+
+    after = legacy(_dump(harness, exclude=("schema_meta",)))
+    assert after == legacy(before)
     segments = [r[0] for r in _sql(harness, "SELECT id FROM segments WHERE recording_id = ? ORDER BY id", (rid,))]
     assert _register(harness, rid, segments[0])["changed"] is True

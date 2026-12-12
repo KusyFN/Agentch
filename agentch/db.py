@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -785,6 +785,74 @@ BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recor
 
 SCHEMA += COMPARISON_SCHEMA
 
+# Schema 15: admin re-transcription intents (FR-03.4 intent slice, see agentch.retranscription_intent). An
+# admin explicitly records that a second transcription of ONE existing, intact segment is wanted. It is a
+# record only: nothing reads it to run anything (no queue, worker, provider, retry or result). Holds ids,
+# offsets, counters and hashes only: no transcript text, notes, paths, credentials or raw idempotency keys
+# (key_sha256 is SHA-256 over a domain prefix and the key). Pinned source evidence: the segment's latest
+# revision version, chunk index and recording-timeline offsets, the recording duration, the original
+# audio_files row id and recorded byte size, the intake content hash and the audio deadline. At most one
+# intent per (segment, source revision version), across keys. Rows are immutable and are deleted only with
+# their segment (segment or recording erasure and the erasure manifest, explicitly; ON DELETE CASCADE as a
+# backstop). original_audio_file_id is deliberately not a foreign key: it is pinned evidence, and audio rows
+# are only soft-deleted. Every insert and delete bumps the recording's transcript_mutations counter, so an
+# earlier erasure preview goes stale. The guard refuses an erased recording/segment, a segment of another
+# recording, a stale revision, offsets that differ from the segment or exceed 120 s / the duration, a purged
+# or expired recording (created_at_ms at or after the deadline) and an original that is not the single live one.
+INTENT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS retranscription_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('rti_' + 32 hex), never derived from content.
+    intent_id TEXT NOT NULL UNIQUE CHECK (length(intent_id) = 36 AND intent_id GLOB 'rti_*'),
+    key_sha256 TEXT NOT NULL UNIQUE CHECK (length(key_sha256) = 64),
+    recording_id TEXT NOT NULL,
+    segment_id INTEGER NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    source_revision_version INTEGER NOT NULL CHECK (source_revision_version >= 0),
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    start_ms INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms AND end_ms - start_ms <= 120000),
+    recording_duration_ms INTEGER NOT NULL CHECK (recording_duration_ms >= end_ms),
+    original_audio_file_id INTEGER NOT NULL,
+    original_byte_size INTEGER NOT NULL CHECK (original_byte_size > 0),
+    content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64),
+    audio_expires_at_ms INTEGER NOT NULL CHECK (audio_expires_at_ms > created_at_ms),
+    created_at_ms INTEGER NOT NULL,
+    created_by_token_id INTEGER REFERENCES api_tokens(id),
+    UNIQUE (segment_id, source_revision_version)
+);
+CREATE INDEX IF NOT EXISTS retranscription_intents_recording ON retranscription_intents(recording_id);
+CREATE TRIGGER IF NOT EXISTS retranscription_intents_no_update BEFORE UPDATE ON retranscription_intents
+BEGIN SELECT RAISE(ABORT, 'retranscription_intents rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS retranscription_intents_guard BEFORE INSERT ON retranscription_intents
+WHEN NOT EXISTS (SELECT 1 FROM segments AS s JOIN chunks AS c ON c.id = s.chunk_id
+                 WHERE s.id = NEW.segment_id AND s.recording_id = NEW.recording_id AND c.recording_id = NEW.recording_id
+                       AND c.chunk_index = NEW.chunk_index AND s.start_ms = NEW.start_ms AND s.end_ms = NEW.end_ms
+                       AND c.start_ms <= NEW.start_ms AND NEW.end_ms <= c.end_ms)
+     OR NOT EXISTS (SELECT 1 FROM recordings AS r WHERE r.id = NEW.recording_id AND r.status = 'transcribed'
+                    AND r.audio_purged_at_ms IS NULL AND r.audio_expires_at_ms = NEW.audio_expires_at_ms
+                    AND r.content_sha256 = NEW.content_sha256 AND r.duration_ms = NEW.recording_duration_ms
+                    AND r.byte_size = NEW.original_byte_size)
+     OR NOT EXISTS (SELECT 1 FROM audio_files AS a WHERE a.id = NEW.original_audio_file_id
+                    AND a.recording_id = NEW.recording_id AND a.kind = 'original' AND a.deleted_at_ms IS NULL
+                    AND a.byte_size = NEW.original_byte_size)
+     OR (SELECT COUNT(*) FROM audio_files AS a WHERE a.recording_id = NEW.recording_id AND a.kind = 'original'
+         AND a.deleted_at_ms IS NULL) <> 1
+     OR EXISTS (SELECT 1 FROM transcript_erasures WHERE recording_id = NEW.recording_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE segment_id = NEW.segment_id)
+     OR EXISTS (SELECT 1 FROM segment_erasures WHERE recording_id = NEW.recording_id)
+     OR NEW.source_revision_version IS NOT (SELECT COALESCE(MAX(x.version), 0) FROM segment_revisions AS x
+                                            WHERE x.segment_id = NEW.segment_id)
+BEGIN SELECT RAISE(ABORT, 'an intent needs a current, intact, unexpired segment of this recording'); END;
+CREATE TRIGGER IF NOT EXISTS retranscription_intents_mutation_insert AFTER INSERT ON retranscription_intents
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (NEW.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+CREATE TRIGGER IF NOT EXISTS retranscription_intents_mutation_delete AFTER DELETE ON retranscription_intents
+BEGIN INSERT INTO transcript_mutations (recording_id, counter) VALUES (OLD.recording_id, 1)
+      ON CONFLICT (recording_id) DO UPDATE SET counter = counter + 1; END;
+"""
+
+SCHEMA += INTENT_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -836,7 +904,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -13 database to 14 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -14 database to 15 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -965,6 +1033,11 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # existing row changes; no comparison exists until an admin registers one explicitly.
             _execute_statements(conn, COMPARISON_SCHEMA, "schema 14")
             version = 14
+        if version == 14:
+            # 14 -> 15 adds the empty retranscription_intents table and its triggers in this transaction. No
+            # existing row changes; no intent exists until an admin records one explicitly.
+            _execute_statements(conn, INTENT_SCHEMA, "schema 15")
+            version = 15
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 
