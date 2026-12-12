@@ -95,7 +95,7 @@ EVIDENCE_RULES = (
     "Display names, speaker labels (A-Z) and speaker_id are recording-local and are not evidence of identity; "
     "first-person wording is not either. A segment's chunk_speaker is narrower still: it only groups segments "
     "of the same chunk_index, so never treat equal ordinals in different chunks or recordings as one person. "
-    "Only confirmed_person (search_confirmed_person, or include_person) is cross-recording identity: an admin explicitly "
+    "Only confirmed_person (search_confirmed_person) is cross-recording identity: an admin explicitly "
     "linked that speaker slot to that person_id. A null confirmed_person means unconfirmed, not a different person.\n"
     "3. Tasks: a task candidate is extracted, not confirmed. Only review.state 'accepted' means an admin accepted it; "
     "'pending' is unreviewed.\n"
@@ -122,15 +122,6 @@ TOOLS = (
                 "to_date": _DATE,
                 "speaker_label": {"type": "string", "description": "A-Z, or 'unknown'"},
                 "speaker_name": {"type": "string", "description": "Exact admin-assigned speaker name"},
-                # Schema 17, opt-in: omitted, the request and the response are exactly as before.
-                "person_id": {
-                    "type": "string",
-                    "description": "per_<32 hex> from list_confirmed_people: only speech an admin confirmed as this person",
-                },
-                "include_person": {
-                    "type": "boolean",
-                    "description": "Add confirmed_person (admin-confirmed person_id and display_name, or null) per result",
-                },
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "offset": {"type": "integer", "minimum": 0},
                 "text_source": {
@@ -151,7 +142,7 @@ TOOLS = (
         to_request=lambda a: (
             "/v1/search",
             {"q": a.get("query"), **_pick(
-                a, "from_date", "to_date", "speaker_label", "speaker_name", "person_id", "include_person", "limit",
+                a, "from_date", "to_date", "speaker_label", "speaker_name", "limit",
                 "offset", "text_source", "order",
             )},
         ),

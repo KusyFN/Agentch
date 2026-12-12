@@ -449,9 +449,7 @@ def test_mcp_lists_people_and_searches_by_person_with_id_and_name_only(harness: 
     assert found["results"][0]["confirmed_person"]["person_id"] == alpha["person_id"]
     default = call("search_transcripts", {"query": "。"})
     assert len(default["results"]) == 2 and all("confirmed_person" not in r for r in default["results"])
-    opted = call("search_transcripts", {"query": "。", "include_person": True})
-    assert sorted(bool(r["confirmed_person"]) for r in opted["results"]) == [False, True]
-    assert PRIVATE_NOTE not in json.dumps([listed, found, opted])
+    assert PRIVATE_NOTE not in json.dumps([listed, found, default])
 
     # Malformed and unknown ids are tool errors, never a silent unfiltered search.
     for person_id in ("Person Alpha", None):
