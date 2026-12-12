@@ -481,3 +481,43 @@ jobs:
               down --volumes --remove-orphans --rmi local --timeout 20 || true
           fi
           rm -rf "${CI_DIR:-/nonexistent}"
+
+  auday-async-compose-smoke:
+    # Separate job and Compose project: the async overlay's durable restart and duplicate-upload
+    # behavior with the fake provider and a generated tone. Loopback only; no OpenAI key, no repository
+    # secret, no external audio or user. Driver: scripts/auday_async_compose_smoke.py (stdlib only).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OPENAI_API_KEY: ""
+      OPENAI_API_KEY_FILE: ""
+      AGENTCH_OPENAI_API_KEY_SECRET_FILE: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create a throwaway result-key file readable only by the api UID
+        run: |
+          set -euo pipefail
+          dir="${RUNNER_TEMP}/agentch-async-ci"
+          mkdir -p "$dir/work"
+          # Generated here, never printed, never committed; owned by UID 10001 (the api user), mode 0400.
+          (umask 077 && python3 -c "import secrets; print(secrets.token_hex(32))" > "$dir/result.key")
+          sudo chown 10001:10001 "$dir/result.key"
+          sudo chmod 0400 "$dir/result.key"
+          {
+            echo "ASYNC_DIR=$dir"
+            echo "ASYNC_PROJECT=agentch-ci-async-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_ENV"
+
+      - name: Async overlay restart and duplicate-upload smoke
+        timeout-minutes: 15
+        run: |
+          python3 scripts/auday_async_compose_smoke.py --project "$ASYNC_PROJECT" \
+            --key-file "$ASYNC_DIR/result.key" --work-dir "$ASYNC_DIR/work" --port 18081
+
+      - name: Remove the synthetic result key
+        if: always()
+        run: |
+          rm -f -- "${RUNNER_TEMP}/agentch-async-ci/result.key"

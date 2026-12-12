@@ -138,6 +138,22 @@ bearer of the same active ingest token that uploaded. 200 body as in sync mode
 * **Pending verification:** whether the Auday app actually retries this way, and resumes polling after an
   app/device restart, has not been verified on a real device.
 
+## CI Compose smoke (synthetic)
+
+The `auday-async-compose-smoke` job in `.github/workflows/compose-smoke.yml` runs
+`scripts/auday_async_compose_smoke.py` against the real base + async overlay under a new throwaway
+Compose project and volume, on loopback, with the fake provider, a generated tone and a throwaway key
+(owned by UID 10001, mode 0400, deleted afterwards). It checks that only the api mounts the key, that
+an upload with the worker not yet started gets 202/`queued`/409, that the task, status and receipt
+survive an api restart, that a duplicate upload returns the same receipt without a new recording, job
+or task, that wrong result tokens and another ingest token get 404, and that after the worker
+completes the task the result is byte-identical across api and worker restarts.
+
+**What it does not prove:** that a real Auday device uploads automatically, works while the iPhone is
+locked, copes with real networks or a TLS proxy, or retries and resumes polling after an app or device
+restart. The smoke's "duplicate upload" and "restart" are server-side simulations; the client behavior
+listed under *Pending verification* above is still unverified.
+
 ## Offline staging acceptance
 
 Use a dedicated private instance, `AGENTCH_TRANSCRIPTION_PROVIDER=fake`, a throwaway data volume, a
