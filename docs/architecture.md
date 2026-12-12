@@ -25,6 +25,7 @@ device / manual upload
 | `agentch/providers.py` | `FakeTranscriptionProvider` (default for tests) and `OpenAITranscriptionProvider`. |
 | `agentch/diarization.py` | The `Diarizer` protocol, stable A/B labelling, PCM normalization, diarizer result validation and conservative turn-to-segment alignment. |
 | `agentch/diarizer_sherpa.py` | Optional local sherpa-onnx diarizer (off by default, short recordings only). |
+| `agentch/pcm_windows.py` | Building block only, not wired into the worker or any diarizer: lazily cuts a contiguous 16 kHz mono int16 `PcmBlock` stream into overlapping half-open sample windows (default 60 s, 4 s overlap; ≤ 300 s per window, ≤ 18 h source, explicit window-count cap, overlap ≤ half a window) with one fixed buffer. Overlap is model context only, not ownership, citation or dedup; windows are provisional until the source ends cleanly, and nothing is persisted. It does not diarize, link speakers across windows or imply any quality. |
 | `agentch/task_extraction.py` | Rule-based task candidates. |
 | `agentch/retention.py` | Purges audio at expiry. |
 | `agentch/retention_daemon.py` | `agentch retention`: startup + periodic purge independent of API and worker. |
