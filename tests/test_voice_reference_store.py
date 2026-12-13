@@ -3,8 +3,8 @@
 Every store is a new SQLite file under ``tmp_path``. The payload is a fixed ASCII dummy, not a vector; each test
 uses an ephemeral random key that is never written anywhere. ``FakeTrustedSource`` and ``FakeClock`` are
 independent in-memory test fakes, kept outside the SQLite file so copying or restoring the file cannot change them.
-Consent rows and applied stops are written by raw SQL here, as controlled fixtures, because the library does not
-implement provisioning or stop application.
+Consent rows and applied stops are written by raw SQL here, as controlled fixtures: the library does not implement
+provisioning, and stop application through the witness is tested in test_voice_reference_revocation_witness.py.
 """
 
 from __future__ import annotations

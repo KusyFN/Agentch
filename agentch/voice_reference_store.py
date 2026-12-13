@@ -34,11 +34,17 @@ The trusted source must belong to this deployment and live outside every file th
 this module cannot prove that. The rechecks narrow, but do not remove, races with other systems: a stop published
 after the last recheck is not seen by a caller that already holds the bytes.
 
+Applying stops
+--------------
+:meth:`ReferenceStore.apply_consent_revocation` applies one published ``consent_revoked`` stop: tombstones, the
+consent revocation, envelope deletion and the applied checkpoint commit together, and only directly after the
+stop's predecessor. It does not decide whether the stop is on the trusted chain; replay with
+``agentch.voice_reference_revocation_witness.replay_stops`` reads stops from the witness and calls it.
+
 Not implemented here
 --------------------
-Consent provisioning, applying stops (tombstones, revocations, checkpoint advance), reconciliation and replay,
-erasure, sweeping, key management and rotation. No claim of secure deletion is made: SQLite may keep old pages, and
-Python cannot wipe the returned bytes.
+Consent provisioning, other stop kinds, erasure, sweeping, key management and rotation. No claim of secure
+deletion is made: SQLite may keep old pages, and Python cannot wipe the returned bytes.
 """
 
 from __future__ import annotations
@@ -55,6 +61,7 @@ from typing import Protocol
 from agentch.voice_match_preview import ExtractorSpec
 from agentch.voice_reference_eligibility import (
     ALLOWED,
+    CONSENT_ID_PATTERN,
     REFERENCE_ID_PATTERN,
     EligibilityDecision,
     LedgerCheckpoint,
@@ -125,6 +132,8 @@ _BINDING_COLUMNS = (
 )
 _STORE_ID = re.compile(STORE_ID_PATTERN)
 _REFERENCE_ID = re.compile(REFERENCE_ID_PATTERN)
+_CONSENT_ID = re.compile(CONSENT_ID_PATTERN)
+STOP_REASON_CONSENT_REVOKED = "consent_revoked"  # one of ENDED_REASONS; the tombstone reason this stop writes
 # A snapshot leaves out a reference refused for one of these reasons: it is simply not authorized for the request.
 # ledger_not_current is not among them, because every snapshot decision runs against a stamp already checked equal
 # to the applied checkpoint; seeing it would mean the whole decision is not current.
@@ -133,6 +142,20 @@ _PER_REFERENCE_REFUSALS = frozenset(REFUSAL_CODES) - {"ledger_not_current"}
 
 class ReferenceStoreError(RuntimeError):
     """The file cannot be created or opened as an initialized store. Fixed messages: no path, id or key."""
+
+
+class StopNotApplicable(ReferenceStoreError):
+    """A stop is malformed or does not directly follow this file's applied checkpoint. Nothing was written."""
+
+
+@dataclass(frozen=True)
+class ConsentRevocationStop:
+    """One published stop as read from the trusted witness: revoke one consent and advance the checkpoint."""
+
+    consent_id: str
+    revoked_at_ms: int            # the witness's publication time; becomes the revocation and tombstone time
+    previous: LedgerCheckpoint    # the chain checkpoint this stop follows
+    checkpoint: LedgerCheckpoint  # the chain checkpoint after this stop; previous.sequence + 1
 
 
 @dataclass(frozen=True)
@@ -253,6 +276,10 @@ class ReferenceStore:
         self._store_id = store_id
         self._source = source
         self._clock_ms = clock_ms
+
+    @property
+    def store_id(self) -> str:
+        return self._store_id
 
     def close(self) -> None:
         self._conn.close()
@@ -389,6 +416,63 @@ class ReferenceStore:
         finally:
             self._conn.execute("COMMIT")  # read-only: ends the snapshot
         return EligibilityDecision(allowed=True, code=ALLOWED)
+
+    # --- applying published stops --------------------------------------------------------------------------------
+
+    def applied_checkpoint(self) -> LedgerCheckpoint:
+        """This file's applied checkpoint, read in its own transaction. Raises StopNotApplicable if malformed."""
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            applied = self._applied()
+        except _Denied:
+            raise StopNotApplicable("applied checkpoint is missing or duplicated") from None
+        finally:
+            self._conn.execute("COMMIT")  # read-only: ends the snapshot
+        if not _checkpoint_is_well_formed(applied):
+            raise StopNotApplicable("applied checkpoint is malformed")
+        return applied
+
+    def apply_consent_revocation(self, stop: ConsentRevocationStop) -> bool:
+        """Applies one published stop in one write transaction. True if applied, False if exactly it already was.
+
+        In one COMMIT: every reference of the consent without a tombstone gets one (reason ``consent_revoked``),
+        the consent row, if this file has it, is marked revoked, those references' envelopes are deleted, and the
+        applied checkpoint becomes ``stop.checkpoint``. A stop for a consent this file never held still advances
+        the checkpoint, so the chain stays continuous. Raises StopNotApplicable, writing nothing, if the stop is
+        malformed or the applied checkpoint is neither ``stop.previous`` nor ``stop.checkpoint``.
+
+        This method trusts its caller to pass stops read from the witness chain. A forged stop leaves this file
+        ahead of the authority, and every later access is then refused with ``checkpoint_mismatch``.
+        """
+        _check_stop(stop)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            applied = self._applied()
+            if applied == stop.checkpoint:
+                self._conn.execute("COMMIT")
+                return False
+            if applied != stop.previous:
+                raise StopNotApplicable("stop does not directly follow the applied checkpoint")
+            self._conn.execute(
+                "INSERT INTO vrs_tombstones SELECT reference_id, ?, ? FROM vrs_references WHERE consent_id = ?"
+                " AND reference_id NOT IN (SELECT reference_id FROM vrs_tombstones)",
+                (STOP_REASON_CONSENT_REVOKED, stop.revoked_at_ms, stop.consent_id),
+            )
+            self._conn.execute("UPDATE vrs_consents SET revoked_at_ms = ? WHERE consent_id = ?"
+                               " AND revoked_at_ms IS NULL", (stop.revoked_at_ms, stop.consent_id))
+            self._conn.execute(f"DELETE FROM {ENVELOPE_TABLE} WHERE reference_id IN"
+                               " (SELECT reference_id FROM vrs_references WHERE consent_id = ?)", (stop.consent_id,))
+            self._conn.execute("UPDATE vrs_applied_checkpoint SET sequence = ?, digest = ?",
+                               (stop.checkpoint.sequence, stop.checkpoint.digest))
+            self._conn.execute("COMMIT")
+        except _Denied:
+            self._conn.execute("ROLLBACK")
+            raise StopNotApplicable("applied checkpoint is missing or duplicated") from None
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return True
 
     # --- decisions: they read metadata only, never the envelope table --------------------------------------------
 
@@ -527,6 +611,18 @@ def _open_selected(envelope: bytes, binding: ReferenceBinding, *, key: bytes, ke
         return open_reference_payload(envelope, binding, key=key, key_id=key_id)
     except ReferenceEnvelopeOpenError:
         raise _Denied("envelope_rejected") from None
+
+
+def _check_stop(stop: object) -> None:
+    well_formed = (
+        isinstance(stop, ConsentRevocationStop)
+        and isinstance(stop.consent_id, str) and _CONSENT_ID.fullmatch(stop.consent_id) is not None
+        and _is_ms(stop.revoked_at_ms)
+        and _checkpoint_is_well_formed(stop.previous) and _checkpoint_is_well_formed(stop.checkpoint)
+        and stop.checkpoint.sequence == stop.previous.sequence + 1
+    )
+    if not well_formed:
+        raise StopNotApplicable("stop is malformed")
 
 
 def _check_max_references(max_references: object) -> None:
