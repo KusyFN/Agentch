@@ -5,11 +5,16 @@ name: Voice reference pilot image smoke
 #   1. the installed extras import and work without a network (sherpa-onnx native module, AESGCM),
 #   2. the operator CLI refuses `init` while the pilot is switched off and writes nothing,
 #   3. `init --create-key`, a refused second `init` and `replay` on a generated, empty archive with
-#      separate archive, store, witness, key, model and config mounts under RUNNER_TEMP.
-# No model is downloaded: the model mount holds generated placeholder bytes that `init` never opens.
-# No enrollment, candidate or real audio runs. The generated key is never printed; the last step
-# checks that no log contains it. No secret, token, cache or artifact is used, and every file and
-# the image are deleted at the end. The default `runtime` stage is checked statically, not built.
+#      separate archive, store, witness, key, model and config mounts under RUNNER_TEMP,
+#   4. the SYNTHETIC chunk-hint end-to-end tests (tests/test_voice_chunk_hint_pilot.py) inside a CI-only
+#      test layer built FROM that image (ci/voice-chunk-hint-e2e/Dockerfile: + pytest + tests/), with
+#      no bind mount at all, a size-limited /tmp tmpfs and a tiny read-only /data tmpfs. Tones, a mocked provider transport and a
+#      deterministic embedding stand-in; this checks wiring on Linux x86_64, not voice accuracy.
+# No model is downloaded: the model mount holds generated placeholder bytes that `init` never opens,
+# and the test layer never loads a model. No real audio runs. The generated key is never printed;
+# a later step checks that no log contains it. No secret, token, cache or artifact is used, nothing
+# is pushed, and every file and both images are deleted at the end. The default `runtime` stage is
+# checked statically, not built.
 on:
   pull_request:
     paths:
@@ -22,6 +27,15 @@ on:
       - agentch/db.py
       - agentch/voice_*.py
       - agentch/diarizer_sherpa.py
+      - agentch/worker.py
+      - agentch/providers.py
+      - ci/voice-chunk-hint-e2e/**
+      - tests/conftest.py
+      - tests/test_voice_*.py
+      - tests/test_segment_erasure.py
+      - tests/test_speakers_and_tasks.py
+      - tests/test_streaming_worker.py
+      - tests/test_transcript_erasure.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,11 +45,13 @@ concurrency:
 jobs:
   voice-reference-pilot-image-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       OPENAI_API_KEY: ""
       OPENAI_API_KEY_FILE: ""
       IMAGE: agentch-voice-reference-pilot:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      # Local-only tag of the CI test layer; it is never pushed (no registry login exists in this job).
+      TEST_IMAGE: agentch-voice-reference-pilot-tests:ci-${{ github.run_id }}-${{ github.run_attempt }}
       CTR_PREFIX: agentch-vrp-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -262,9 +278,78 @@ jobs:
           sys.exit(0 if all(checks.values()) else 1)
           PY
 
-      - name: Remove this run's containers, image and generated files
+      - name: Build the CI-only test layer on the pilot image (pytest + tests/, never pushed)
+        run: |
+          set -euo pipefail
+          # A dedicated build context: only the CI Dockerfile and a copy of tests/. The repository root (and its
+          # .dockerignore, which keeps tests/ out of production builds) is not the context.
+          ctx="$RUNNER_TEMP/vrp-e2e-context"
+          mkdir -m 0700 "$ctx"
+          cp ci/voice-chunk-hint-e2e/Dockerfile "$ctx/Dockerfile"
+          cp -R tests "$ctx/tests"
+          timeout 300s docker build --build-arg "PILOT_IMAGE=$IMAGE" --tag "$TEST_IMAGE" "$ctx"
+          docker image inspect "$TEST_IMAGE" > "$RUNNER_TEMP/vrp-e2e-image.json"
+          python3 -I - "$RUNNER_TEMP/vrp-e2e-image.json" "$RUNNER_TEMP/vrp-image.json" <<'PY'
+          import json, sys
+          (img,), (pilot,) = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+          cfg = img["Config"]
+          assert cfg["User"] == "agentch", cfg["User"]
+          env = dict(e.split("=", 1) for e in cfg["Env"])
+          added = set(cfg["Env"]) - set(pilot["Config"]["Env"])
+          assert added == {"AGENTCH_REQUIRE_VOICE_REFERENCES=1"}, sorted(added)
+          assert not [k for k in env if k.startswith(("OPENAI", "AGENTCH_"))
+                      and any(w in k for w in ("KEY", "TOKEN", "SECRET"))], sorted(env)
+          assert not img.get("RepoDigests"), "the test layer must stay local"
+          print("test layer OK: user agentch, only the require-extras switch added, local only")
+          PY
+
+      - name: Offline synthetic chunk-hint end-to-end tests (no bind mount, tmpfs only)
+        run: |
+          set -euo pipefail
+          logs="$VRP_ROOT/logs"
+          # Same restrictions as the pilot runs, with more memory and /tmp for pytest's synthetic worlds.
+          harden=(--pull never --network none --user 10001:10001 --read-only --cap-drop ALL
+                  --security-opt no-new-privileges:true --pids-limit 64 --memory 1g --memory-swap 1g
+                  --cpus 1.0 --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=512m"
+                  --tmpfs "/data:ro,noexec,nosuid,nodev,size=1m" --restart no
+                  --log-driver json-file --log-opt max-size=4m --log-opt max-file=1)
+          name="$CTR_PREFIX-chunk-hint-e2e"
+          docker run --detach --name "$name" "${harden[@]}" "$TEST_IMAGE" > /dev/null
+          rc=$(timeout 600s docker wait "$name") || { echo "$name did not exit in time"; exit 1; }
+          docker logs "$name" > "$logs/e2e.out" 2> "$logs/e2e.err"
+          docker inspect "$name" > "$logs/e2e.inspect.json"
+          docker rm "$name" > /dev/null
+          cat "$logs/e2e.out" "$logs/e2e.err"
+          python3 -I - "$logs/e2e.inspect.json" "$RUNNER_TEMP/vrp-e2e-image.json" <<'PY'
+          import json, sys
+          (c,), (img,) = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+          host = c["HostConfig"]
+          assert host["NetworkMode"] == "none" and set(c["NetworkSettings"]["Networks"] or {}) <= {"none"}
+          assert not host["PortBindings"] and host["PublishAllPorts"] is False
+          assert c["Config"]["User"] == "10001:10001" and host["ReadonlyRootfs"] is True
+          assert host["Privileged"] is False and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+          assert "no-new-privileges:true" in (host["SecurityOpt"] or [])
+          assert host["Memory"] == 1024 ** 3 and host["PidsLimit"] == 64 and host["NanoCpus"] == 10 ** 9
+          # No host path and no named or anonymous volume: the only writable place is the /tmp tmpfs.
+          assert not host["Binds"] and all(m["Type"] == "tmpfs" and m["Destination"] in {"/tmp", "/data"}
+                                         for m in c["Mounts"]), c["Mounts"]
+          assert set(host["Tmpfs"] or {}) == {"/tmp", "/data"}, host["Tmpfs"]
+          assert "ro" in host["Tmpfs"]["/data"].split(",")
+          assert sorted(c["Config"]["Env"]) == sorted(img["Config"]["Env"]), "unexpected environment"
+          print("e2e container OK: offline, uid 10001, read-only root, no bind or volumes, /tmp and read-only /data tmpfs")
+          PY
+          [ "$rc" = 0 ] || { echo "chunk-hint tests exited $rc"; exit 1; }
+          # Every collected test must have run and passed: no skip, xfail, deselection, error or failure.
+          summary=$(tail -n 1 "$logs/e2e.out")
+          [[ "$summary" =~ ^[0-9]+\ passed(,\ [0-9]+\ warnings?)?\ in\ [0-9.]+s ]] \
+            || { echo "unexpected pytest summary: $summary"; exit 1; }
+          echo "chunk-hint e2e: $summary"
+
+      - name: Remove this run's containers, images and generated files
         if: always()
         run: |
           docker ps -aq --filter "name=^${CTR_PREFIX}-" | xargs -r docker rm -f || true
+          docker image rm -f "$TEST_IMAGE" || true
           docker image rm -f "$IMAGE" || true
-          sudo rm -rf -- "$RUNNER_TEMP/vrp-smoke" "$RUNNER_TEMP/vrp-image.json"
+          sudo rm -rf -- "$RUNNER_TEMP/vrp-smoke" "$RUNNER_TEMP/vrp-image.json" \
+            "$RUNNER_TEMP/vrp-e2e-context" "$RUNNER_TEMP/vrp-e2e-image.json"

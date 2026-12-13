@@ -70,6 +70,7 @@ SPEC = ExtractorSpec(namespace="synthetic.voice.v1", fingerprint="ce" * 32, dime
 DIRECTIONS = {X_HZ: np.array([1.0, 1, 1, 1, 0, 0, 0, 0]), Y_HZ: np.array([0.0, 0, 0, 0, 1, 1, 1, 1])}
 CONSENT_X = "vrc_" + "c7" * 16
 CONSENT_Y = "vrc_" + "c8" * 16
+STOP_X = "vst_" + "d7" * 16
 REFS = {"x1": "vrr_" + "b1" * 16, "x2": "vrr_" + "b2" * 16, "y1": "vrr_" + "b3" * 16, "y2": "vrr_" + "b4" * 16}
 # Every provider segment has the same words, so nothing but the ordinal can tell them apart.
 SAME_TEXT = "了解です。"
@@ -415,6 +416,22 @@ def test_an_erased_hinted_segment_or_transcript_refuses(world: HintWorld) -> Non
                                erasure_token(world.harness, world.query_recording))
     assert response.status_code == 200, response.text
     assert world.hint(1, 1)[1]["code"] == "recording_not_ready"
+
+
+def test_revoking_one_persons_consent_withdraws_only_their_hint_proposals(world: HintWorld) -> None:
+    # Voice X's references are tombstoned; voice Y's stay. The X-voice spans must not fall back to any name, the
+    # Y-voice spans are unaffected, and the archive still holds no speaker decision.
+    before = world.archive_state()
+    code, result, _ = world.pilot.pilot("revoke-consent", "--consent-id", CONSENT_X, "--confirm-consent", CONSENT_X,
+                                        "--stop-id", STOP_X)
+    assert code == 0 and result["code"] == "consent_revoked", result
+    assert world.pilot.pilot("replay")[1]["code"] == "caught_up"
+    person_y = world.person_y["person_id"]
+    for (chunk_index, ordinal), voice in VOICE_OF.items():
+        result = world.hint(chunk_index, ordinal)[1]
+        expected = (False, "no_match", None) if voice == X_HZ else (True, "candidate", person_y)
+        assert (result["ok"], result["code"], result["candidate_person_id"]) == expected, result
+    assert world.archive_state() == before
 
 
 def test_expired_audio_refuses(world: HintWorld) -> None:
