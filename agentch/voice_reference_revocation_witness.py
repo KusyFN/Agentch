@@ -1,6 +1,7 @@
 """Local revocation checkpoint witness for the encrypted voice reference store (Issue #66, library only).
 
-Nothing in the worker, API, MCP server, CLI or scheduler imports this module. It adds no setting, route, default,
+Nothing in the worker, API, MCP server or scheduler imports this module; only the default-off operator pilot
+(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route, default,
 dependency, key or schedule, and it never touches the main Agentch database or any recording archive.
 
 What it is

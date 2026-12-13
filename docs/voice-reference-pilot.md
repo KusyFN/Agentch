@@ -1,0 +1,168 @@
+# Voice reference operator pilot (Issue #66, local CLI, off by default)
+
+[日本語](voice-reference-pilot.ja.md)
+
+`agentch voice-reference-pilot` lets one operator, on the host that owns the archive, run the retained voice
+reference steps by hand. It connects the existing library gates. It does not add a policy of its own:
+
+| Step | Library it calls |
+| --- | --- |
+| `init` | [revocation witness](voice-reference-revocation-witness.md), then the [encrypted store](voice-reference-store.md) |
+| `authorize-retention` | `ReferenceStore.register_consent` (consent B), after checking one named and confirmed [intent](voice-reference-intents.md) |
+| `enroll` | [`enroll_reference`](voice-reference-enrollment.md) with the bounded local extractor |
+| `candidate` | [`propose_speaker_candidate`](voice-speaker-candidate.md) with the [archive-checked store source](voice-reference-snapshot.md) |
+| `revoke-consent` | `RevocationWitness.publish_consent_revocation`, then `replay_stops` |
+| `replay` | `replay_stops` |
+
+What it does **not** do:
+
+- It adds no HTTP route, worker step, scheduler or background assignment. Nothing runs unless an operator types a
+  command.
+- It never links, names or relabels a speaker. `candidate` prints a proposal that an admin checks and, if correct,
+  confirms through the existing link operation.
+- It sends nothing over the network. Audio, vectors and the key stay on the host.
+- It does not change any production default. Without a pilot config that says `"enabled": true` and
+  `AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1`, every step except `revoke-consent`, `replay` and `new-id` refuses
+  before it touches a file.
+
+## Before you start
+
+- Install the optional extras: `pip install 'agentch[voice-references,diarization]'`. `diarization` provides
+  sherpa-onnx for the embedding model. Agentch never downloads a model.
+- Put one embedding `.onnx` file in a directory that only you can write, and record its SHA-256
+  (`shasum -a 256 model.onnx`).
+- The archive must exist and run the current schema. The pilot never creates or migrates it.
+- Intents are granted through the existing admin API, as before (`docs/voice-reference-intents.md`). The pilot does
+  not grant or revoke intents.
+- Use synthetic data until the pilot has been reviewed for real people. Do not test with real recordings or names.
+
+## 1. Choose three separate directories
+
+| Directory | Holds | Backup rule |
+| --- | --- | --- |
+| store directory | `voice-reference-store.sqlite3` | May be backed up with the archive. |
+| witness directory | `voice-reference-revocation-witness.sqlite3` | A separate restore domain. Never restore it from a backup and never over a newer copy. |
+| key directory | the 32-byte key file | Never in the same backup as the store. |
+
+Every path must be absolute and free of symbolic links. On macOS, write `/private/tmp/...`, not `/tmp/...`. The
+three directories and the archive data directory (`AGENTCH_DATA_DIR`) must be pairwise separate: none may lie inside
+another. The parent of each directory must exist; `init` creates the last component with mode `0700`.
+
+## 2. Write the pilot config
+
+```sh
+agentch voice-reference-pilot new-id store     # {"id": "vrs_..."}
+```
+
+```json
+{
+  "format": "agentch.voice-reference-pilot.v1",
+  "enabled": true,
+  "archive_data_dir": "/srv/agentch/data",
+  "store_id": "vrs_<32 hex digits from new-id>",
+  "store_dir": "/srv/agentch-voice/store",
+  "witness_dir": "/srv/agentch-witness/witness",
+  "key_file": "/srv/agentch-keys/voice/pilot.key",
+  "key_id": "pilot-key-1",
+  "embedding_model": {"path": "/srv/agentch-models/speaker.onnx", "sha256": "<64 hex digits>"}
+}
+```
+
+Save it with `chmod 600` and make sure you own it. A config that someone else can write, a symbolic link, an unknown
+key or an `archive_data_dir` other than the running `AGENTCH_DATA_DIR` is refused. The last rule keeps one config from
+being used against another archive. `embedding_model.namespace` is optional.
+
+## 3. Turn the pilot on and initialize
+
+```sh
+export AGENTCH_DATA_DIR=/srv/agentch/data
+export AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1
+agentch voice-reference-pilot init --config pilot.json --create-key
+```
+
+`init` creates the witness first and the store second. `--create-key` writes 32 random bytes with mode `0600` and
+`O_EXCL`; it refuses an existing file and never prints the key. To use a key you already have, place it at `key_file`
+(exactly 32 raw bytes, mode `0600`) and omit `--create-key`. `init` never reuses an existing store or witness.
+
+## 4. Authorize retention for one exact source intent
+
+Record outside Agentch who agreed, when and how. Then run:
+
+```sh
+agentch voice-reference-pilot new-id consent
+agentch voice-reference-pilot authorize-retention --config pilot.json \
+  --consent-id vrc_... --person-id per_... \
+  --intent vri_... --confirm-intent vri_... \
+  --expires-at 2027-06-30T23:59:59+09:00 \
+  --purpose retain_reference --purpose suggest_for_human_review \
+  --subject-consented
+```
+
+The pilot refuses unless `--confirm-intent` repeats `--intent` exactly, the intent is usable now, and the intent's
+person is `--person-id`. Without `--subject-consented` it answers `explicit_consent_missing` and writes nothing. The
+store then refuses a consent the witness ever stopped, an expired date, or another purpose. A retry with the same
+values answers `changed: false`.
+
+## 5. Enroll
+
+```sh
+agentch voice-reference-pilot new-id reference
+agentch voice-reference-pilot enroll --config pilot.json \
+  --intent vri_... --confirm-intent vri_... --consent-id vrc_... --reference-id vrr_...
+```
+
+To retry after an error or a lost reply, run the same command with the same `--reference-id`: the answer is
+`already_enrolled`. One intent yields at most one reference. Each step replays missing witness stops before it writes.
+
+## 6. Ask for a candidate (read-only)
+
+```sh
+agentch voice-reference-pilot candidate --config pilot.json \
+  --recording-id rec_... --label A --start-cs 120 --end-cs 520
+```
+
+The span must be 3 to 15 s long, lie inside one transcript segment of that slot, overlap no other segment, and come
+from a retained chunk with writer commitments. A name is proposed only from references of at least two other source
+recordings, and only while every reference's original intent is still usable. `candidate` writes nothing and does
+not replay; if it answers `references_unavailable` after a restore, run `replay` first. The result shows
+`requires_human_confirmation: true` and `calibrated: false`.
+
+## 7. Revoke and replay
+
+```sh
+agentch voice-reference-pilot new-id stop
+agentch voice-reference-pilot revoke-consent --config pilot.json \
+  --consent-id vrc_... --confirm-consent vrc_... --stop-id vst_...
+agentch voice-reference-pilot replay --config pilot.json
+```
+
+`revoke-consent` publishes the stop to the witness first, then tombstones every reference of that consent and
+deletes their envelopes in the store. A retry with the same `--stop-id` is safe. These two steps also run when the
+pilot is disabled, so stopping retention never waits for a switch. Run `replay` after a restart or after restoring
+the store: a restored older store refuses every access until replay re-applies the stops.
+
+Revoking consent does not end the archive intent. To end it, revoke the intent through the admin API. The
+candidate step then refuses every set that still contains that reference.
+
+## Output and exit codes
+
+Each step prints one JSON object with ids and fixed codes only, never a key, vector, path or name.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Allowed (`ok: true`) |
+| 1 | A policy refused; see `code` |
+| 2 | Refused config, path, key file, input, or a disabled pilot. The refused step changed nothing, except the `revoke-consent` case under Known gaps. |
+
+## Known gaps
+
+- `init` can leave newly created empty directories or a new key file behind if a later step fails. Delete them or
+  run `init` again without `--create-key`.
+- If `revoke-consent` publishes the stop but cannot open the store, the stop stays published and every store access
+  is refused until `replay` succeeds.
+- Revoking an intent is not yet routed to the witness. The store keeps the reference until its consent is revoked;
+  the archive gate only blocks candidates in the meantime.
+- The query span is assumed to be single-speaker and clean once the transcript shows no overlapping segment. No
+  noise or speaker-count detector exists.
+- No real model, real recording or long-running deployment was exercised. The tests use a stand-in embedding
+  backend, synthetic tones and isolated SQLite files.

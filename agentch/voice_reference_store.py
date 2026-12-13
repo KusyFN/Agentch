@@ -1,6 +1,7 @@
 """Encrypted SQLite storage slice for retained voice references (Issue #66, library only, not wired in).
 
-Nothing in the worker, API, MCP server, CLI or scheduler imports this module. It adds no setting, route or default,
+Nothing in the worker, API, MCP server or scheduler imports this module; only the default-off operator pilot
+(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route or default,
 it never touches the main Agentch database, and it needs the optional ``voice-references`` extra (through
 ``agentch.voice_reference_envelope``). It is a storage integration library, not a production reference store.
 
