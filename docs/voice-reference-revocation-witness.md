@@ -1,70 +1,89 @@
-# Revocation witness recovery tests (Issue #66, tests only)
+# Local revocation witness (Issue #66, library only)
 
 [日本語](voice-reference-revocation-witness.ja.md)
 
-`tests/test_voice_reference_revocation_witness.py` is a **test-only** fixture. It is not a production witness,
-ledger or authority, and it must not be copied into `agentch/`. It adds no setting, route, schema migration, key
-management, dependency or default. It checks how the real encrypted [reference store](voice-reference-store.md)
-behaves when revocations come from a separate SQLite file and are applied, interrupted and replayed.
+`agentch/voice_reference_revocation_witness.py` is a local, independent witness for stops (revocations) of the
+[encrypted reference store](voice-reference-store.md). It replaces the earlier test-only stand-in. Nothing in the
+worker, API, MCP server, CLI or scheduler imports it. It adds no setting, route, default, dependency, key, schedule
+or deployment step, and it never reads the main Agentch database, a recording archive, audio or voice data.
 
-## What is modelled
+## What it stores
 
-- **Two files on one host.** Each test creates a data file for the real `ReferenceStore` and a separate witness
-  file under `tmp_path`. The witness refuses any path that resolves to the data file, including a symbolic link.
-  The payload is a fixed ASCII dummy, the key is a fixed test-only constant, and every id is synthetic.
-- **Explicit initialization.** `initialize_witness` creates a new file only, and records the store id and a
-  sequence-0 digest. `open_witness` never creates or repairs a file and never issues a new starting digest. It
-  refuses a missing file, a file that is not SQLite, a foreign schema, another store id, a dropped trigger or a
-  broken chain. The witness also refuses a stamp request for another store id.
-- **One append-only event type.** `consent_revoked` revokes one consent. Each event has a committed sequence, a
-  time from the injected clock, the previous digest and its own SHA-256 digest over a canonical encoding. Triggers
-  refuse updates and deletes. The digest chain detects damaged or reordered rows inside the witness file. It is
-  **not** authentication: anyone who can write the file can recompute every digest. Each witness operation uses
-  one short transaction with `synchronous = FULL`.
-- **The witness as the trusted source.** The witness implements `TrustedCheckpointSource`, so the store compares
-  its applied checkpoint with the latest witness checkpoint before any envelope access.
+- **One SQLite file in a caller-named directory.** The file is `voice-reference-revocation-witness.sqlite3`. The
+  caller passes the directory as an absolute path; there is no environment default. The directory must be a real
+  directory (not a symbolic link), owned by the current user and not writable by group or others. It must be
+  disjoint from the reference store's directory: neither may contain the other. The file itself must be a regular file owned by the current user, with no second hard link and no write
+  permission for group or others.
+- **Identity.** The file records the store id, a random witness nonce and the initialization time. The genesis
+  digest covers all three, so a deleted and re-initialized witness never reproduces an earlier chain.
+- **An append-only chain of stops.** The only stop kind is `consent_revoked`, one consent per stop. Each stop has a
+  caller-chosen stop id (`vst_` and 32 hex digits), a sequence, the witness clock time, the previous digest and its
+  own SHA-256 digest. Triggers refuse updates and deletes of stops and of the identity row.
 
-## Flow
+## Operations
 
-1. `revoke_consent` (the test entry point) commits the event to the witness first.
-2. Then one controlled fixture transaction on the data file writes the tombstones, marks the consent revoked,
-   deletes the sealed envelopes of that consent and sets the applied checkpoint. All four commit together. The
-   library does not apply stops, so this fixture writes the store's tables directly.
-3. After a restart, `replay_revocations` applies the events that the data file lacks, one transaction each, in
-   witness order. An event applies only directly after its predecessor. Replaying an applied event changes nothing.
-   A local checkpoint that is not on the witness chain is refused, and the witness never adopts it.
-
-## What the tests show
-
-| Case | Result |
+| Operation | Behaviour |
 | --- | --- |
-| Revocation without interruption | The data file is revoked, and access is refused with `reference_ended`. |
-| Reopening the witness | The committed event is read back unchanged. An independent file with the same inputs reproduces the digests. |
-| Interruption after the witness commit, before the local apply or before its COMMIT | The data file is unchanged. After a restart, access is refused with `store_behind_authority` before any envelope query or decryption. One replay converges, a second replay changes nothing, and the reopened store refuses access and a new retain (`reuse_consent_revoked`). |
-| The old data file restored alone | It holds the old envelope again, but access is refused with `store_behind_authority`. Replay revokes it again. |
-| A local checkpoint that is not on the chain, a missing predecessor, or a different event | Refused; nothing is applied. |
-| The old witness restored alone | Access is refused with `checkpoint_mismatch`, replay is refused, and the witness stays at its older state. |
-| A dropped trigger, a broken link, a foreign or missing file | Opening is refused and the file is left as it was. |
-| Update or delete of a committed event | Refused by the triggers. |
+| `initialize_revocation_witness` | Creates the file once and syncs the directory. It refuses an existing file and removes what it created if it fails. Initialize the witness before the store. |
+| `open_revocation_witness` | Opens the file read-write without creating or repairing it. It verifies the schema text, the store id, the genesis and the whole chain. |
+| `publish_consent_revocation` | Appends one stop directly after `expected_head` and returns after a durable COMMIT. |
+| `read_stamp` | Returns the verified head and the clock time. With it, the witness serves as the store's `TrustedCheckpointSource`. |
+| `head`, `checkpoint_at`, `list_stops`, `stop_for_consent` | Bounded verified reads. `list_stops` returns at most 1,000 stops per call. |
+| `replay_stops` | Applies, in chain order, at most `max_stops` stops that the store lacks, one store transaction per stop. |
+| `ReferenceStore.apply_consent_revocation` | Commits the tombstones, the consent revocation, envelope deletion and the applied checkpoint together. It applies a stop only directly after its predecessor. |
 
-## Boundaries
+Every witness operation runs in one short SQLite transaction with the rollback journal (WAL is refused) and
+`synchronous = FULL`. Writers are serialized by `BEGIN IMMEDIATE` and a busy timeout (5 seconds by default, at most
+60). A handle is not thread-safe. Each call verifies the stops added since the last verified head.
 
-- **Restoring both old files together is not detected.** A boundary test restores the data file and the witness
-  from backups taken before the revocation. The pair agrees with itself, so the dummy payload opens again. This
-  same-host fixture cannot attest monotonicity. Detecting that case needs an authority outside everything that is
-  restored together; these tests do not model or recommend one.
-- "Crash" means an exception that leaves the transaction uncommitted and closes the connection. "Restart" means new
-  connections to both files. The tests do not kill an operating system process or simulate power loss, so they do
-  not verify durability on disk.
-- The tests do not cover concurrent writers, several stores sharing one witness, other event types, erasure,
-  authentication of the witness, or key management.
+## Failure handling
 
-## Running
+| Situation | Result |
+| --- | --- |
+| Missing directory or file, relative path, symbolic link, group-writable directory, overlap with the store's directory | `WitnessError`. Nothing is created. |
+| Not SQLite, foreign or rewritten schema, other store id, broken or tampered chain, truncated file, WAL mode | `WitnessError` on open. The file is left as it was. |
+| Same stop id and same consent again (for example, a retry after a lost reply) | The committed stop is returned, and nothing is written. |
+| Same stop id for another consent, or a consent already stopped under another stop id | `StopConflict`. The `existing` attribute holds the committed stop. |
+| `expected_head` is not the current head | `StaleWitnessHead`. The `head` attribute holds the current head. |
+| Clock failure, or a clock earlier than the latest stop | `WitnessClockError`. The store then refuses access with `trusted_stamp_unavailable`. |
+| Another writer holds the lock past the timeout | `WitnessError`. Nothing is written. |
+| The process stops after publication and before the store applies the stop | The store refuses access with `store_behind_authority` until `replay_stops` runs. |
+| The store transaction fails before COMMIT | Nothing in the store changes. Replay converges later. |
+| The store is restored from a backup, alone or with a recording archive | The store refuses access and new retains with `store_behind_authority`. Replay revokes the consent again, after which a retain is refused with `reuse_consent_revoked`. |
+| The witness is restored to an older copy, or re-initialized | The store refuses access with `checkpoint_mismatch`, and replay raises `ReplayRefused`. The witness never adopts the store's checkpoint. An open handle refuses a head older than one it already verified. |
+| The store's checkpoint is not on the chain, or the store has another store id | `ReplayRefused`. Nothing is applied. |
+
+## Backup domain and operator trust
+
+The witness is authoritative only while it is never rolled back. The operator must provide all of the following:
+
+1. **A separate backup domain.** The witness directory is excluded from every backup, snapshot or sync that can
+   restore the reference store or a recording archive. It is never restored over a newer witness. If the witness
+   is lost, the operator must not re-initialize it for the same store and continue silently: a re-initialized
+   witness is refused by the store, so the store must be rebuilt under a new decision.
+2. **Trusted writers.** The digest chain detects damaged, reordered or replaced rows. It is not authentication:
+   anyone who can write the witness directory can recompute every digest. Every account that can write the
+   directory must be trusted.
+3. **A trusted clock.** Stamp freshness and stop times come from the injected clock.
+4. **Provisioning consults the witness.** A store recreated from nothing has no consent rows. Consent provisioning
+   is not implemented. When it is, it must refuse a consent for which `stop_for_consent` returns a stop.
+
+If the witness and the store are restored together to an older pair, nothing here detects it. A boundary test
+shows this case.
+
+## Not covered
+
+Production key provisioning, scheduling, HTTP, CLI, deployment and human enrollment. Other stop kinds, erasure,
+witness authentication, several stores sharing one witness, and remote or replicated witnesses. The tests do not
+kill an operating system process or simulate power loss, so they do not verify durability on disk.
+
+## Running the tests
 
 ```sh
 python -m pip install -e '.[dev,voice-references]'
 AGENTCH_REQUIRE_VOICE_REFERENCES=1 python -m pytest -q tests/test_voice_reference_revocation_witness.py
 ```
 
-The module reuses the constants, fake clock and helpers of `tests/test_voice_reference_store.py`, so it is skipped,
-or fails when the variable above is set, without the optional `voice-references` extra.
+The tests use only synthetic ids, a fixed ASCII dummy payload and a fixed test-only key, in separate directories
+under `tmp_path`. The module reuses helpers from `tests/test_voice_reference_store.py`, so it is skipped, or fails
+when the variable above is set, without the optional `voice-references` extra.

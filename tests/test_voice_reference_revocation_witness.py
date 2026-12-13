@@ -1,36 +1,20 @@
-"""TEST-ONLY SQLite revocation witness and recovery tests for the encrypted voice reference store (Issue #66).
+"""SYNTHETIC-only tests for the local revocation witness (agentch/voice_reference_revocation_witness.py).
 
-NOT A PRODUCTION WITNESS, LEDGER OR AUTHORITY. Nothing in agentch/ imports this file and it must not be copied there.
+Every test uses separate directories under ``tmp_path``: one for the real encrypted reference store, one for the
+witness and, where a recording archive is modelled, one for a dummy archive file. The payload is a fixed ASCII
+dummy, the key is a fixed test-only constant, and every id is synthetic. No audio, voice data or real archive is
+read. Consent rows are inserted by raw SQL as controlled fixtures, because the library does not provision consent.
 
-The model these tests exercise, and nothing more:
-
-* Two separate SQLite files under ``tmp_path`` on one host: the data file of the real encrypted ``ReferenceStore``
-  (agentch/voice_reference_store.py) and an explicitly initialized witness file. Payloads are a fixed ASCII dummy,
-  the key is a fixed test-only constant, and every id is synthetic.
-* The witness has one append-only event type, ``consent_revoked`` (one consent per event). Each event has a
-  committed sequence, a time from the injected clock, the previous digest and its own SHA-256 digest over a
-  canonical encoding. The chain detects damaged or reordered rows inside the witness file. It is NOT
-  authentication: anyone who can write the file can recompute every digest.
-* ``revoke_consent`` (the test entry point) commits the event to the witness first. It then applies the event to the
-  data file in one controlled fixture transaction: tombstones, consent revocation, envelope deletion and the applied
-  checkpoint commit together. ``replay_revocations`` applies the missing events, by exact event and order.
-* A "crash" is an exception that leaves the transaction uncommitted and closes the connection. A "restart" opens
-  new connections to both files. Neither is a killed OS process or a power loss.
-
-Boundary: both files can be restored together on the same host. That restore is not detected (see the last test),
-so this fixture cannot attest monotonicity.
+A "crash" is an exception that leaves a transaction uncommitted and closes the connection. A "restart" opens new
+connections. Neither is a killed OS process or a power loss, so on-disk durability is not verified here.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import re
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -47,7 +31,7 @@ from test_voice_reference_store import (  # also skips or fails this module with
     REF_2,
     STORE_ID,
     FakeClock,
-    SimulatedProcessStop,
+    FakeTrustedSource,
     _assert_denied_without_envelope_access,
     _open,
     _raw,
@@ -57,285 +41,41 @@ from test_voice_reference_store import (  # also skips or fails this module with
     binding,
 )
 
+from agentch import voice_reference_revocation_witness as witness_module
 from agentch.voice_reference_eligibility import (
-    CONSENT_ID_PATTERN,
     PURPOSE_RETAIN_REFERENCE,
     PURPOSE_SUGGEST_FOR_HUMAN_REVIEW,
     LedgerCheckpoint,
 )
-from agentch.voice_reference_store import ENVELOPE_TABLE, TrustedCheckpointStamp, initialize_reference_store
+from agentch.voice_reference_revocation_witness import (
+    MAX_STOPS_PER_READ,
+    WITNESS_FILENAME,
+    ReplayRefused,
+    ReplayResult,
+    RevocationWitness,
+    StaleWitnessHead,
+    StopConflict,
+    StopRecord,
+    WitnessClockError,
+    WitnessError,
+    initialize_revocation_witness,
+    open_revocation_witness,
+    replay_stops,
+)
+from agentch.voice_reference_store import (
+    StopNotApplicable,
+    TrustedCheckpointStamp,
+    initialize_reference_store,
+    open_reference_store,
+)
 
 TEST_ONLY_KEY = b"\x11" * 32  # fixed TEST-ONLY key; it protects nothing real
 OTHER_CONSENT = "vrc_" + "2" * 32
-WITNESS_SCHEMA_VERSION = 1
-EVENT_CONSENT_REVOKED = "consent_revoked"
-_DIGEST_DOMAIN = "agentch.testonly.revocation-witness.v1"
-_CONSENT_ID = re.compile(CONSENT_ID_PATTERN)
-_WITNESS_SCHEMA = (
-    "CREATE TABLE wtn_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), schema_version INTEGER NOT NULL,"
-    " store_id TEXT NOT NULL, genesis_digest TEXT NOT NULL, initialized_at_ms INTEGER NOT NULL)",
-    "CREATE TABLE wtn_events (sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),"
-    " event_type TEXT NOT NULL CHECK (event_type = 'consent_revoked'), consent_id TEXT NOT NULL,"
-    " revoked_at_ms INTEGER NOT NULL, previous_digest TEXT NOT NULL, digest TEXT NOT NULL UNIQUE)",
-    "CREATE TRIGGER wtn_events_no_update BEFORE UPDATE ON wtn_events"
-    " BEGIN SELECT RAISE(ABORT, 'witness events are append-only'); END",
-    "CREATE TRIGGER wtn_events_no_delete BEFORE DELETE ON wtn_events"
-    " BEGIN SELECT RAISE(ABORT, 'witness events are append-only'); END",
-)
-_WITNESS_OBJECTS = frozenset({("table", "wtn_meta"), ("table", "wtn_events"),
-                              ("trigger", "wtn_events_no_update"), ("trigger", "wtn_events_no_delete")})
-
-
-class WitnessError(RuntimeError):
-    """The witness file is missing, foreign or malformed. Nothing is created, repaired or re-initialized."""
-
-
-class ReplayRefused(RuntimeError):
-    """The data file's applied checkpoint does not continue the witness chain. Nothing is applied."""
-
-
-@dataclass(frozen=True)
-class RevocationEvent:
-    sequence: int
-    consent_id: str
-    revoked_at_ms: int     # from the injected clock at append time
-    previous_digest: str   # the genesis digest for sequence 1
-    digest: str            # SHA-256 over the canonical fields; integrity inside the file, not authentication
-
-    @property
-    def checkpoint(self) -> LedgerCheckpoint:
-        return LedgerCheckpoint(self.sequence, self.digest)
-
-
-def _digest(fields: dict[str, object]) -> str:
-    canonical = json.dumps({"domain": _DIGEST_DOMAIN, **fields}, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
-
-
-def _genesis_digest(store_id: str, initialized_at_ms: int) -> str:
-    return _digest({"kind": "genesis", "store_id": store_id, "initialized_at_ms": initialized_at_ms})
-
-
-def _event_digest(store_id: str, sequence: int, consent_id: str, revoked_at_ms: int, previous_digest: str) -> str:
-    return _digest({"kind": EVENT_CONSENT_REVOKED, "store_id": store_id, "sequence": sequence,
-                    "consent_id": consent_id, "revoked_at_ms": revoked_at_ms, "previous_digest": previous_digest})
-
-
-def _is_ms(value: object) -> bool:
-    return type(value) is int and value >= 0
-
-
-def _require_distinct_files(witness_path: Path, store_path: Path) -> None:
-    witness, store = Path(witness_path).resolve(), Path(store_path).resolve()
-    if witness == store or (witness.exists() and store.exists() and os.path.samefile(witness, store)):
-        raise WitnessError("witness and data store must be different files")
-
-
-def _connect_existing(path: Path) -> sqlite3.Connection:
-    """mode=rw never creates a file. synchronous=FULL so a returned COMMIT is on disk as far as SQLite can tell."""
-    conn = None
-    try:
-        conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=rw", uri=True, isolation_level=None)
-        conn.execute("PRAGMA synchronous = FULL")
-        conn.execute("PRAGMA trusted_schema = OFF")
-    except sqlite3.Error:
-        if conn is not None:
-            conn.close()
-        raise WitnessError("witness file cannot be opened") from None
-    return conn
-
-
-def initialize_witness(path: Path, *, store_id: str, store_path: Path, clock_ms: Callable[[], int]) -> None:
-    """Creates a NEW witness file whose sequence-0 digest names ``store_id``. Refuses any existing path."""
-    _require_distinct_files(path, store_path)
-    initialized_at_ms = clock_ms()
-    try:
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
-        raise WitnessError("path already exists; a witness is initialized only once") from None
-    with closing(_connect_existing(path)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        for statement in _WITNESS_SCHEMA:
-            conn.execute(statement)
-        conn.execute("INSERT INTO wtn_meta VALUES (1, ?, ?, ?, ?)", (WITNESS_SCHEMA_VERSION, store_id,
-                     _genesis_digest(store_id, initialized_at_ms), initialized_at_ms))
-        conn.execute("COMMIT")
-
-
-def open_witness(
-    path: Path, *, store_id: str, store_path: Path, clock_ms: Callable[[], int]
-) -> SqliteRevocationWitness:
-    """Opens an initialized witness after validating the whole chain. Never creates or repairs anything."""
-    _require_distinct_files(path, store_path)
-    witness = SqliteRevocationWitness(_connect_existing(path), store_id, clock_ms)
-    try:
-        witness.history()
-    except BaseException:
-        witness.close()
-        raise
-    return witness
-
-
-class SqliteRevocationWitness:
-    """TEST-ONLY witness over one SQLite file. Also serves as the store's ``TrustedCheckpointSource``."""
-
-    def __init__(self, conn: sqlite3.Connection, store_id: str, clock_ms: Callable[[], int]) -> None:
-        self._conn = conn
-        self._store_id = store_id
-        self._clock_ms = clock_ms
-
-    def close(self) -> None:
-        self._conn.close()
-
-    def __enter__(self) -> SqliteRevocationWitness:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-    def append_revocation(self, consent_id: str) -> RevocationEvent:
-        """Commits one consent_revoked event after the current head, in one short write transaction."""
-        if not isinstance(consent_id, str) or not _CONSENT_ID.fullmatch(consent_id):
-            raise ValueError(f"consent_id must match {CONSENT_ID_PATTERN}")
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            head = self._checkpoints(*self._read_verified())[-1]
-            sequence, revoked_at_ms = head.sequence + 1, self._clock_ms()
-            event = RevocationEvent(sequence, consent_id, revoked_at_ms, head.digest,
-                                    _event_digest(self._store_id, sequence, consent_id, revoked_at_ms, head.digest))
-            self._conn.execute("INSERT INTO wtn_events VALUES (?, ?, ?, ?, ?, ?)", (event.sequence,
-                               EVENT_CONSENT_REVOKED, consent_id, revoked_at_ms, event.previous_digest, event.digest))
-            self._conn.execute("COMMIT")
-        except BaseException:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
-        return event
-
-    def history(self) -> tuple[list[LedgerCheckpoint], list[RevocationEvent]]:
-        """Checkpoints indexed by sequence (0 is the genesis) and the events, from one validated read snapshot."""
-        self._conn.execute("BEGIN DEFERRED")
-        try:
-            genesis, events = self._read_verified()
-        finally:
-            self._conn.execute("COMMIT")  # read-only: ends the snapshot
-        return self._checkpoints(genesis, events), events
-
-    def read_stamp(self, store_id: str) -> TrustedCheckpointStamp:
-        if store_id != self._store_id:
-            raise WitnessError("witness belongs to another store")
-        checkpoints, _ = self.history()
-        return TrustedCheckpointStamp(self._store_id, checkpoints[-1], self._clock_ms())
-
-    @staticmethod
-    def _checkpoints(genesis: str, events: list[RevocationEvent]) -> list[LedgerCheckpoint]:
-        return [LedgerCheckpoint(0, genesis), *(event.checkpoint for event in events)]
-
-    def _read_verified(self) -> tuple[str, list[RevocationEvent]]:
-        """Checks the schema, the store id, the genesis and every link. Runs inside the caller's transaction."""
-        try:
-            objects = set(self._conn.execute("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"))
-            meta = self._conn.execute("SELECT schema_version, store_id, genesis_digest, initialized_at_ms"
-                                      " FROM wtn_meta").fetchall() if objects == _WITNESS_OBJECTS else []
-            rows = self._conn.execute("SELECT sequence, event_type, consent_id, revoked_at_ms, previous_digest,"
-                                      " digest FROM wtn_events ORDER BY sequence").fetchall() if meta else []
-        except sqlite3.DatabaseError:
-            raise WitnessError("file is not a readable revocation witness") from None
-        if len(meta) != 1 or meta[0][:2] != (WITNESS_SCHEMA_VERSION, self._store_id):
-            raise WitnessError("file is not an initialized revocation witness for this store id")
-        _, _, genesis, initialized_at_ms = meta[0]
-        if not _is_ms(initialized_at_ms) or genesis != _genesis_digest(self._store_id, initialized_at_ms):
-            raise WitnessError("witness genesis is malformed")
-        events: list[RevocationEvent] = []
-        previous = genesis
-        for expected_sequence, (sequence, event_type, consent_id, revoked_at_ms, previous_digest, digest) in (
-            enumerate(rows, start=1)
-        ):
-            well_formed = (
-                sequence == expected_sequence and event_type == EVENT_CONSENT_REVOKED
-                and isinstance(consent_id, str) and _CONSENT_ID.fullmatch(consent_id) is not None
-                and _is_ms(revoked_at_ms) and previous_digest == previous
-                and digest == _event_digest(self._store_id, sequence, consent_id, revoked_at_ms, previous_digest)
-            )
-            if not well_formed:
-                raise WitnessError("witness event chain is malformed")
-            events.append(RevocationEvent(sequence, consent_id, revoked_at_ms, previous_digest, digest))
-            previous = digest
-        return genesis, events
-
-
-# --- the controlled fixture transaction on the data file and the test entry point --------------------------------
-
-def _connect_store(store_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"{Path(store_path).resolve().as_uri()}?mode=rw", uri=True, isolation_level=None)
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def _applied(conn: sqlite3.Connection) -> LedgerCheckpoint:
-    rows = conn.execute("SELECT sequence, digest FROM vrs_applied_checkpoint LIMIT 2").fetchall()
-    if len(rows) != 1:
-        raise ReplayRefused("data file has no single applied checkpoint")
-    return LedgerCheckpoint(*rows[0])
-
-
-def _continue() -> None:
-    pass
-
-
-def apply_revocation(
-    store_path: Path, event: RevocationEvent, *, before_commit: Callable[[], None] = _continue
-) -> bool:
-    """CONTROLLED TEST FIXTURE: the library does not apply stops, so this writes the store's tables directly.
-
-    Applies ``event`` only directly after its predecessor. Tombstones, the consent revocation, envelope deletion and
-    the applied checkpoint commit together. Returns False without changes if exactly this event is already applied;
-    refuses anything else. An exception before COMMIT closes the connection and SQLite discards the transaction.
-    """
-    with closing(_connect_store(store_path)) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        applied = _applied(conn)
-        if applied == event.checkpoint:
-            conn.execute("COMMIT")
-            return False
-        if applied != LedgerCheckpoint(event.sequence - 1, event.previous_digest):
-            conn.execute("ROLLBACK")
-            raise ReplayRefused("event does not directly follow the applied checkpoint")
-        conn.execute("INSERT INTO vrs_tombstones SELECT reference_id, ?, ? FROM vrs_references WHERE consent_id = ?"
-                     " AND reference_id NOT IN (SELECT reference_id FROM vrs_tombstones)",
-                     (EVENT_CONSENT_REVOKED, event.revoked_at_ms, event.consent_id))
-        conn.execute("UPDATE vrs_consents SET revoked_at_ms = ? WHERE consent_id = ? AND revoked_at_ms IS NULL",
-                     (event.revoked_at_ms, event.consent_id))
-        conn.execute(f"DELETE FROM {ENVELOPE_TABLE} WHERE reference_id IN"
-                     " (SELECT reference_id FROM vrs_references WHERE consent_id = ?)", (event.consent_id,))
-        conn.execute("UPDATE vrs_applied_checkpoint SET sequence = ?, digest = ?", (event.sequence, event.digest))
-        before_commit()
-        conn.execute("COMMIT")
-    return True
-
-
-def revoke_consent(
-    witness: SqliteRevocationWitness, store_path: Path, consent_id: str, *,
-    after_witness_commit: Callable[[], None] = _continue, before_local_commit: Callable[[], None] = _continue,
-) -> RevocationEvent:
-    """Test entry point: commit the event to the witness, then apply it to the data file in one transaction."""
-    event = witness.append_revocation(consent_id)
-    after_witness_commit()
-    apply_revocation(store_path, event, before_commit=before_local_commit)
-    return event
-
-
-def replay_revocations(witness: SqliteRevocationWitness, store_path: Path) -> int:
-    """Applies the witness events the data file lacks, in order. Never adopts a checkpoint the witness lacks."""
-    checkpoints, events = witness.history()
-    with closing(_connect_store(store_path)) as conn:
-        applied = _applied(conn)
-    if applied.sequence >= len(checkpoints) or applied != checkpoints[applied.sequence]:
-        raise ReplayRefused("applied checkpoint is not on the witness chain")
-    pending = events[applied.sequence:]
-    for event in pending:
-        apply_revocation(store_path, event)
-    return len(pending)
+THIRD_CONSENT = "vrc_" + "3" * 32
+STOP_1 = "vst_" + "1" * 32
+STOP_2 = "vst_" + "2" * 32
+STOP_3 = "vst_" + "3" * 32
+ARCHIVED_RECORDING = "rec_" + "a2" * 16  # a synthetic id only; no recording exists
 
 
 # --- fixtures and helpers ----------------------------------------------------------------------------------------
@@ -345,33 +85,70 @@ def clock() -> FakeClock:
     return FakeClock()
 
 
-@pytest.fixture
-def store_path(tmp_path: Path) -> Path:
-    return tmp_path / "testonly-voice-reference-store.sqlite3"
+def _private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700)
+    path.chmod(0o700)
+    return path
 
 
 @pytest.fixture
-def witness_path(tmp_path: Path) -> Path:
-    return tmp_path / "testonly-revocation-witness.sqlite3"
+def store_dir(tmp_path: Path) -> Path:
+    return _private_dir(tmp_path / "reference-store-domain")
 
 
 @pytest.fixture
-def witness(store_path: Path, witness_path: Path, clock: FakeClock) -> Iterator[SqliteRevocationWitness]:
-    """A witness at its genesis and a real encrypted store holding REF_1 under CONSENT."""
-    initialize_witness(witness_path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    opened = open_witness(witness_path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
+def witness_dir(tmp_path: Path) -> Path:
+    return _private_dir(tmp_path / "witness-domain")
+
+
+@pytest.fixture
+def store_path(store_dir: Path) -> Path:
+    return store_dir / "testonly-voice-reference-store.sqlite3"
+
+
+@pytest.fixture
+def witness_file(witness_dir: Path) -> Path:
+    return witness_dir / WITNESS_FILENAME
+
+
+@pytest.fixture
+def witness(witness_dir: Path, store_path: Path, clock: FakeClock) -> Iterator[RevocationWitness]:
+    """A witness at its genesis and a real encrypted store, trusting it, that holds REF_1 under CONSENT."""
+    initialize_revocation_witness(witness_dir, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
+    opened = open_revocation_witness(witness_dir, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
     initialize_reference_store(store_path, store_id=STORE_ID, trusted_source=opened, clock_ms=clock)
     _raw(store_path, "INSERT INTO vrs_consents VALUES (?, ?, ?, ?, NULL)",
          (CONSENT, PERSON, f"{PURPOSE_RETAIN_REFERENCE},{PURPOSE_SUGGEST_FOR_HUMAN_REVIEW}", CONSENT_EXPIRES_MS))
     _retain(store_path, opened, clock, TEST_ONLY_KEY)
-    clock.now_ms += 1_000  # later events get a distinct injected time
+    clock.now_ms += 1_000  # later stops get a distinct injected time
     yield opened
     opened.close()
 
 
-def _reopen(witness_path: Path, store_path: Path, clock: FakeClock) -> SqliteRevocationWitness:
+def _reopen(witness_dir: Path, store_path: Path, clock: FakeClock, **options) -> RevocationWitness:
     """A restart: a new connection that sees only what the witness file committed."""
-    return open_witness(witness_path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
+    return open_revocation_witness(witness_dir, store_id=STORE_ID, store_path=store_path, clock_ms=clock, **options)
+
+
+def _publish(witness: RevocationWitness, consent_id: str = CONSENT, stop_id: str = STOP_1) -> StopRecord:
+    return witness.publish_consent_revocation(stop_id=stop_id, consent_id=consent_id, expected_head=witness.head())
+
+
+def _replay(witness: RevocationWitness, store_path: Path, clock: FakeClock, **options) -> ReplayResult:
+    with _open(store_path, witness, clock) as store:
+        return replay_stops(witness, store, **options)
+
+
+def _revoke(witness: RevocationWitness, store_path: Path, clock: FakeClock) -> StopRecord:
+    """The recommended flow: publish durably to the witness first, then replay onto the store."""
+    record = _publish(witness)
+    assert _replay(witness, store_path, clock) == ReplayResult(applied=1, caught_up=True)
+    return record
+
+
+def _retain_ref_2(store_path: Path, source, clock: FakeClock) -> str:
+    with _open(store_path, source, clock) as store:
+        return store.retain(binding(REF_2, ARCHIVED_RECORDING), PAYLOAD, key=TEST_ONLY_KEY, key_id=KEY_ID).code
 
 
 def _match(store_path: Path, source, clock: FakeClock, monkeypatch):
@@ -390,215 +167,540 @@ def _data_state(path: Path) -> tuple:
             _row_counts(path))
 
 
-def _revoked_state(event: RevocationEvent) -> tuple:
-    return ([(event.sequence, event.digest)], [(REF_1, EVENT_CONSENT_REVOKED, event.revoked_at_ms)],
-            [(CONSENT, event.revoked_at_ms)], (1, 0))
+def _revoked_state(record: StopRecord) -> tuple:
+    return ([(record.sequence, record.digest)], [(REF_1, "consent_revoked", record.published_at_ms)],
+            [(CONSENT, record.published_at_ms)], (1, 0))
 
 
-def _stop() -> None:
-    raise SimulatedProcessStop
+class SimulatedProcessStop(BaseException):
+    """Raised by a fake clock to stop a call midway, as a process stop would."""
 
 
-# --- the witness commits first, then one local transaction -------------------------------------------------------
+# --- publish first, then apply in one store transaction ----------------------------------------------------------
 
-def test_revocation_commits_to_the_witness_then_applies_locally_together(witness, store_path, clock, monkeypatch):
-    event = revoke_consent(witness, store_path, CONSENT)
+def test_publish_then_replay_revokes_in_one_store_transaction(witness, store_path, clock, monkeypatch):
+    record = _revoke(witness, store_path, clock)
 
-    assert (event.sequence, event.consent_id, event.revoked_at_ms) == (1, CONSENT, clock.now_ms)
-    assert _data_state(store_path) == _revoked_state(event)
+    assert (record.sequence, record.consent_id, record.published_at_ms) == (1, CONSENT, clock.now_ms)
+    assert _data_state(store_path) == _revoked_state(record)
     _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch), "reference_ended")
+    assert _replay(witness, store_path, clock) == ReplayResult(applied=0, caught_up=True)
+    assert _data_state(store_path) == _revoked_state(record)
 
 
-def test_committed_event_survives_reopen_and_its_digest_is_reproducible(witness, witness_path, store_path, clock,
-                                                                        tmp_path):
-    event = revoke_consent(witness, store_path, CONSENT)
+def test_committed_stop_is_read_back_after_a_restart(witness, witness_dir, store_path, clock):
+    record = _revoke(witness, store_path, clock)
     witness.close()
 
-    with _reopen(witness_path, store_path, clock) as reopened:
-        assert reopened.history()[1] == [event]
-        assert reopened.read_stamp(STORE_ID) == TrustedCheckpointStamp(STORE_ID, event.checkpoint, clock.now_ms)
-    # Same store id, injected times and event: an independent file reproduces both digests (stable, not secret).
-    other_path = tmp_path / "testonly-second-witness.sqlite3"
-    clock.now_ms = NOW_MS
-    initialize_witness(other_path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    with _reopen(other_path, store_path, clock) as other:
-        clock.now_ms = event.revoked_at_ms
-        assert other.append_revocation(CONSENT) == event
+    with _reopen(witness_dir, store_path, clock) as restarted:
+        assert restarted.list_stops(after_sequence=0, limit=10) == (record,)
+        assert restarted.stop_for_consent(CONSENT) == record
+        assert restarted.stop_for_consent(OTHER_CONSENT) is None
+        assert restarted.read_stamp(STORE_ID) == TrustedCheckpointStamp(STORE_ID, record.checkpoint, clock.now_ms)
 
 
-# --- crash, restart, replay ----------------------------------------------------------------------------------------
+# --- recovery from publication before apply -----------------------------------------------------------------------
 
-@pytest.mark.parametrize("crash_point", ["after_witness_commit", "before_local_commit"])
-def test_crash_after_the_witness_commit_fails_closed_until_replay_converges(
-    witness, witness_path, store_path, clock, monkeypatch, crash_point
-):
+def test_publication_before_apply_fails_closed_until_replay(witness, witness_dir, store_path, clock, monkeypatch):
     before = _data_state(store_path)
-    with pytest.raises(SimulatedProcessStop):
-        revoke_consent(witness, store_path, CONSENT, **{crash_point: _stop})
-    witness.close()  # the "process" ends
-    assert _data_state(store_path) == before  # the local transaction never committed
+    record = _publish(witness)  # the process stops here, before any store write
+    witness.close()
+    assert _data_state(store_path) == before
 
-    with _reopen(witness_path, store_path, clock) as restarted:
-        (event,) = restarted.history()[1]
+    with _reopen(witness_dir, store_path, clock) as restarted:
         _assert_denied_without_envelope_access(_match(store_path, restarted, clock, monkeypatch),
                                                "store_behind_authority")
+        assert _retain_ref_2(store_path, restarted, clock) == "store_behind_authority"
 
-        assert replay_revocations(restarted, store_path) == 1
-        assert _data_state(store_path) == _revoked_state(event)
-        assert replay_revocations(restarted, store_path) == 0  # idempotent
-        assert _data_state(store_path) == _revoked_state(event)
+        assert _replay(restarted, store_path, clock) == ReplayResult(applied=1, caught_up=True)
+        assert _data_state(store_path) == _revoked_state(record)
         _assert_denied_without_envelope_access(_match(store_path, restarted, clock, monkeypatch), "reference_ended")
-        with _open(store_path, restarted, clock) as fresh_store:
-            refused = fresh_store.retain(binding(REF_2, "rec_" + "a2" * 16), PAYLOAD, key=TEST_ONLY_KEY,
-                                         key_id=KEY_ID)
-        assert refused.code == "reuse_consent_revoked"
+        assert _retain_ref_2(store_path, restarted, clock) == "reuse_consent_revoked"
 
 
-def test_old_data_file_restored_alone_still_refuses(witness, store_path, clock, monkeypatch, tmp_path):
-    data_backup = tmp_path / "testonly-store-backup.sqlite3"
-    _copy_db(store_path, data_backup)
-    event = revoke_consent(witness, store_path, CONSENT)
+def test_interrupted_store_apply_rolls_back_and_replay_converges(witness, store_path, clock):
+    record = _publish(witness)
+    before = _data_state(store_path)
+    # TEST-ONLY trigger: the last statement of the apply transaction fails, as a crash before COMMIT would.
+    _raw(store_path, "CREATE TRIGGER testonly_interrupt BEFORE UPDATE ON vrs_applied_checkpoint"
+                     " BEGIN SELECT RAISE(ABORT, 'testonly interruption'); END")
 
-    _copy_db(data_backup, store_path)
+    with pytest.raises(sqlite3.DatabaseError, match="testonly interruption"):
+        _replay(witness, store_path, clock)
+    assert _data_state(store_path) == before  # tombstones, revocation and deletion were rolled back too
+
+    _raw(store_path, "DROP TRIGGER testonly_interrupt")
+    assert _replay(witness, store_path, clock) == ReplayResult(applied=1, caught_up=True)
+    assert _data_state(store_path) == _revoked_state(record)
+
+
+def test_publication_interrupted_before_commit_writes_nothing(witness, clock):
+    genesis = witness.head()
+    real_now = clock.now_ms
+
+    def stopping_clock() -> int:
+        raise SimulatedProcessStop
+
+    witness._clock_ms = stopping_clock
+    with pytest.raises(SimulatedProcessStop):
+        _publish(witness)
+    assert witness.head() == genesis and witness.list_stops(after_sequence=0, limit=1) == ()
+
+    witness._clock_ms = clock  # the same handle is usable afterwards: no transaction was left open
+    assert _publish(witness).published_at_ms == real_now
+
+
+# --- restores ---------------------------------------------------------------------------------------------------
+
+def test_store_restored_from_backup_is_refused_until_replay(witness, store_path, clock, monkeypatch, tmp_path):
+    backup = tmp_path / "testonly-store-backup.sqlite3"
+    _copy_db(store_path, backup)
+    record = _revoke(witness, store_path, clock)
+
+    _copy_db(backup, store_path)
 
     assert _row_counts(store_path) == (1, 1)  # the restored file holds the old envelope again ...
     _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch), "store_behind_authority")
-    assert replay_revocations(witness, store_path) == 1  # ... until the committed event is replayed onto it
-    assert _data_state(store_path) == _revoked_state(event)
+    assert _retain_ref_2(store_path, witness, clock) == "store_behind_authority"
+    assert _replay(witness, store_path, clock).applied == 1  # ... until the stop is replayed onto it
+    assert _data_state(store_path) == _revoked_state(record)
 
 
-# --- replay refuses instead of inventing authority ----------------------------------------------------------------
+def test_store_and_recording_archive_restored_together_cannot_re_enable_the_reference(
+    witness, witness_file, store_path, clock, monkeypatch, tmp_path
+):
+    archive = _private_dir(tmp_path / "recording-archive-domain") / "testonly-archive.sqlite3"
+    _raw(archive, "CREATE TABLE recordings (recording_id TEXT PRIMARY KEY)")  # a dummy, not the Agentch schema
+    _raw(archive, "INSERT INTO recordings VALUES (?)", (ARCHIVED_RECORDING,))
+    backups = {path: tmp_path / f"testonly-backup-{path.name}" for path in (store_path, archive)}
+    for path, backup in backups.items():
+        _copy_db(path, backup)
+    record = _revoke(witness, store_path, clock)
+    _raw(archive, "DELETE FROM recordings")
+    witness_bytes = witness_file.read_bytes()
 
-def test_replay_refuses_a_local_checkpoint_that_is_not_on_the_chain(witness, store_path):
-    witness.append_revocation(CONSENT)
+    for path, backup in backups.items():  # one backup domain: store and archive come back together
+        _copy_db(backup, path)
+
+    assert witness_file.read_bytes() == witness_bytes  # the witness lives outside that domain
+    assert _raw(archive, "SELECT recording_id FROM recordings") == [(ARCHIVED_RECORDING,)]
+    _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch), "store_behind_authority")
+    assert _retain_ref_2(store_path, witness, clock) == "store_behind_authority"
+    assert _replay(witness, store_path, clock).applied == 1
+    assert _retain_ref_2(store_path, witness, clock) == "reuse_consent_revoked"
+    _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch), "reference_ended")
+    # A store recreated from nothing has no consent rows; provisioning must ask the witness first.
+    assert witness.stop_for_consent(CONSENT) == record
+
+
+def test_witness_restored_alone_is_refused_and_never_adopts_the_store(witness, witness_dir, witness_file, store_path,
+                                                                    clock, monkeypatch, tmp_path):
+    genesis = witness.head()
+    backup = tmp_path / "testonly-witness-backup.sqlite3"
+    _copy_db(witness_file, backup)
+    _revoke(witness, store_path, clock)
+    witness.close()
+
+    _copy_db(backup, witness_file)
+
+    with _reopen(witness_dir, store_path, clock) as restored:
+        _assert_denied_without_envelope_access(_match(store_path, restored, clock, monkeypatch), "checkpoint_mismatch")
+        with pytest.raises(ReplayRefused):
+            _replay(restored, store_path, clock)
+        assert restored.head() == genesis  # the newer store checkpoint is not adopted
+
+
+def test_open_handle_refuses_a_witness_that_moved_backwards(witness, witness_file, store_path, clock, monkeypatch,
+                                                            tmp_path):
+    backup = tmp_path / "testonly-witness-backup.sqlite3"
+    _copy_db(witness_file, backup)
+    _publish(witness)
+
+    _copy_db(backup, witness_file)  # restored under the open handle
+
+    with pytest.raises(WitnessError, match="moved backwards"):
+        witness.head()
+    with pytest.raises(WitnessError):
+        witness.read_stamp(STORE_ID)
+    _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch),
+                                           "trusted_stamp_unavailable")
+
+
+def test_reinitialized_witness_is_refused_by_the_store(witness, witness_dir, witness_file, store_path, clock,
+                                                       monkeypatch):
+    witness.close()
+    witness_file.unlink()
+    clock.now_ms -= 1_000  # even with the same store id and time, the random nonce gives a new genesis
+    initialize_revocation_witness(witness_dir, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
+
+    with _reopen(witness_dir, store_path, clock) as replacement:
+        _assert_denied_without_envelope_access(_match(store_path, replacement, clock, monkeypatch),
+                                               "checkpoint_mismatch")
+        with pytest.raises(ReplayRefused):
+            _replay(replacement, store_path, clock)
+
+
+def test_boundary_restoring_the_witness_and_the_store_together_is_not_detected(
+    witness, witness_dir, witness_file, store_path, clock, monkeypatch, tmp_path
+):
+    backups = {path: tmp_path / f"testonly-backup-{path.name}" for path in (store_path, witness_file)}
+    for path, backup in backups.items():
+        _copy_db(path, backup)
+    _revoke(witness, store_path, clock)
+    witness.close()
+
+    for path, backup in backups.items():
+        _copy_db(backup, path)
+
+    with _reopen(witness_dir, store_path, clock) as restored:
+        result, selected_envelope, decrypted = _match(store_path, restored, clock, monkeypatch)
+    # BOUNDARY: the restored pair agrees with itself, so the dummy payload opens again. Preventing this is the
+    # operator's job: the witness directory is never backed up or restored with the store.
+    assert (result.decision.allowed, result.payload, selected_envelope, decrypted) == (True, PAYLOAD, True, True)
+
+
+# --- duplicate, conflicting and stale publications --------------------------------------------------------------
+
+def test_duplicate_publication_returns_the_committed_stop(witness):
+    genesis = witness.head()
+    first = _publish(witness)
+
+    retried = witness.publish_consent_revocation(stop_id=STOP_1, consent_id=CONSENT, expected_head=genesis)
+
+    assert retried == first
+    assert witness.list_stops(after_sequence=0, limit=10) == (first,)
+
+
+def test_conflicting_stops_are_refused_without_writing(witness):
+    first = _publish(witness)
+
+    with pytest.raises(StopConflict) as same_stop_id:
+        _publish(witness, consent_id=OTHER_CONSENT, stop_id=STOP_1)
+    with pytest.raises(StopConflict) as same_consent:
+        _publish(witness, consent_id=CONSENT, stop_id=STOP_2)
+
+    assert same_stop_id.value.existing == first and same_consent.value.existing == first
+    assert witness.head() == first.checkpoint
+
+
+def test_stale_expected_head_is_refused_and_the_current_head_is_reported(witness, witness_dir, store_path, clock):
+    genesis = witness.head()
+    with _reopen(witness_dir, store_path, clock) as second_writer:
+        first = _publish(witness)
+
+        with pytest.raises(StaleWitnessHead) as stale:
+            second_writer.publish_consent_revocation(stop_id=STOP_2, consent_id=OTHER_CONSENT,
+                                                     expected_head=genesis)
+        assert stale.value.head == first.checkpoint
+        second = second_writer.publish_consent_revocation(stop_id=STOP_2, consent_id=OTHER_CONSENT,
+                                                          expected_head=stale.value.head)
+
+    assert second.previous_checkpoint == first.checkpoint
+    assert witness.list_stops(after_sequence=0, limit=10) == (first, second)
+
+
+def test_locked_witness_refuses_publication_within_the_busy_timeout(witness, witness_dir, witness_file, store_path,
+                                                                    clock):
+    with _reopen(witness_dir, store_path, clock, busy_timeout_ms=50) as writer:
+        with closing(sqlite3.connect(witness_file, isolation_level=None)) as other_writer:
+            other_writer.execute("BEGIN IMMEDIATE")
+            with pytest.raises(WitnessError, match="locked"):
+                _publish(writer)
+            other_writer.execute("ROLLBACK")
+        assert writer.head().sequence == 0
+        assert _publish(writer).sequence == 1
+
+
+# --- time ----------------------------------------------------------------------------------------------------------
+
+def test_clock_earlier_than_the_latest_stop_is_refused(witness, store_path, clock, monkeypatch):
+    first = _revoke(witness, store_path, clock)
+    clock.now_ms = first.published_at_ms - 1
+
+    with pytest.raises(WitnessClockError):
+        _publish(witness, consent_id=OTHER_CONSENT, stop_id=STOP_2)
+    with pytest.raises(WitnessClockError):
+        witness.read_stamp(STORE_ID)
+    _assert_denied_without_envelope_access(_match(store_path, witness, clock, monkeypatch),
+                                           "trusted_stamp_unavailable")
+    assert witness.head() == first.checkpoint
+
+
+# --- bounded reads and replay -----------------------------------------------------------------------------------
+
+def test_replay_is_bounded_and_resumes_in_chain_order(witness, store_path, clock):
+    records = [_publish(witness, consent, stop) for consent, stop in
+               ((OTHER_CONSENT, STOP_1), (CONSENT, STOP_2), (THIRD_CONSENT, STOP_3))]
+
+    assert witness.list_stops(after_sequence=1, limit=1) == (records[1],)
+    assert _replay(witness, store_path, clock, max_stops=2) == ReplayResult(applied=2, caught_up=False)
+    assert _replay(witness, store_path, clock, max_stops=2) == ReplayResult(applied=1, caught_up=True)
+    assert _replay(witness, store_path, clock, max_stops=2) == ReplayResult(applied=0, caught_up=True)
+    assert _raw(store_path, "SELECT sequence, digest FROM vrs_applied_checkpoint") == [
+        (records[2].sequence, records[2].digest)]
+    assert _raw(store_path, "SELECT reference_id, ended_at_ms FROM vrs_tombstones") == [
+        (REF_1, records[1].published_at_ms)]
+
+
+@pytest.mark.parametrize("arguments", [{"after_sequence": 0, "limit": 0},
+                                       {"after_sequence": 0, "limit": MAX_STOPS_PER_READ + 1},
+                                       {"after_sequence": -1, "limit": 1},
+                                       {"after_sequence": 1, "limit": 1}],
+                         ids=["zero-limit", "over-limit", "negative-after", "beyond-head"])
+def test_list_stops_refuses_unbounded_or_impossible_reads(witness, arguments):
+    with pytest.raises(ValueError):
+        witness.list_stops(**arguments)
+
+
+def test_store_apply_refuses_a_missing_predecessor_or_a_malformed_stop(witness, store_path, clock):
+    first = _publish(witness)
+    second = _publish(witness, consent_id=OTHER_CONSENT, stop_id=STOP_2)
+    before = _data_state(store_path)
+
+    with _open(store_path, witness, clock) as store:
+        with pytest.raises(StopNotApplicable):
+            store.apply_consent_revocation(second.store_stop())  # its predecessor is not applied
+        assert _data_state(store_path) == before
+        for malformed in (replace(first.store_stop(), consent_id="vrc_bad"),
+                          replace(first.store_stop(), checkpoint=LedgerCheckpoint(2, first.digest))):
+            with pytest.raises(StopNotApplicable):
+                store.apply_consent_revocation(malformed)
+        assert _data_state(store_path) == before
+
+        assert store.apply_consent_revocation(first.store_stop())
+        assert store.apply_consent_revocation(second.store_stop())
+        assert not store.apply_consent_revocation(second.store_stop())  # exactly this stop again: no change
+        with pytest.raises(StopNotApplicable):
+            store.apply_consent_revocation(first.store_stop())  # never re-applied out of order
+
+
+def test_replay_refuses_a_store_checkpoint_off_the_chain_or_another_store(witness, store_path, store_dir, clock):
+    _publish(witness)
     _raw(store_path, "UPDATE vrs_applied_checkpoint SET digest = ?", ("f" * 64,))
     before = _data_state(store_path)
 
     with pytest.raises(ReplayRefused):
-        replay_revocations(witness, store_path)
-
+        _replay(witness, store_path, clock)
     assert _data_state(store_path) == before
 
-
-def test_apply_refuses_a_missing_predecessor_or_a_different_event(witness, store_path):
-    first = witness.append_revocation(CONSENT)
-    second = witness.append_revocation(OTHER_CONSENT)
-    before = _data_state(store_path)
-
-    with pytest.raises(ReplayRefused):
-        apply_revocation(store_path, second)  # its predecessor is not applied
-    assert _data_state(store_path) == before
-
-    assert apply_revocation(store_path, first) and apply_revocation(store_path, second)
-    assert not apply_revocation(store_path, second)  # exactly this event again: no change
-    with pytest.raises(ReplayRefused):
-        apply_revocation(store_path, first)  # an older event is never re-applied out of order
-    with pytest.raises(ReplayRefused):
-        apply_revocation(store_path, replace(second, consent_id=CONSENT, digest="e" * 64))
-
-
-def test_data_file_ahead_of_a_restored_witness_is_refused(witness, witness_path, store_path, clock, monkeypatch,
-                                                          tmp_path):
-    witness_backup = tmp_path / "testonly-witness-backup.sqlite3"
-    _copy_db(witness_path, witness_backup)
-    revoke_consent(witness, store_path, CONSENT)
-    witness.close()
-
-    _copy_db(witness_backup, witness_path)
-
-    with _reopen(witness_path, store_path, clock) as restored:
-        _assert_denied_without_envelope_access(_match(store_path, restored, clock, monkeypatch), "checkpoint_mismatch")
+    other_path = store_dir / "testonly-other-store.sqlite3"
+    other_source = FakeTrustedSource(clock)
+    other_source.store_id = OTHER_STORE_ID
+    initialize_reference_store(other_path, store_id=OTHER_STORE_ID, trusted_source=other_source, clock_ms=clock)
+    with open_reference_store(other_path, store_id=OTHER_STORE_ID, trusted_source=other_source,
+                              clock_ms=clock) as other:
         with pytest.raises(ReplayRefused):
-            replay_revocations(restored, store_path)
-        assert restored.history()[1] == []  # the witness does not adopt the newer local checkpoint
-
-
-# --- explicit initialization; open never creates, repairs or issues a genesis -----------------------------------
-
-def _missing(path: Path, store_path: Path, clock: FakeClock) -> None:
-    pass
-
-
-def _foreign(path: Path, store_path: Path, clock: FakeClock) -> None:
-    _raw(path, "CREATE TABLE recordings (id TEXT)")
-
-
-def _not_sqlite(path: Path, store_path: Path, clock: FakeClock) -> None:
-    path.write_bytes(b"TEST-ONLY-NOT-A-DATABASE")
-
-
-def _other_store(path: Path, store_path: Path, clock: FakeClock) -> None:
-    initialize_witness(path, store_id=OTHER_STORE_ID, store_path=store_path, clock_ms=clock)
-
-
-def _broken_link(path: Path, store_path: Path, clock: FakeClock) -> None:
-    initialize_witness(path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    _raw(path, "INSERT INTO wtn_events VALUES (1, 'consent_revoked', ?, ?, ?, ?)",
-         (CONSENT, NOW_MS, "0" * 64, "0" * 64))  # the previous digest is not the genesis
-
-
-def _dropped_trigger(path: Path, store_path: Path, clock: FakeClock) -> None:
-    initialize_witness(path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    _raw(path, "DROP TRIGGER wtn_events_no_delete")
-
-
-@pytest.mark.parametrize("prepare", [_missing, _foreign, _not_sqlite, _other_store, _broken_link, _dropped_trigger],
-                         ids=["missing", "foreign", "not-sqlite", "other-store", "broken-link", "dropped-trigger"])
-def test_unusable_witness_is_refused_and_left_as_is(witness_path, store_path, clock, prepare):
-    prepare(witness_path, store_path, clock)
-    before = witness_path.read_bytes() if witness_path.exists() else None
-
-    with pytest.raises(WitnessError):
-        _reopen(witness_path, store_path, clock)
-
-    assert (witness_path.read_bytes() if witness_path.exists() else None) == before
-
-
-def test_initialization_is_explicit_and_needs_a_distinct_new_file(witness, witness_path, store_path, clock, tmp_path):
-    before = witness_path.read_bytes()
-    with pytest.raises(WitnessError):
-        initialize_witness(witness_path, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    assert witness_path.read_bytes() == before
-
-    data_before = store_path.read_bytes()
-    alias = tmp_path / "testonly-alias.sqlite3"
-    alias.symlink_to(store_path)
-    for same_file in (store_path, alias):
-        with pytest.raises(WitnessError):
-            initialize_witness(same_file, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-        with pytest.raises(WitnessError):
-            open_witness(same_file, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
-    assert store_path.read_bytes() == data_before
+            replay_stops(witness, other)
     with pytest.raises(WitnessError):
         witness.read_stamp(OTHER_STORE_ID)
 
 
-def test_committed_events_cannot_be_updated_or_deleted(witness, witness_path):
-    event = witness.append_revocation(CONSENT)
+# --- explicit initialization; open never creates or repairs -------------------------------------------------------
 
-    for statement in ("UPDATE wtn_events SET consent_id = consent_id", "DELETE FROM wtn_events"):
-        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            _raw(witness_path, statement)
-
-    assert witness.history()[1] == [event]
+def _initialized(witness_dir: Path, store_path: Path, clock: FakeClock) -> None:
+    initialize_revocation_witness(witness_dir, store_id=STORE_ID, store_path=store_path, clock_ms=clock)
 
 
-# --- boundary -----------------------------------------------------------------------------------------------------
+def _with_one_stop(witness_dir: Path, store_path: Path, clock: FakeClock) -> None:
+    _initialized(witness_dir, store_path, clock)
+    with _reopen(witness_dir, store_path, clock) as opened:
+        _publish(opened)
 
-def test_boundary_restoring_both_old_files_together_is_not_detected(witness, witness_path, store_path, clock,
-                                                                   monkeypatch, tmp_path):
-    data_backup = tmp_path / "testonly-store-backup.sqlite3"
-    witness_backup = tmp_path / "testonly-witness-backup.sqlite3"
-    _copy_db(store_path, data_backup)
-    _copy_db(witness_path, witness_backup)
-    revoke_consent(witness, store_path, CONSENT)
-    witness.close()
 
-    _copy_db(data_backup, store_path)
-    _copy_db(witness_backup, witness_path)
+def _schema_sql(name: str) -> str:
+    return next(sql for _, object_name, sql in witness_module._SCHEMA_OBJECTS if object_name == name)
 
-    with _reopen(witness_path, store_path, clock) as restored:
-        result, selected_envelope, decrypted = _match(store_path, restored, clock, monkeypatch)
-    # BOUNDARY: the restored pair agrees with itself, so the dummy payload opens again. This same-host fixture
-    # cannot attest monotonicity; detecting this needs an authority outside everything restored together.
-    assert (result.decision.allowed, result.payload, selected_envelope, decrypted) == (True, PAYLOAD, True, True)
+
+def _missing(witness_dir, store_path, clock) -> None:
+    pass
+
+
+def _not_sqlite(witness_dir, store_path, clock) -> None:
+    (witness_dir / WITNESS_FILENAME).write_bytes(b"TEST-ONLY-NOT-A-DATABASE")
+
+
+def _foreign(witness_dir, store_path, clock) -> None:
+    _raw(witness_dir / WITNESS_FILENAME, "CREATE TABLE recordings (id TEXT)")
+
+
+def _other_store(witness_dir, store_path, clock) -> None:
+    initialize_revocation_witness(witness_dir, store_id=OTHER_STORE_ID, store_path=store_path, clock_ms=clock)
+
+
+def _broken_link(witness_dir, store_path, clock) -> None:
+    _initialized(witness_dir, store_path, clock)
+    _raw(witness_dir / WITNESS_FILENAME, "INSERT INTO wtn_stops VALUES (1, ?, 'consent_revoked', ?, ?, ?, ?)",
+         (STOP_1, CONSENT, NOW_MS, "0" * 64, "0" * 64))  # the previous digest is not the genesis
+
+
+def _tampered_stop(witness_dir, store_path, clock) -> None:
+    _with_one_stop(witness_dir, store_path, clock)
+    path = witness_dir / WITNESS_FILENAME
+    _raw(path, "DROP TRIGGER wtn_stops_no_update")
+    _raw(path, "UPDATE wtn_stops SET consent_id = ?", (OTHER_CONSENT,))
+    _raw(path, _schema_sql("wtn_stops_no_update"))  # the schema looks intact again; the digest does not match
+
+
+def _dropped_trigger(witness_dir, store_path, clock) -> None:
+    _initialized(witness_dir, store_path, clock)
+    _raw(witness_dir / WITNESS_FILENAME, "DROP TRIGGER wtn_stops_no_delete")
+
+
+def _rewritten_trigger(witness_dir, store_path, clock) -> None:
+    _initialized(witness_dir, store_path, clock)
+    path = witness_dir / WITNESS_FILENAME
+    _raw(path, "DROP TRIGGER wtn_stops_no_delete")
+    _raw(path, "CREATE TRIGGER wtn_stops_no_delete BEFORE DELETE ON wtn_stops BEGIN SELECT 1; END")
+
+
+def _truncated(witness_dir, store_path, clock) -> None:
+    _with_one_stop(witness_dir, store_path, clock)
+    path = witness_dir / WITNESS_FILENAME
+    path.write_bytes(path.read_bytes()[:4096])  # a partial copy: only the first page survives
+
+
+def _header_only(witness_dir, store_path, clock) -> None:
+    _with_one_stop(witness_dir, store_path, clock)
+    path = witness_dir / WITNESS_FILENAME
+    path.write_bytes(path.read_bytes()[:100])
+
+
+@pytest.mark.parametrize("prepare", [_missing, _not_sqlite, _foreign, _other_store, _broken_link, _tampered_stop,
+                                     _dropped_trigger, _rewritten_trigger, _truncated, _header_only],
+                         ids=["missing", "not-sqlite", "foreign", "other-store", "broken-link", "tampered-stop",
+                              "dropped-trigger", "rewritten-trigger", "truncated", "header-only"])
+def test_unusable_witness_is_refused_and_left_as_is(witness_dir, witness_file, store_path, clock, prepare):
+    prepare(witness_dir, store_path, clock)
+    before = witness_file.read_bytes() if witness_file.exists() else None
+
+    with pytest.raises(WitnessError):
+        _reopen(witness_dir, store_path, clock)
+
+    assert (witness_file.read_bytes() if witness_file.exists() else None) == before
+
+
+def test_witness_in_wal_mode_is_refused(witness_dir, witness_file, store_path, clock):
+    _initialized(witness_dir, store_path, clock)
+    _raw(witness_file, "PRAGMA journal_mode = WAL")
+
+    with pytest.raises(WitnessError, match="rollback journal"):
+        _reopen(witness_dir, store_path, clock)
+
+
+def test_initialization_is_explicit_and_happens_once(witness_dir, witness_file, store_path, clock):
+    with pytest.raises(WitnessError):
+        _reopen(witness_dir, store_path, clock)
+    assert not witness_file.exists()  # open never creates
+
+    _initialized(witness_dir, store_path, clock)
+    before = witness_file.read_bytes()
+    with pytest.raises(WitnessError, match="only once"):
+        _initialized(witness_dir, store_path, clock)
+    assert witness_file.read_bytes() == before
+
+
+def _relative(tmp_path, store_dir, witness_dir):
+    return Path("witness-domain"), store_dir
+
+
+def _missing_dir(tmp_path, store_dir, witness_dir):
+    return tmp_path / "absent-witness-domain", store_dir
+
+
+def _symlinked_dir(tmp_path, store_dir, witness_dir):
+    alias = tmp_path / "witness-alias"
+    alias.symlink_to(witness_dir, target_is_directory=True)
+    return alias, store_dir
+
+
+def _group_writable(tmp_path, store_dir, witness_dir):
+    witness_dir.chmod(0o770)
+    return witness_dir, store_dir
+
+
+def _same_dir(tmp_path, store_dir, witness_dir):
+    return store_dir, store_dir
+
+
+def _inside_store_dir(tmp_path, store_dir, witness_dir):
+    return _private_dir(store_dir / "witness"), store_dir
+
+
+def _store_inside_witness_dir(tmp_path, store_dir, witness_dir):
+    return witness_dir, _private_dir(witness_dir / "store")
+
+
+def _symlinked_file(tmp_path, store_dir, witness_dir):
+    target = tmp_path / "testonly-elsewhere.sqlite3"
+    target.write_bytes(b"")
+    (witness_dir / WITNESS_FILENAME).symlink_to(target)
+    return witness_dir, store_dir
+
+
+@pytest.mark.parametrize("layout", [_relative, _missing_dir, _symlinked_dir, _group_writable, _same_dir,
+                                    _inside_store_dir, _store_inside_witness_dir, _symlinked_file],
+                         ids=["relative", "missing-dir", "symlinked-dir", "group-writable", "same-dir",
+                              "inside-store-dir", "store-inside-witness-dir", "symlinked-file"])
+def test_witness_directory_must_be_separate_private_and_real(tmp_path, store_dir, witness_dir, clock, layout):
+    chosen_dir, chosen_store_dir = layout(tmp_path, store_dir, witness_dir)
+    chosen_store = chosen_store_dir / "testonly-voice-reference-store.sqlite3"
+    created_before = sorted(str(path) for path in tmp_path.rglob("*"))
+
+    with pytest.raises(WitnessError):
+        initialize_revocation_witness(chosen_dir, store_id=STORE_ID, store_path=chosen_store, clock_ms=clock)
+    with pytest.raises(WitnessError):
+        open_revocation_witness(chosen_dir, store_id=STORE_ID, store_path=chosen_store, clock_ms=clock)
+
+    assert sorted(str(path) for path in tmp_path.rglob("*")) == created_before
+
+
+def test_committed_stops_and_identity_cannot_be_updated_or_deleted(witness, witness_file):
+    record = _publish(witness)
+
+    for statement, message in (("UPDATE wtn_stops SET consent_id = consent_id", "append-only"),
+                               ("DELETE FROM wtn_stops", "append-only"),
+                               ("UPDATE wtn_meta SET store_id = store_id", "immutable"),
+                               ("DELETE FROM wtn_meta", "immutable")):
+        with pytest.raises(sqlite3.DatabaseError, match=message):
+            _raw(witness_file, statement)
+
+    assert witness.list_stops(after_sequence=0, limit=10) == (record,)
+
+
+@pytest.mark.parametrize("arguments", [{"stop_id": "vst_bad"}, {"consent_id": "vrc_bad"},
+                                       {"expected_head": LedgerCheckpoint(0, "not-a-digest")}],
+                         ids=["stop-id", "consent-id", "expected-head"])
+def test_malformed_publication_input_is_refused_before_any_write(witness, arguments):
+    genesis = witness.head()
+
+    with pytest.raises(ValueError):
+        witness.publish_consent_revocation(**{"stop_id": STOP_1, "consent_id": CONSENT, "expected_head": genesis,
+                                              **arguments})
+
+    assert witness.head() == genesis
+
+
+def test_replay_does_not_report_caught_up_if_a_stop_arrives_during_the_batch(witness, store_path, clock, monkeypatch):
+    _publish(witness, OTHER_CONSENT, STOP_1)
+    original = witness.list_stops
+
+    def publish_after_listing(**kwargs):
+        batch = original(**kwargs)
+        _publish(witness, CONSENT, STOP_2)
+        return batch
+
+    with monkeypatch.context() as patch:
+        patch.setattr(witness, "list_stops", publish_after_listing)
+        assert _replay(witness, store_path, clock, max_stops=1) == ReplayResult(applied=1, caught_up=False)
+    assert _replay(witness, store_path, clock) == ReplayResult(applied=1, caught_up=True)
+
+
+@pytest.mark.parametrize("unsafe", ["group-writable", "hardlink"])
+def test_witness_file_must_remain_owner_controlled(witness, witness_dir, witness_file, store_path, clock,
+                                                   tmp_path, unsafe):
+    if unsafe == "group-writable":
+        witness_file.chmod(0o660)
+    else:
+        (tmp_path / "second-link").hardlink_to(witness_file)
+    with pytest.raises(WitnessError, match="owner-controlled"):
+        _reopen(witness_dir, store_path, clock)
