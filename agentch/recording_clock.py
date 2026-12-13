@@ -40,7 +40,8 @@ EFFECTIVE_TRUSTED_SQL = "(CASE WHEN r.clock_start_at_ms IS NOT NULL THEN 1 ELSE 
 # Aliased to the historical names so views keep one code path; ingest values get explicit names.
 CLOCK_COLUMNS = f"""{EFFECTIVE_START_SQL} AS occurred_at_ms, {EFFECTIVE_TRUSTED_SQL} AS recorded_at_trusted,
        r.occurred_at_ms AS ingest_occurred_at_ms, r.recorded_at_trusted AS ingest_recorded_at_trusted,
-       r.clock_revision, r.clock_start_at_ms, r.clock_end_at_ms, r.clock_start_input"""
+       r.clock_revision, r.clock_start_at_ms, r.clock_end_at_ms, r.clock_start_input,
+       r.recorded_at_basis AS ingest_recorded_at_basis"""
 
 # A task's due date depends on the recording clock when it was resolved (or left unresolved)
 # from the recording date. Explicit ISO dates, vague phrases and no due date do not.

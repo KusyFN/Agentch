@@ -8,6 +8,7 @@ from typing import Any
 
 from agentch import queries
 from agentch.follow_up_evidence import evidence_key
+from agentch.intake import AUDAY_FILENAME_BASIS
 from agentch.recording_clock import CLOCK_BASIS_ADMIN, due_depends_on_clock, due_needs_revalidation
 from agentch.task_cancellation import cancellation_view
 from agentch.textutil import build_snippet
@@ -35,7 +36,11 @@ def time_basis(row: sqlite3.Row) -> str:
     """Admin trust is reported separately from source (device/manual intake) trust."""
     if clock_corrected(row):
         return TIME_BASIS_ADMIN
-    return TIME_BASIS_SOURCE if row["recorded_at_trusted"] else TIME_BASIS_UNKNOWN
+    if not row["recorded_at_trusted"]:
+        return TIME_BASIS_UNKNOWN
+    if "ingest_recorded_at_basis" in row.keys() and row["ingest_recorded_at_basis"] == AUDAY_FILENAME_BASIS:
+        return AUDAY_FILENAME_BASIS
+    return TIME_BASIS_SOURCE
 
 
 def trusted_start_ms(row: sqlite3.Row) -> int | None:
@@ -66,7 +71,8 @@ def _ingest_time_view(row: sqlite3.Row) -> dict[str, Any]:
     start_ms = row["ingest_occurred_at_ms"] if row["ingest_recorded_at_trusted"] else None
     duration_ms = row["duration_ms"]
     # A trusted explicit source end (schema 7, manual intake) wins. Otherwise the end is derived
-    # only from a trusted start plus the measured duration. Filenames and receipt are never used.
+    # only from a trusted start plus the measured duration. Receipt is never used; a filename only
+    # via the opt-in native Auday start (basis 'auday_native_filename_utc').
     end_ms = row["source_end_at_ms"] if start_ms is not None else None
     end_basis = "client_recorded_end_at" if end_ms is not None else None
     if end_ms is None and start_ms is not None and duration_ms is not None:
