@@ -57,6 +57,9 @@ def build_worker(settings: Settings, env: Mapping[str, str]) -> Worker:
     # job is claimed. With the default 'none' nothing is attached and no whole-recording decode
     # ever happens in production; chunking streams PCM instead.
     diarizer, diarization_decoder = build_diarizer(settings)
+    if settings.wav_block_commitments_enabled:
+        # One line at start so an operator can confirm the opt-in before checking a canary chunk.
+        logger.info("opt-in WAV block commitments enabled: only chunks written from now on can be attested")
     return Worker(
         settings=settings,
         store=store,

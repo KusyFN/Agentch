@@ -33,7 +33,8 @@ Streaming pass-1 checkpoint (agentch.analysis_checkpoint): written, reused-and-r
 deleted only through the same lease-fenced transactions; deleted together with chunk
 registration and with every failure. It never changes when or how often a provider is called.
 
-WAV block commitments (opt-in, Settings.wav_block_commitments_enabled, default off; see
+WAV block commitments (opt-in, AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED / Settings.wav_block_commitments_enabled,
+default off; see
 agentch.chunk_block_commitments): only the streaming path computes them, from the exact bytes pass 2 writes, with no
 transaction held, and stores them in the chunk registration transaction after the ownership update. Either every
 new chunk of the recording gets its commitments or none does; a capture or storage refusal leaves the chunks

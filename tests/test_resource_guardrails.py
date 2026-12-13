@@ -237,6 +237,22 @@ def test_dockerfile_default_target_is_plain_base_and_extra_is_opt_in() -> None:
         assert forbidden not in dockerfile, forbidden
 
 
+def test_wav_block_commitment_overlay_only_sets_the_worker_flag_and_base_stays_off() -> None:
+    flag = "AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED"
+    overlay = _read("docker-compose.wav-block-commitments.yml")
+    body = overlay.split("\nservices:\n", 1)[1]
+    settings_lines = [line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+    # The base stack never passes the flag, so a stray .env or shell value cannot switch it on.
+    for name in ("docker-compose.yml", "docker-compose.diarization.yml", "docker-compose.auday-async.yml",
+                 "docker-compose.secrets.yml"):
+        assert flag not in _read(name), name
+    # The overlay touches only the worker's environment, with exactly one variable.
+    assert settings_lines == ["worker:", "environment:", f'{flag}: "true"']
+    assert "\nsecrets:" not in overlay and "\nvolumes:" not in overlay
+    assert f"# {flag}=false" in _read(".env.example")  # documented, commented out
+
+
 def test_diarization_overlay_is_worker_only_with_read_only_single_file_mounts() -> None:
     compose = _read("docker-compose.yml")
     overlay = _read("docker-compose.diarization.yml")
