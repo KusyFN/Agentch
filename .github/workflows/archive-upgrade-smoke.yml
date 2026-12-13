@@ -1,0 +1,134 @@
+name: Archive upgrade smoke
+# Linux Docker regression: an archive written by a pinned public release must keep working after the upgrade
+# to the tested commit. Two checkouts (the pinned OLD_SHA and this commit) are built with their own unchanged
+# Dockerfiles (default runtime target; nothing is installed on top). Each phase runs once, offline, as
+# uid 10001, in a container of its own version, driven by scripts/archive_upgrade_smoke.py from this commit
+# (bind-mounted read-only). The harness needs only the packages each image already has (FastAPI TestClient,
+# httpx, numpy, ffmpeg), so there is no extra CI image.
+#
+#   1. seed (old image): native Auday async receipts with a trusted time and with unknown time, transcribed
+#      by the real worker; one more upload left queued; results, searches and jobs recorded.
+#   2. upgrade (new image): the old archive is mounted read-only and stays the rollback copy; a copy is
+#      migrated, checked for unchanged answers and identical receipts on resend, the queued job is processed
+#      exactly once per chunk, then everything is re-checked after a restart.
+#
+# Fake transcription provider and generated WAV only: no secret, key, network or real inference. The
+# result-token key and the API tokens are throwaway values of this run and are deleted at the end.
+# To move the baseline, change OLD_SHA together with OLD_SCHEMA (and NEW_SCHEMA when this commit adds one).
+on:
+  pull_request:
+    paths:
+      - scripts/archive_upgrade_smoke.py
+      - .github/workflows/archive-upgrade-smoke.yml
+      - Dockerfile
+      - pyproject.toml
+      - agentch/**
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: archive-upgrade-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  archive-upgrade-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OPENAI_API_KEY: ""
+      OPENAI_API_KEY_FILE: ""
+      AGENTCH_OPENAI_API_KEY_SECRET_FILE: ""
+      # Public release with schema 15 ("Document a staged rollout for Auday automatic transcription", #62).
+      OLD_SHA: 599c7c0234c7b21d812ac263ca21cd02221d0448
+      OLD_SCHEMA: "15"
+      NEW_SCHEMA: "19"
+      OLD_IMAGE: agentch-upgrade-old:${{ github.run_id }}-${{ github.run_attempt }}
+      NEW_IMAGE: agentch-upgrade-new:${{ github.run_id }}-${{ github.run_attempt }}
+      SEED_CONTAINER: agentch-upgrade-seed-${{ github.run_id }}-${{ github.run_attempt }}
+      UPGRADE_CONTAINER: agentch-upgrade-new-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: new
+          persist-credentials: false
+
+      - name: Check out the pinned old release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.OLD_SHA }}
+          path: old
+          persist-credentials: false
+
+      - name: Build both images from their own Dockerfiles
+        run: |
+          set -euo pipefail
+          [ "$(git -C old rev-parse HEAD)" = "$OLD_SHA" ] || { echo "old checkout is not $OLD_SHA"; exit 1; }
+          printf 'old: %s\nnew: %s\n' "$(git -C old rev-parse HEAD)" "$(git -C new rev-parse HEAD)"
+          timeout 420s docker build --tag "$OLD_IMAGE" old
+          timeout 420s docker build --tag "$NEW_IMAGE" new
+
+      - name: Prepare run-only directories and a throwaway result-token key
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "${RUNNER_TEMP}/agentch-archive-upgrade.XXXXXX")"
+          echo "UPGRADE_DIR=$dir" >> "$GITHUB_ENV"
+          # old: the archive (rollback copy); state: what phase 1 observed; work: the upgraded copy.
+          sudo install -d -o 10001 -g 10001 -m 0700 "$dir/old" "$dir/state" "$dir/work"
+          (umask 077 && python3 -c "import secrets; print(secrets.token_hex(32))" > "$dir/result.key")
+          sudo chown 10001:10001 "$dir/result.key"
+          sudo chmod 0400 "$dir/result.key"
+
+      - name: Phase 1 - seed the archive with the old release (offline)
+        run: |
+          set -euo pipefail
+          timeout 300s docker run --rm --name "$SEED_CONTAINER" \
+            --network none --user 10001:10001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --cpus 2 --memory 2g --memory-swap 2g --pids-limit 128 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/new/scripts/archive_upgrade_smoke.py,target=/harness/archive_upgrade_smoke.py,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/result.key,target=/run/upgrade/result.key,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/old,target=/upgrade/old" \
+            --mount "type=bind,source=$UPGRADE_DIR/state,target=/upgrade/state" \
+            "$OLD_IMAGE" \
+            python -I /harness/archive_upgrade_smoke.py seed --expect-schema "$OLD_SCHEMA" \
+              --archive /upgrade/old --state /upgrade/state/state.json --key-file /run/upgrade/result.key \
+            | tee "$UPGRADE_DIR/seed.log"
+          tail -n 1 "$UPGRADE_DIR/seed.log" | python3 -c 'import json, sys; s = json.load(sys.stdin); assert s["result"] == "pass", s'
+          # Independent of the harness: the digest of every archive file, re-checked after phase 2.
+          manifest="$(sudo sh -c 'cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum' _ "$UPGRADE_DIR/old")"
+          printf '%s\n' "$manifest" > "$UPGRADE_DIR/old.sha256"
+          wc -l < "$UPGRADE_DIR/old.sha256"
+
+      - name: Phase 2 - upgrade a copy with the tested commit (offline, old archive read-only)
+        run: |
+          set -euo pipefail
+          timeout 300s docker run --rm --name "$UPGRADE_CONTAINER" \
+            --network none --user 10001:10001 --read-only --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --cpus 2 --memory 2g --memory-swap 2g --pids-limit 128 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/new/scripts/archive_upgrade_smoke.py,target=/harness/archive_upgrade_smoke.py,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/result.key,target=/run/upgrade/result.key,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/old,target=/upgrade/old,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/state,target=/upgrade/state,readonly" \
+            --mount "type=bind,source=$UPGRADE_DIR/work,target=/upgrade/work" \
+            "$NEW_IMAGE" \
+            python -I /harness/archive_upgrade_smoke.py upgrade \
+              --expect-old-schema "$OLD_SCHEMA" --expect-new-schema "$NEW_SCHEMA" \
+              --old-archive /upgrade/old --work /upgrade/work --state /upgrade/state/state.json \
+              --key-file /run/upgrade/result.key \
+            | tee "$UPGRADE_DIR/upgrade.log"
+          tail -n 1 "$UPGRADE_DIR/upgrade.log" | python3 -c 'import json, sys; s = json.load(sys.stdin); assert s["result"] == "pass", s'
+          cat "$UPGRADE_DIR/old.sha256" | sudo sh -c 'cd "$1" && sha256sum --strict --quiet -c -' _ "$UPGRADE_DIR/old"
+          count="$(sudo sh -c 'cd "$1" && find . -type f | wc -l' _ "$UPGRADE_DIR/old")"
+          [ "$count" = "$(wc -l < "$UPGRADE_DIR/old.sha256")" ] \
+            || { echo "files were added to the old archive"; exit 1; }
+          echo "old archive unchanged on the host: rollback copy intact"
+
+      - name: Remove only this run's containers, images and files
+        if: always()
+        run: |
+          docker rm -f "$SEED_CONTAINER" "$UPGRADE_CONTAINER" > /dev/null 2>&1 || true
+          docker image rm "$OLD_IMAGE" "$NEW_IMAGE" > /dev/null 2>&1 || true
+          case "${UPGRADE_DIR:-}" in
+            "$RUNNER_TEMP"/agentch-archive-upgrade.??????) sudo rm -rf -- "$UPGRADE_DIR" ;;
+          esac
