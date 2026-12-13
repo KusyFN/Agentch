@@ -88,6 +88,9 @@ class CheckedFile:
     role: str
     device: int
     inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
     content_sha256: bytes = field(repr=False)
     frames: int
 
@@ -215,8 +218,8 @@ def _check_file_keeping_bytes(raw_path: str, role: str) -> tuple[CheckedFile, by
     except OSError:
         raise FileCheckRefused("file_unreadable", role, f"{role}: the file could not be read") from None
     frames = _canonical_frames(data, role)
-    checked = CheckedFile(role=role, device=info.st_dev, inode=info.st_ino,
-                          content_sha256=hashlib.sha256(data).digest(), frames=frames)
+    checked = CheckedFile(role=role, device=info.st_dev, inode=info.st_ino, size=info.st_size,
+                          mtime_ns=info.st_mtime_ns, ctime_ns=info.st_ctime_ns, content_sha256=hashlib.sha256(data).digest(), frames=frames)
     return checked, data
 
 
