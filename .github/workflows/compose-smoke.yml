@@ -179,6 +179,79 @@ jobs:
           [ "$status" = transcribed ]
           echo "INGEST_TOKEN=$ingest" >> "$GITHUB_ENV"
 
+      - name: Verify worker-only WAV commitments and rollback on Linux
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          overlay="$COMPOSE_FILE:docker-compose.wav-block-commitments.yml"
+          docker compose config --format json > "$CI_DIR/plain.json"
+          COMPOSE_FILE="$overlay" docker compose config --format json > "$CI_DIR/attested.json"
+          python3 - "$CI_DIR/plain.json" "$CI_DIR/attested.json" <<'PY'
+          import json, sys
+          before, after = (json.load(open(path)) for path in sys.argv[1:])
+          flag = "AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED"
+          assert flag not in before["services"]["worker"]["environment"]
+          assert after["services"]["worker"]["environment"].pop(flag) == "true"
+          assert after == before, "the overlay must change only the worker flag"
+          PY
+
+          unchanged_services=$(docker compose ps -q api retention)
+          COMPOSE_FILE="$overlay" docker compose up -d --no-deps --force-recreate worker
+          worker=$(docker compose ps -q worker)
+          enabled=$(docker compose exec -T worker printenv AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED)
+          [ "$enabled" = true ]
+          [ "$(docker compose ps -q api retention)" = "$unchanged_services" ]
+
+          upload_tone() {
+            local hz="$1" result recording status
+            python3 - "$CI_DIR/commitment.wav" "$hz" <<'PY'
+          import math, struct, sys, wave
+          rate, freq = 16000, int(sys.argv[2])
+          samples = [0] * (rate // 2) + [int(8000 * math.sin(2 * math.pi * freq * i / rate)) for i in range(rate * 2)]
+          with wave.open(sys.argv[1], "wb") as w:
+              w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+              w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+          PY
+            result=$(curl -fsS --max-time 15 -H "Authorization: Bearer $INGEST_TOKEN" -F source=manual \
+              -F "file=@$CI_DIR/commitment.wav;type=audio/wav" "http://127.0.0.1:${CI_API_PORT}/v1/audio/transcriptions")
+            recording=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["agentch"]["recording_id"])' "$result")
+            for _ in $(seq 1 30); do
+              status=$(curl -fsS --max-time 5 -H "Authorization: Bearer $READ_TOKEN" \
+                "http://127.0.0.1:${CI_API_PORT}/v1/recordings/$recording" \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+              case "$status" in
+                transcribed) printf '%s\n' "$recording"; return 0 ;;
+                failed) break ;;
+              esac
+              sleep 2
+            done
+            echo "Canary recording failed to finish: $status" >&2
+            return 1
+          }
+
+          attested=$(upload_tone 550)
+          docker compose up -d --no-deps --force-recreate worker
+          [ "$(docker compose ps -q worker)" != "$worker" ]
+          [ "$(docker compose ps -q api retention)" = "$unchanged_services" ]
+          if docker compose exec -T worker printenv AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED; then
+            echo "Rollback did not remove the worker flag"; exit 1
+          fi
+          rollback=$(upload_tone 770)
+          docker compose exec -T worker python - "$RECORDING_ID" "$attested" "$rollback" <<'PY'
+          import sqlite3, sys
+          from pathlib import Path
+          from agentch.config import Settings
+          assert len(set(sys.argv[1:])) == 3, "expected three distinct recordings"
+          path = Settings.from_env().db_path
+          uri = Path(path).as_uri() + "?mode=ro"
+          with sqlite3.connect(uri, uri=True) as conn:
+              for recording, expected in zip(sys.argv[1:], (0, 1, 0), strict=True):
+                  for table, count in (("chunks", 1), ("chunk_block_commitments", expected), ("usage_events", 1)):
+                      found = conn.execute(f"SELECT count(*) FROM {table} WHERE recording_id = ?", (recording,)).fetchone()[0]
+                      assert found == count, (table, found, count)
+          print("base off, new chunks attested opt-in only, rollback off, no duplicate provider usage")
+          PY
+
       - name: Dedicated retention service expires audio with the worker stopped
         run: |
           set -euo pipefail

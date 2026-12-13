@@ -36,6 +36,7 @@ from agentch.worker import Worker
 REPO = Path(__file__).resolve().parents[1]
 TABLE = "chunk_block_commitments"
 RID = "rec_" + "0" * 32
+FLAG = "AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED"
 
 
 # --- helpers ---------------------------------------------------------------------------------------------------
@@ -204,16 +205,78 @@ def test_enabled_capture_stores_commitments_that_verify_after_a_restart(harness:
     assert harness.get(f"/v1/recordings/{recording_id}").json()["status"] == "transcribed"
 
 
-def test_disabled_by_default_and_not_switchable_from_the_environment(harness: Harness) -> None:
-    assert harness.settings.wav_block_commitments_enabled is False
-    env = {"AGENTCH_DATA_DIR": str(harness.settings.data_dir), "AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED": "true"}
-    assert Settings.from_env(env).wav_block_commitments_enabled is False
-    with pytest.raises(ConfigError):
-        replace(harness.settings, wav_block_commitments_enabled="yes")
+def _settings_from_env(harness: Harness, flag: str | None) -> Settings:
+    """The harness settings, loaded through the real environment loader, with the flag unset (None) or set."""
+    env = {
+        "AGENTCH_DATA_DIR": str(harness.settings.data_dir),
+        "AGENTCH_TRANSCRIPTION_PROVIDER": "fake",
+        "AGENTCH_TIMEZONE": harness.settings.timezone,
+        "AGENTCH_RETRY_BASE_SECONDS": str(harness.settings.retry_base_seconds),
+        "AGENTCH_RETRY_MAX_SECONDS": str(harness.settings.retry_max_seconds),
+        "AGENTCH_MAX_JOB_ATTEMPTS": str(harness.settings.max_job_attempts),
+    }
+    if flag is not None:
+        env[FLAG] = flag
+    return Settings.from_env(env, resolve_data_dir=False)
 
-    recording_id, _ = _process(harness, seed=1102, settings=harness.settings)
-    assert len(_chunks(harness, recording_id)) == 2
-    assert _stored(harness, recording_id) == []
+
+def test_environment_flag_is_off_by_default_and_parsed_strictly(harness: Harness) -> None:
+    assert harness.settings.wav_block_commitments_enabled is False
+    # Unset or blank keeps the default, and the loader changes nothing else.
+    for unset in (None, "", "   "):
+        assert _settings_from_env(harness, unset) == harness.settings
+    for raw in ("true", "TRUE", "1", "yes", " on "):
+        assert _settings_from_env(harness, raw) == _enabled(harness)
+    for raw in ("false", "0", "no", "off"):
+        assert _settings_from_env(harness, raw).wav_block_commitments_enabled is False
+    # Anything else stops the process at start instead of guessing.
+    for raw in ("maybe", "2", "enabled", "t", "true!", "-1"):
+        with pytest.raises(ConfigError, match=FLAG):
+            _settings_from_env(harness, raw)
+    for value in ("yes", 1, None):
+        with pytest.raises(ConfigError, match=FLAG):
+            replace(harness.settings, wav_block_commitments_enabled=value)
+
+
+def test_worker_stores_commitments_only_when_the_environment_opts_in_with_no_extra_transcription_calls(
+    harness: Harness,
+) -> None:
+    def run(seed: int, flag: str | None) -> tuple[str, list[tuple[int, int]]]:
+        recording_id = harness.upload_ok(wav_bytes(synth_samples(STANDARD_PARTS, seed=seed)))
+        worker = _streaming_worker(harness, WaveBlockSource(), settings=_settings_from_env(harness, flag))
+        assert harness.drain(worker) == 1
+        assert harness.job_for(recording_id)["status"] == "succeeded"
+        calls = worker._provider.calls  # noqa: SLF001
+        return recording_id, [(call.chunk_index, call.duration_ms) for call in calls]
+
+    default_id, default_calls = run(1102, None)
+    off_id, off_calls = run(1118, "false")
+    on_id, on_calls = run(1119, "true")
+
+    assert _stored(harness, default_id) == [] and _stored(harness, off_id) == []
+    on_chunks = _chunks(harness, on_id)
+    assert [r["chunk_id"] for r in _stored(harness, on_id)] == [c["id"] for c in on_chunks]
+    with _db(harness) as conn:
+        assert all(load_chunk_commitments(conn, c["id"], now_ms=to_ms(harness.clock())) is not None for c in on_chunks)
+    # One provider call per chunk in every mode: the capture never adds or repeats a transcription.
+    assert len(on_chunks) == len(on_calls) == 2
+    assert default_calls == off_calls == on_calls
+    for recording_id in (default_id, off_id, on_id):  # the usage ledger the canary counts agrees
+        usage = _rows(harness, "SELECT outcome FROM usage_events WHERE recording_id = ?", (recording_id,))
+        assert [row["outcome"] for row in usage] == ["success", "success"]
+
+
+def test_worker_start_logs_the_opt_in_only_when_enabled(
+    harness: Harness, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agentch.runtime import build_worker
+
+    caplog.set_level(logging.INFO, logger="agentch.runtime")
+    for flag, expected in ((None, False), ("true", True)):
+        caplog.clear()
+        worker = build_worker(_settings_from_env(harness, flag), {})
+        worker.close()
+        assert ("opt-in WAV block commitments enabled" in caplog.text) is expected
 
 
 def test_capture_does_not_change_the_chunk_files(harness: Harness) -> None:

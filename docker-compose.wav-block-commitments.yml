@@ -1,0 +1,16 @@
+# Opt-in overlay: writer-side WAV block commitments for newly streamed chunks (see docs/wav-block-commitments.md).
+# Intended for a disposable, isolated canary stack with synthetic audio, not for a stack holding real recordings:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.wav-block-commitments.yml up -d --force-recreate worker
+#
+# Not used by the normal `docker compose up`; without this overlay the worker never receives the variable, so a
+# value left in .env or the shell has no effect on the base stack. Only the worker changes. api and retention get
+# nothing. No build target, mount, port, secret, schema change or resource limit changes.
+# Only chunks written after the worker starts with this overlay can be attested; existing chunks are never
+# recomputed or backfilled.
+# Rollback for future requests: start the worker again without this file. Existing commitment rows stay valid and
+# are removed with their audio by retention and erasure; no archive restore is needed or wanted.
+services:
+  worker:
+    environment:
+      AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED: "true"

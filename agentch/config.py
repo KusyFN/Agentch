@@ -194,8 +194,9 @@ class Settings:
     # available to admins in every mode, so turning the feature off never traps a grant.
     voice_reference_intents_enabled: bool = False
     # Writer-side WAV block commitments for newly streamed chunks (docs/wav-block-commitments.md, Issue #66).
-    # Disabled by default, and deliberately not read from the environment yet: only code that builds Settings
-    # explicitly (tests, a later reviewed integration) can turn it on, so no deployment switches it on by accident.
+    # AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED, disabled by default. Only the worker uses it, and Compose passes it
+    # only through the opt-in overlay docker-compose.wav-block-commitments.yml, so the base stack never turns it on.
+    # It affects only chunks written after the worker starts with it; existing chunks are never attested.
     # Off: the worker writes exactly what it wrote before and stores no commitments.
     wav_block_commitments_enabled: bool = False
     # Opt-in: on the native async PCM WAV path only, and only when no explicit recorded_at was sent,
@@ -208,7 +209,7 @@ class Settings:
         if not isinstance(self.voice_reference_intents_enabled, bool):
             raise ConfigError("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED must be a boolean")
         if not isinstance(self.wav_block_commitments_enabled, bool):
-            raise ConfigError("wav_block_commitments_enabled must be a boolean")
+            raise ConfigError("AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED must be a boolean")
         if self.transcription_provider is not None and self.transcription_provider not in TRANSCRIPTION_PROVIDERS:
             raise ConfigError(
                 f"AGENTCH_TRANSCRIPTION_PROVIDER must be one of {TRANSCRIPTION_PROVIDERS}, "
@@ -465,6 +466,7 @@ class Settings:
                 "AGENTCH_AUDAY_ASYNC_REQUESTS_PER_SECOND", cls.auday_async_requests_per_second
             ),
             voice_reference_intents_enabled=reader.boolean("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED", False),
+            wav_block_commitments_enabled=reader.boolean("AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED", False),
         )
 
 

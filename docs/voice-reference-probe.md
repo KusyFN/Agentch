@@ -16,9 +16,10 @@ What this slice does **not** do:
 - It never opens the original upload, never decodes a whole recording, and never accepts a path from a caller.
 - It never computes or stores [WAV block commitments](wav-block-commitments.md). It only reads the commitments
   the streaming worker stored when it wrote the chunk, so no earlier chunk is attested after the fact.
-- It is not enabled anywhere. The commitment capture (`Settings.wav_block_commitments_enabled`) is still off by
-  default and has no environment variable, so in a deployment today every chunk is unattested and every probe
-  ends with `source_unattested`.
+- It is not enabled anywhere by default. The commitment capture (`AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED`) is off by
+  default and is meant only for an [isolated synthetic canary](wav-block-commitments.md#isolated-synthetic-canary-before-real-enrollment).
+  In a deployment without it, every chunk is unattested and every probe ends with `source_unattested`. With it,
+  only chunks written after the worker started with it can pass.
 
 ## Usage
 
