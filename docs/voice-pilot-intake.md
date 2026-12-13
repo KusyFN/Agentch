@@ -93,7 +93,9 @@ The intake has no option for a real WAV file. These parts are missing before rea
 
 1. **Direct, separate WAV transfer.** No step copies exactly one operator-provided file per reference or query into
    the scratch root from an approved inbox, records its SHA-256, accepts only one strict format, or keeps the
-   reference and query files of separate sessions apart.
+   reference and query files of separate sessions apart. The read-only [file check](voice-pilot-file-check.md) now
+   covers the strict format and the duplicate checks across roles; copying, recording a hash and retention are
+   still missing.
 2. **Reviewed segment and span assignment.** Here a synthetic diarizer puts all speech in slot `A`, and the span is
    chosen automatically at the start of the segment. Real audio needs a person to review the slot of each segment and
    to choose each reference and query span, with a record of that review.
