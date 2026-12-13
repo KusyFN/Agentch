@@ -477,6 +477,81 @@ def task_view(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+DUE_DATE_TRUSTED = "trusted"
+DUE_DATE_WITHHELD = "withheld"
+DUE_DATE_NONE = "none"
+
+
+def _confirmed_due_view(row: sqlite3.Row) -> dict[str, Any]:
+    """Due fields for the confirmed-open view. A computed date is shown only when it is trusted.
+
+    text is the verbatim due expression (an untrusted quotation). A computed date that fails the
+    follow-up trust gates (guessed year, unanchored relative date, stale clock revision) is
+    returned as null with date_status 'withheld' and the reason, so a consumer never presents it
+    as authoritative. date_status 'none' means no date could be computed (possibly no deadline).
+    """
+    if row["due_date"] is None:
+        status, reason, shown = DUE_DATE_NONE, None, None
+    else:
+        reason = queries.due_date_withheld_reason(row)
+        status = DUE_DATE_WITHHELD if reason is not None else DUE_DATE_TRUSTED
+        shown = row["due_date"] if reason is None else None
+    return {
+        "text": row["due_text"],
+        "date": shown,
+        "date_status": status,
+        "withheld_reason": reason,
+        "basis": row["due_date_basis"],
+    }
+
+
+def confirmed_open_task_view(row: sqlite3.Row) -> dict[str, Any]:
+    """A task from queries.list_confirmed_open_tasks, reduced to what an assistant may rely on.
+
+    Every row already passed the server-side gates (accepted, open, not canceled, usable evidence),
+    so completion, cancellation and hold fields are omitted. Admin review/completion notes and the
+    cancellation reason are never included. owner_relation is the explicit owner marker only.
+    """
+    owner = None
+    owner_relation = RELATION_UNKNOWN
+    if row["owner_label"] is not None:
+        owner_relation = speaker_relation(row["owner_label"], row["owner_is_self"], row["self_label"])
+        owner = speaker_view(row["owner_label"], row["owner_display_name"], row["owner_speaker_id"], owner_relation)
+    latest_version = row["revision_version"]
+    return {
+        "task_id": row["id"],
+        "text": row["text"],
+        "kind": row["kind"],
+        "commitment": row["commitment"],
+        "owner": owner,
+        "owner_relation": owner_relation,
+        "source_speaker": speaker_view(
+            row["source_speaker_label"], row["source_speaker_display_name"], row["source_speaker_id"],
+            speaker_relation(row["source_speaker_label"], row["source_speaker_is_self"], row["self_label"]),
+        ),
+        "due": _confirmed_due_view(row),
+        "source": {
+            **citation_view(row["recording_id"], row["segment_id"], row["start_ms"], row["end_ms"]),
+            **speech_time_view(row),
+            "evidence": {
+                "extracted_from": TEXT_KIND_MACHINE,
+                # Under the gate this is null (never revised) or a clear the review observed.
+                "latest_revision_version": latest_version,
+                "latest_revision_kind": revision_kind(row["revision_action"]) if latest_version is not None else None,
+                "latest_revision_ref": (
+                    revision_ref(row["recording_id"], row["segment_id"], latest_version)
+                    if latest_version is not None else None
+                ),
+                "reviewed_revision_version": row["review_evidence_version"],
+            },
+        },
+        "review": {
+            "state": row["review_state"],
+            "reviewed_at": iso_from_ms(row["reviewed_at_ms"]),
+        },
+    }
+
+
 def _due_reference(row: sqlite3.Row) -> str | None:
     """How a recording-date-dependent due date was anchored; see task_extraction.REFERENCE_*."""
     if row["due_date_reference"] is not None:

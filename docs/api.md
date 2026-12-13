@@ -5,7 +5,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`. E
 | Scope | Allowed |
 | --- | --- |
 | `ingest` | `POST /v1/audio/transcriptions` only. It cannot read anything back. |
-| `read` | `GET /v1/search`, `/v1/recordings…`, `/v1/tasks` and `/v1/follow-ups`. It cannot write. |
+| `read` | `GET /v1/search`, `/v1/recordings…`, `/v1/tasks`, `/v1/tasks/confirmed-open` and `/v1/follow-ups`. It cannot write. |
 | `admin` | `/v1/admin/*`. It cannot read transcripts through the agent endpoints. |
 
 Errors use `{"detail": {"code": "...", "message": "..."}}`. 401 Unauthorized means the token is missing, unknown or revoked. 403 Forbidden (`insufficient_scope`) means the token is valid but has the wrong scope. 422 Unprocessable Entity means the input is invalid.
@@ -187,6 +187,20 @@ A reviewed task whose segment was never revised is unaffected (`needs_recheck: f
 
 A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<review_state>`). It stays the same across polls and changes only when the due date or review state changes. The adapter must store the keys it has delivered itself, because Agentch keeps no delivery state. Agentch does not choose a notification channel; the user must select one (for example chat, mail or a desktop notification) and configure it in the adapter.
 
+### Confirmed open todos
+
+`GET /v1/tasks/confirmed-open?limit&offset` (MCP tool `list_confirmed_open_tasks`) answers "what are my confirmed open todos?". `GET /v1/tasks` is not suitable for that because it also lists accepted tasks whose source evidence is no longer valid. `GET /v1/follow-ups` is not suitable either because it omits tasks without a trusted due date and includes `pending` tasks. Both existing endpoints are unchanged.
+
+- A task is included only when all of these hold, checked in SQL before `limit`/`offset`: `review.state` is `accepted`, it is not completed, it is not canceled, its source segment and chunk belong to its recording, and its source evidence passes the same check as follow-ups. The evidence check passes when the source segment was never revised, or when its latest revision is a clear that an admin explicitly reviewed the task against. An unreviewed correction or clear, or a correction in force (even after review), holds the task out. Erasing the source segment or transcript deletes the task, so it disappears from this list.
+- It does not filter on `commitment` or due date. Accepted tasks with no deadline and `uncertain` accepted tasks are included. There are no other filters.
+- Items are ordered like `GET /v1/tasks` (newest trusted recording first, then segment start and `task_id`). `limit` defaults to 50 (1–100). `offset` defaults to 0 (0–10000); a larger value returns 422. `next_offset` is null on the last page or if continuing would exceed the offset cap (in that case, `pagination_limit_reached` is true and the listing is incomplete). Pages are live views, not a snapshot; between-page edits may change the result. Deduplicate by `task_id`.
+- Each item has `task_id`, `text`, `kind`, `commitment`, `owner`, `owner_relation`, `source_speaker`, `due`, `source` (the segment citation, the speech-time fields `spoken_at`, `time_basis`, `time_precision` and `spoken_within`, and an `evidence` object with `latest_revision_version`, `latest_revision_kind`, `latest_revision_ref` and `reviewed_revision_version`) and `review` (`state` and `reviewed_at`). The admin review note, completion note, cancellation reason and cancellation history are never returned. Completion, cancellation and hold fields are omitted because every listed item is open, active and not held.
+- `due.text` is the due expression as spoken (an untrusted quotation). `due.date` is set only when `due.date_status` is `trusted`, which requires the same conditions as follow-ups: basis `explicit_date`, or `relative_to_recording_time` anchored on `chunk_local_date`, and no pending due revalidation after a recording-clock correction. When the computed date fails these conditions, `due.date` is null, `due.date_status` is `withheld` and `due.withheld_reason` is `year_inferred`, `unanchored_relative_date`, `needs_revalidation` or `untrusted_basis`. Clients must not present a withheld date; they may quote `due.text` as said. `due.date_status` `none` means no date was computed, which can mean no deadline.
+- `owner_relation` comes only from the explicit owner marker of the recording (see the evidence rules in the MCP section). Tasks with `owner_relation` `unknown` (no owner label, or no owner marked in the recording) are listed so the user can see them, but a client must report them as owner unknown and must not count them as the user's. Display names, speaker labels and first-person wording are not identity.
+- Read-only: it sends no notifications, writes no follow-up ledger entry and changes no row.
+
+Integration limits: this is available only through the Agentch read API and the stdio MCP server (`agentch mcp`). It is not connected to a live Dot or Duet assistant, and Agentch does not push these tasks anywhere. No public host or deployment was added for it.
+
 ## Admin API (admin)
 
 | Endpoint | Purpose |
@@ -331,6 +345,8 @@ Admin scope only (401 without a token, 403 for `ingest`/`read`). It reads stored
 ## MCP (`agentch mcp`)
 
 `agentch mcp` runs a stdio JSON-RPC server that implements `initialize`, `ping`, `tools/list` and `tools/call`. It advertises protocol versions 2025-06-18, 2025-03-26 and 2024-11-05. Its tools include `search_transcripts`, `list_recordings`, `get_transcript`, `get_segment_context`, `list_task_candidates` and `list_follow_ups`. All of them are read-only and call the HTTP read API with `AGENTCH_READ_TOKEN`. `search_transcripts` accepts `order` (`time` by default, or `relevance`), which is passed through to `GET /v1/search`.
+
+`list_confirmed_open_tasks` (inputs `limit` 1–100 and `offset` 0–10000) calls `GET /v1/tasks/confirmed-open`; see [Confirmed open todos](#confirmed-open-todos). Its description tells the client that only `owner_relation` `self` can be the user's and that a withheld due date must not be stated.
 
 Schema 17 adds the `list_confirmed_people` and `search_confirmed_person` tools. The existing `search_transcripts` tool keeps its inputs and output; use `search_confirmed_person` to filter by the explicitly confirmed person. See [Confirmed people](confirmed-people.md).
 

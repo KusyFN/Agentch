@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
-from agentch.recording_clock import CLOCK_COLUMNS, DUE_CLOCK_CURRENT_SQL, EFFECTIVE_START_SQL, EFFECTIVE_TRUSTED_SQL
+from agentch.recording_clock import (
+    CLOCK_COLUMNS,
+    DUE_CLOCK_CURRENT_SQL,
+    EFFECTIVE_START_SQL,
+    EFFECTIVE_TRUSTED_SQL,
+    due_needs_revalidation,
+)
 from agentch.task_cancellation import (
     CANCELLATION_COLUMNS,
     FILTER_ACTIVE,
@@ -417,6 +423,54 @@ def list_follow_ups(
         f"{_TASK_SELECT} WHERE {' AND '.join(clauses)} ORDER BY t.due_date, t.id LIMIT ?",
         [*params, limit],
     ).fetchall()
+
+
+def list_confirmed_open_tasks(conn: sqlite3.Connection, *, limit: int, offset: int) -> list[sqlite3.Row]:
+    """Tasks an admin accepted that are still open, uncanceled and whose source evidence is usable.
+
+    Every gate is applied in SQL before LIMIT/OFFSET, so a page is never padded or shortened by
+    rows a consumer would have to drop. Deliberately not gated on commitment or due date: a reviewed
+    task with no (or an untrusted) due date is still a confirmed todo. The inner JOINs of
+    _TASK_SELECT require the source segment and recording to exist. Matching their recording IDs
+    (including the chunk) fails closed on inconsistent archive links; erasure removes the tasks. Ordered like GET /v1/tasks (newest trusted recording first, then id).
+    """
+    clauses = [
+        "t.review_state = 'accepted'",
+        "t.completed_at_ms IS NULL",
+        TASK_ACTIVE_SQL,
+        "s.recording_id = t.recording_id AND c.recording_id = t.recording_id",
+        # Same predicate as follow-ups: an unreviewed revision or an active correction holds the task.
+        FOLLOW_UP_EVIDENCE_OK,
+    ]
+    return conn.execute(
+        f"{_TASK_SELECT} WHERE {' AND '.join(clauses)} ORDER BY {_EFFECTIVE_ORDER}, s.start_ms, t.id LIMIT ? OFFSET ?",
+        [limit, offset],
+    ).fetchall()
+
+
+DUE_WITHHELD_YEAR_INFERRED = "year_inferred"
+DUE_WITHHELD_UNANCHORED = "unanchored_relative_date"
+DUE_WITHHELD_NEEDS_REVALIDATION = "needs_revalidation"
+DUE_WITHHELD_UNTRUSTED_BASIS = "untrusted_basis"
+
+
+def due_date_withheld_reason(row: sqlite3.Row) -> str | None:
+    """Why a computed due date fails the trust gates of list_follow_ups (Python mirror), else None.
+
+    Call only for a row with a due_date. The checks follow the SQL clauses in list_follow_ups:
+    trusted basis, chunk-local anchoring of relative dates (pre-schema-4 rows are not), and a
+    recording-date-dependent date derived under the current clock revision.
+    """
+    basis = row["due_date_basis"]
+    if basis == "month_day_year_inferred":
+        return DUE_WITHHELD_YEAR_INFERRED
+    if basis not in TRUSTED_DUE_BASES:
+        return DUE_WITHHELD_UNTRUSTED_BASIS
+    if basis == "relative_to_recording_time" and row["due_date_reference"] != "chunk_local_date":
+        return DUE_WITHHELD_UNANCHORED
+    if due_needs_revalidation(row):
+        return DUE_WITHHELD_NEEDS_REVALIDATION
+    return None
 
 
 def follow_up_change_key(row: sqlite3.Row) -> str:
