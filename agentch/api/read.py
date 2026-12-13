@@ -21,6 +21,7 @@ from agentch.api.deps import (
 )
 from agentch.api.views import (
     citation_view,
+    confirmed_open_task_view,
     follow_up_view,
     recording_view,
     revision_view,
@@ -338,4 +339,31 @@ def list_tasks(
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "tasks": [task_view(row) for row in rows],
         "next_offset": next_offset,
+    }
+
+
+# Cap the number of rows a client can ask to skip. This is not a database scan bound.
+CONFIRMED_OPEN_MAX_OFFSET = 10_000
+
+
+@router.get("/v1/tasks/confirmed-open")
+def list_confirmed_open_tasks(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=CONFIRMED_OPEN_MAX_OFFSET),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Admin-accepted, open, not canceled tasks whose source evidence is usable (fixed gates, no filters).
+
+    Read-only: no notification, no follow-up ledger entry, no write of any kind. Tasks without a
+    trusted due date are included; their computed date is withheld (see confirmed_open_task_view).
+    owner_relation 'unknown' tasks are included and must not be treated as the user's.
+    """
+    rows = queries.list_confirmed_open_tasks(conn, limit=limit + 1, offset=offset)
+    rows, next_offset = _page(rows, limit, offset)
+    capped = next_offset is not None and next_offset > CONFIRMED_OPEN_MAX_OFFSET
+    return {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE,
+        "tasks": [confirmed_open_task_view(row) for row in rows],
+        "next_offset": None if capped else next_offset,
+        "pagination_limit_reached": capped,
     }
