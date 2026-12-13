@@ -30,6 +30,10 @@ with synthetic fixtures. It is not production-ready and does not replace the
   reads a new stamp and checks again. If that recheck fails, the opened bytes are not returned.
 - The key is a parameter. It is never stored or logged. A wrong key, another key id or a tampered envelope is
   refused with `envelope_rejected`.
+- `read_match_snapshot(request, key=..., key_id=..., max_references=...)` returns the stored binding and opened
+  payload of every reference that `check_match` allows, read in one transaction between two fresh stamps, or a
+  refusal and no bytes. `confirm_match_snapshot(snapshot)` later checks that set again. See
+  [voice-reference-snapshot.md](voice-reference-snapshot.md).
 
 ## Trusted stamp and restore
 
