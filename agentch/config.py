@@ -202,10 +202,17 @@ class Settings:
     # Opt-in: on the native async PCM WAV path only, and only when no explicit recorded_at was sent,
     # trust the strict UTC timestamp in the exact observed Auday WAV basename (agentch.intake).
     auday_native_filename_clock_enabled: bool = False
+    # Incremental transcript feed (docs/transcript-feed.md). AGENTCH_TRANSCRIPT_FEED_ENABLED, disabled by default. Only
+    # the separate `agentch serve-feed` process reads it, and it refuses to start without it; the main API never
+    # mounts feed routes, whatever this value is. The completion events themselves are recorded in every mode (ids
+    # and times only), so turning the feed on later never needs a backfill and never delivers older completions.
+    transcript_feed_enabled: bool = False
 
     def __post_init__(self) -> None:
         self._validate_auday_sync()
         self._validate_auday_async()
+        if not isinstance(self.transcript_feed_enabled, bool):
+            raise ConfigError("AGENTCH_TRANSCRIPT_FEED_ENABLED must be a boolean")
         if not isinstance(self.voice_reference_intents_enabled, bool):
             raise ConfigError("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED must be a boolean")
         if not isinstance(self.wav_block_commitments_enabled, bool):
@@ -467,6 +474,7 @@ class Settings:
             ),
             voice_reference_intents_enabled=reader.boolean("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED", False),
             wav_block_commitments_enabled=reader.boolean("AGENTCH_WAV_BLOCK_COMMITMENTS_ENABLED", False),
+            transcript_feed_enabled=reader.boolean("AGENTCH_TRANSCRIPT_FEED_ENABLED", False),
         )
 
 

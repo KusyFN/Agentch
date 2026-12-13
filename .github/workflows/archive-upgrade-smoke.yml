@@ -40,7 +40,7 @@ jobs:
       # Public release with schema 15 ("Document a staged rollout for Auday automatic transcription", #62).
       OLD_SHA: 599c7c0234c7b21d812ac263ca21cd02221d0448
       OLD_SCHEMA: "15"
-      NEW_SCHEMA: "19"
+      NEW_SCHEMA: "20"
       OLD_IMAGE: agentch-upgrade-old:${{ github.run_id }}-${{ github.run_attempt }}
       NEW_IMAGE: agentch-upgrade-new:${{ github.run_id }}-${{ github.run_attempt }}
       SEED_CONTAINER: agentch-upgrade-seed-${{ github.run_id }}-${{ github.run_attempt }}

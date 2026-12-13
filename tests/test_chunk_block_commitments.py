@@ -556,7 +556,7 @@ def test_version_18_archive_upgrades_with_an_empty_table_and_unattested_chunks(h
     init_db(harness.settings.db_path)
 
     with _db(harness) as conn:
-        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 19
+        assert conn.execute("SELECT version FROM schema_meta").fetchone()[0] == SCHEMA_VERSION == 20
         assert conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0] == 0
         assert {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY rowid")] for t in audited} == before
         assert all(load_chunk_commitments(conn, c["id"], now_ms=to_ms(harness.clock())) is None for c in _chunks(harness, recording_id))

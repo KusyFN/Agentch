@@ -38,6 +38,11 @@ from agentch.retention import purge_expired_audio
 from agentch.segment_erasure import MAX_MANIFEST_BYTES, ManifestError, apply_manifest, export_manifest
 from agentch.storage import AudioStore
 from agentch.timeutil import iso_from_ms, parse_aware_timestamp, to_ms, utc_now
+from agentch.transcript_feed import FeedCredentialError
+from agentch.transcript_feed import create_credential as create_feed_credential
+from agentch.transcript_feed import list_credentials as list_feed_credentials
+from agentch.transcript_feed import revoke_credential as revoke_feed_credential
+from agentch.transcript_feed import rotate_credential as rotate_feed_credential
 
 DEFAULT_API_URL = "http://127.0.0.1:8080"
 
@@ -64,6 +69,41 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.set_defaults(handler=_serve)
+
+    serve_feed = commands.add_parser(
+        "serve-feed",
+        help="run the opt-in incremental transcript feed on a loopback address (separate from the API)",
+        description=(
+            "Serves only the read-only transcript feed (docs/transcript-feed.md) for the single feed credential. "
+            "Requires AGENTCH_TRANSCRIPT_FEED_ENABLED=true and an archive the main API or worker already upgraded. "
+            "Refuses any non-loopback --host."
+        ),
+    )
+    serve_feed.add_argument("--host", default="127.0.0.1")
+    serve_feed.add_argument("--port", type=int, default=8090)
+    serve_feed.set_defaults(handler=_serve_feed)
+
+    feed_credential = commands.add_parser(
+        "feed-credential", help="manage the single transcript feed credential (separate from API tokens)"
+    )
+    feed_commands = feed_credential.add_subparsers(required=True, metavar="action")
+    feed_create = feed_commands.add_parser(
+        "create", help="create the feed credential (printed once); it starts at the current feed head (no backfill)"
+    )
+    feed_create.add_argument("--name", required=True)
+    feed_create.set_defaults(handler=_feed_credential_create)
+    feed_list = feed_commands.add_parser("list", help="list feed credentials (never shows secrets)")
+    feed_list.set_defaults(handler=_feed_credential_list)
+    feed_rotate = feed_commands.add_parser(
+        "rotate",
+        help="replace the active feed credential with a new secret (printed once) that keeps its activation, "
+        "so the reader's saved cursor stays valid",
+    )
+    feed_rotate.add_argument("credential_id")
+    feed_rotate.set_defaults(handler=_feed_credential_rotate)
+    feed_revoke = feed_commands.add_parser("revoke", help="revoke a feed credential by its tfk_ id")
+    feed_revoke.add_argument("credential_id")
+    feed_revoke.set_defaults(handler=_feed_credential_revoke)
 
     worker = commands.add_parser("worker", help="run the transcription worker and retention purge")
     worker.add_argument("--once", action="store_true", help="process ready jobs, then exit")
@@ -351,6 +391,66 @@ def _serve(args: argparse.Namespace) -> int:
     from agentch.api import create_app
 
     uvicorn.run(create_app(Settings.from_env()), host=args.host, port=args.port)
+    return 0
+
+
+def _serve_feed(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from agentch.api.feed import create_feed_app, require_loopback_host
+
+    host = require_loopback_host(args.host)
+    uvicorn.run(create_feed_app(Settings.from_env()), host=host, port=args.port)
+    return 0
+
+
+def _feed_credential_create(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    try:
+        credential_id, token, baseline = create_feed_credential(conn, name=args.name, now_ms=to_ms(utc_now()))
+    except FeedCredentialError as exc:
+        print(f"feed-credential: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"feed credential {credential_id} (starts after event {baseline}). "
+        "Store this secret now; it is not shown again:",
+        file=sys.stderr,
+    )
+    print(token)
+    return 0
+
+
+def _feed_credential_rotate(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    try:
+        credential_id, token, baseline = rotate_feed_credential(conn, args.credential_id, now_ms=to_ms(utc_now()))
+    except FeedCredentialError as exc:
+        print(f"feed-credential: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"feed credential {credential_id} replaces {args.credential_id} (keeps activation after event {baseline}; "
+        "the reader keeps its saved cursor). Store this secret now; it is not shown again:",
+        file=sys.stderr,
+    )
+    print(token)
+    return 0
+
+
+def _feed_credential_list(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    for row in list_feed_credentials(conn):
+        state = f"revoked {iso_from_ms(row['revoked_at_ms'])}" if row["revoked_at_ms"] else "active"
+        rotated = f"\trotated from {row['rotated_from_credential_id']}" if row["rotated_from_credential_id"] else ""
+        print(f"{row['credential_id']}\t{row['name']}\tbaseline {row['baseline_seq']}\t{state}{rotated}")
+    return 0
+
+
+def _feed_credential_revoke(args: argparse.Namespace) -> int:
+    _, conn = _open_db()
+    if not revoke_feed_credential(conn, args.credential_id, to_ms(utc_now())):
+        print(f"feed credential {args.credential_id} not found or already revoked", file=sys.stderr)
+        return 1
+    print(f"feed credential {args.credential_id} revoked")
     return 0
 
 
