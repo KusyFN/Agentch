@@ -3,9 +3,10 @@
 The staging tests drive the flow through the EXISTING encrypted reference store (agentch/voice_reference_store.py):
 references are retained with ``ReferenceStore.retain`` and read back only through ``open_for_match``, so consent,
 tombstones, extractor binding, same-recording refusal and trusted-stamp freshness are decided by the real
-eligibility policy and store. ``StagingStoreSource`` is a TEST-ONLY adapter, not a production source: the store
-cannot list references, does not return the stored binding and reads each reference in its own transaction, so the
-adapter takes each reference's person and span quality from this file's own fixtures (see the module gap list).
+eligibility policy and store. ``StagingStoreSource`` is a TEST-ONLY adapter, not a production source: it uses only
+``open_for_match``, which does not return the stored binding and reads each reference in its own transaction, so the
+adapter takes each reference's person and span quality from this file's own fixtures. The store-backed source with
+one-transaction reads is covered in tests/test_voice_reference_snapshot.py.
 
 Vectors are hand-made 8-dimensional values, encoded as little-endian float32 only inside this file. Keys are
 ephemeral random bytes; consent and stop rows are written with raw SQL as controlled fixtures, as in

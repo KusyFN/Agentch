@@ -29,23 +29,13 @@ The result (:class:`SpeakerNameCandidate`) holds a fixed code, the query slot's 
 id of another recording. It is a proposal for an admin to check and confirm through the existing link operation;
 this module never links a slot, writes a display name or owner label, or notifies anyone.
 
-Why there is no production source (gap, deliberately not worked around)
-------------------------------------------------------------------------
-``agentch.voice_reference_store.ReferenceStore`` does not satisfy :class:`AuthorizedReferenceSource`, and nothing in
-this module adapts it:
-
-* it has no public way to list the references that are live for a query;
-* ``open_for_match`` returns only the payload, not the stored binding, so the reference's ``person_id`` cannot be
-  learned from the store's authorized read;
-* each ``open_for_match`` runs in its own transaction with its own trusted stamps, so several references are never
-  read as one coherent snapshot;
-* span quality is not persisted, and no payload encoding of the vector is defined.
-
-A store that offers one bounded read transaction with a fresh trusted stamp before and after, returning stored
-bindings, opened vectors and recorded span quality for every eligible reference, plus a recheck of that whole set,
-would close this gap. It needs its own review. The tests drive this flow end to end through the existing store with
-a TEST-ONLY staging adapter whose person and span facts come from the test's own fixtures; that adapter enumerates
-its full synthetic set on read and on recheck, but its reads are separate transactions and prove no consistency.
+Store-backed source
+-------------------
+``agentch.voice_reference_snapshot_source.StoreAuthorizedReferenceSource`` implements :class:`AuthorizedReferenceSource`
+on the encrypted store: one bounded read transaction between two fresh trusted stamps returns the stored binding,
+the opened vector and the sealed span quality of every eligible reference, and the recheck compares the whole set in
+a new transaction (docs/voice-reference-snapshot.md). Nothing in production constructs it yet. This module imports
+neither the store nor that adapter.
 
 Errors
 ------

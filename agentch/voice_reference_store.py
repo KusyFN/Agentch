@@ -16,6 +16,11 @@ What it does
 * :meth:`ReferenceStore.open_for_match` returns the opened payload only if ``check_match`` allows. The envelope
   table is not read before that decision, and the payload is withheld unless a second stamp, read just before
   returning, still equals the applied checkpoint and the policy still allows.
+* :meth:`ReferenceStore.read_match_snapshot` returns the stored binding and opened payload of EVERY reference that
+  ``check_match`` allows for one request, read in ONE transaction between two fresh stamps, or a refusal and no
+  bytes. It never truncates: more eligible references than the caller's bound is a refusal.
+  :meth:`ReferenceStore.confirm_match_snapshot` later answers, in a new transaction with new stamps, whether the
+  eligible set is still exactly that snapshot (same checkpoint, bindings, key id and envelope bytes).
 
 Freshness, restore and clocks
 -----------------------------
@@ -38,11 +43,12 @@ Python cannot wipe the returned bytes.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -56,6 +62,8 @@ from agentch.voice_reference_eligibility import (
     MatchRequest,
     MAX_TOMBSTONES,
     PROPOSED_MAX_REFERENCES_TOTAL,
+    PURPOSE_SUGGEST_FOR_HUMAN_REVIEW,
+    REFUSAL_CODES,
     ReferenceBinding,
     ReferenceTombstone,
     ReuseConsent,
@@ -64,6 +72,7 @@ from agentch.voice_reference_eligibility import (
     _check_request,
     _checkpoint_is_well_formed,
     _is_ms,
+    _tombstoned_ids,
     check_match,
     check_retain,
 )
@@ -116,6 +125,10 @@ _BINDING_COLUMNS = (
 )
 _STORE_ID = re.compile(STORE_ID_PATTERN)
 _REFERENCE_ID = re.compile(REFERENCE_ID_PATTERN)
+# A snapshot leaves out a reference refused for one of these reasons: it is simply not authorized for the request.
+# ledger_not_current is not among them, because every snapshot decision runs against a stamp already checked equal
+# to the applied checkpoint; seeing it would mean the whole decision is not current.
+_PER_REFERENCE_REFUSALS = frozenset(REFUSAL_CODES) - {"ledger_not_current"}
 
 
 class ReferenceStoreError(RuntimeError):
@@ -143,6 +156,35 @@ class OpenResult:
 
     decision: EligibilityDecision
     payload: bytes | None = None
+
+
+@dataclass(frozen=True)
+class OpenedReference:
+    """One reference in a match snapshot: its binding as stored and its opened payload."""
+
+    binding: ReferenceBinding
+    payload: bytes = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class MatchSnapshot:
+    """Every reference eligible for ``request`` at one applied checkpoint, or a refusal with nothing else.
+
+    The other fields are set only when ``decision.allowed``. ``references`` is ordered by reference id.
+    ``envelope_digests`` (reference id, SHA-256 of the stored envelope) lets
+    :meth:`ReferenceStore.confirm_match_snapshot` notice a re-sealed or replaced envelope without decrypting again.
+    """
+
+    decision: EligibilityDecision
+    request: MatchRequest | None = None
+    applied_checkpoint: LedgerCheckpoint | None = None
+    key_id: str | None = None
+    references: tuple[OpenedReference, ...] = ()
+    envelope_digests: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+
+    @property
+    def reference_ids(self) -> tuple[str, ...]:
+        return tuple(item.binding.reference_id for item in self.references)
 
 
 class _Denied(Exception):
@@ -278,6 +320,76 @@ class ReferenceStore:
             self._conn.execute("COMMIT")  # read-only: ends the snapshot
         return OpenResult(EligibilityDecision(allowed=True, code=ALLOWED), payload)
 
+    def read_match_snapshot(
+        self, request: MatchRequest, *, key: bytes, key_id: str, max_references: int
+    ) -> MatchSnapshot:
+        """Opens EVERY reference that ``check_match`` allows for ``request``, in one read transaction.
+
+        Inside that transaction the store reads a fresh stamp, decides each live reference, refuses if more than
+        ``max_references`` are allowed (before any decryption), opens each allowed envelope, then reads a new stamp
+        and decides again; the allowed set must not have changed. A reference refused by the policy is left out.
+        Any stamp, checkpoint, metadata or envelope problem refuses the whole snapshot and returns no bytes, so a
+        caller never receives a partial set. ``key`` is never stored or logged.
+        """
+        _check_request(request)
+        _check_key(key)
+        _check_key_id(key_id)
+        _check_max_references(max_references)
+        if request.purpose != PURPOSE_SUGGEST_FOR_HUMAN_REVIEW:
+            return MatchSnapshot(EligibilityDecision(allowed=False, code="purpose_not_permitted"))
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            eligible = self._eligible_for_snapshot(request)
+            if len(eligible) > max_references:
+                raise _Denied("snapshot_over_bound")  # never truncate: a dropped reference may be the rival
+            if any(stored_key_id != key_id for _, stored_key_id in eligible):
+                raise _Denied("envelope_rejected")
+            opened: list[OpenedReference] = []
+            digests: list[tuple[str, str]] = []
+            for binding, _ in eligible:
+                envelope = self._select_envelope(binding)
+                opened.append(OpenedReference(binding, _open_selected(envelope, binding, key=key, key_id=key_id)))
+                digests.append((binding.reference_id, hashlib.sha256(envelope).hexdigest()))
+            # A new stamp and new decisions just before returning. Same transaction, so only the clock and the
+            # authority can have moved.
+            if self._eligible_for_snapshot(request) != eligible:
+                raise _Denied("snapshot_changed")
+            applied = self._applied()
+        except _Denied as denied:
+            return MatchSnapshot(EligibilityDecision(allowed=False, code=denied.code))
+        finally:
+            self._conn.execute("COMMIT")  # read-only: ends the snapshot
+        return MatchSnapshot(EligibilityDecision(allowed=True, code=ALLOWED), request, applied, key_id,
+                             tuple(opened), tuple(digests))
+
+    def confirm_match_snapshot(self, snapshot: MatchSnapshot) -> EligibilityDecision:
+        """Allowed only if, now, the eligible set for the snapshot's request is exactly the snapshot.
+
+        Runs in a new read transaction between two new stamps. The applied checkpoint must be the snapshot's (any
+        stop applied or replayed since then refuses), and the eligible references must have the same ids, bindings,
+        key id and envelope bytes. A removed, changed or newly eligible reference refuses with ``snapshot_changed``.
+        Nothing is decrypted or returned.
+        """
+        if not isinstance(snapshot, MatchSnapshot) or not snapshot.decision.allowed:
+            raise ReuseEligibilityInputError("snapshot must be an allowed MatchSnapshot")
+        expected = [(item.binding, snapshot.key_id) for item in snapshot.references]
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            current = self._eligible_for_snapshot(snapshot.request)
+            if self._applied() != snapshot.applied_checkpoint or current != expected:
+                raise _Denied("snapshot_changed")
+            digests = tuple((binding.reference_id, hashlib.sha256(self._select_envelope(binding)).hexdigest())
+                            for binding, _ in current)
+            if digests != snapshot.envelope_digests:
+                raise _Denied("snapshot_changed")
+            if self._eligible_for_snapshot(snapshot.request) != current:  # a new stamp just before answering
+                raise _Denied("snapshot_changed")
+        except _Denied as denied:
+            return EligibilityDecision(allowed=False, code=denied.code)
+        finally:
+            self._conn.execute("COMMIT")  # read-only: ends the snapshot
+        return EligibilityDecision(allowed=True, code=ALLOWED)
+
     # --- decisions: they read metadata only, never the envelope table --------------------------------------------
 
     def _decide_retain(self, binding: ReferenceBinding, *, inserted: bool) -> None:
@@ -307,6 +419,42 @@ class ReferenceStore:
         _require_allowed_now(decision, binding, consent, local_now)
         return binding, row[9]
 
+    def _eligible_for_snapshot(self, request: MatchRequest) -> list[tuple[ReferenceBinding, object]]:
+        """With a newly read stamp, every live (binding, stored key id) that check_match allows, by reference id.
+
+        A per-reference policy refusal leaves that reference out; any other problem raises _Denied for the whole
+        snapshot. The caller holds the read transaction, so all rows come from one database state.
+        """
+        stamp, local_now = self._stamp_matching_applied()
+        ledger = _evidence(stamp, self._applied())
+        tombstones = self._tombstones()
+        try:
+            _tombstoned_ids(tombstones)  # validates the whole list once
+        except ReuseEligibilityInputError:
+            raise _Denied("stored_metadata_invalid") from None
+        # check_match only asks whether its own reference id is ended. Passing just that reference's tombstones
+        # keeps the snapshot linear in references plus tombstones instead of their product.
+        tombstones_by_id: dict[str, list[ReferenceTombstone]] = {}
+        for tombstone in tombstones:
+            tombstones_by_id.setdefault(tombstone.reference_id, []).append(tombstone)
+        eligible = []
+        for binding, stored_key_id in self._live_rows():
+            consent = self._consent(binding.consent_id)
+            try:
+                decision = check_match(binding, consent, request=request,
+                                       tombstones=tombstones_by_id.get(binding.reference_id, []), ledger=ledger,
+                                       now_ms=stamp.observed_at_ms)
+            except ReuseEligibilityInputError:
+                raise _Denied("stored_metadata_invalid") from None  # the request was validated before
+            try:
+                _require_allowed_now(decision, binding, consent, local_now)
+            except _Denied as refused:
+                if refused.code in _PER_REFERENCE_REFUSALS:
+                    continue
+                raise
+            eligible.append((binding, stored_key_id))
+        return eligible
+
     def _stamp_matching_applied(self) -> tuple[TrustedCheckpointStamp, int]:
         """A newly read, valid, fresh stamp that equals this file's applied checkpoint in the open transaction."""
         stamp, local_now = _read_stamp(self._source, self._store_id, self._clock_ms)
@@ -321,16 +469,17 @@ class ReferenceStore:
 
     def _open_envelope(self, binding: ReferenceBinding, *, key: bytes, key_id: str) -> bytes:
         """Only after an allowed decision. Checks type and size first, then selects and opens the bytes."""
+        return _open_selected(self._select_envelope(binding), binding, key=key, key_id=key_id)
+
+    def _select_envelope(self, binding: ReferenceBinding) -> bytes:
+        """Only after an allowed decision. Checks type and size before selecting the bytes."""
         shape = self._conn.execute(f"SELECT typeof(envelope), length(envelope) FROM {ENVELOPE_TABLE}"
                                    " WHERE reference_id = ?", (binding.reference_id,)).fetchone()
         if shape is None or shape[0] != "blob" or not MIN_ENVELOPE_BYTES <= shape[1] <= MAX_ENVELOPE_BYTES:
             raise _Denied("envelope_invalid")
         (envelope,) = self._conn.execute(f"SELECT envelope FROM {ENVELOPE_TABLE} WHERE reference_id = ?",
                                          (binding.reference_id,)).fetchone()
-        try:
-            return open_reference_payload(envelope, binding, key=key, key_id=key_id)
-        except ReferenceEnvelopeOpenError:
-            raise _Denied("envelope_rejected") from None
+        return envelope
 
     # --- metadata reads ----------------------------------------------------------------------------------------
 
@@ -348,13 +497,17 @@ class ReferenceStore:
         return ReuseConsent(row[0], row[1], frozenset(row[2].split(",")), row[3], row[4])
 
     def _live_bindings(self) -> list[ReferenceBinding]:
-        rows = self._conn.execute(f"SELECT {_BINDING_COLUMNS} FROM vrs_references WHERE reference_id NOT IN"
+        return [binding for binding, _ in self._live_rows()]
+
+    def _live_rows(self) -> list[tuple[ReferenceBinding, object]]:
+        """Every reference without a tombstone and its stored key id, ordered by reference id; bounded."""
+        rows = self._conn.execute(f"SELECT {_BINDING_COLUMNS}, key_id FROM vrs_references WHERE reference_id NOT IN"
                                   " (SELECT reference_id FROM vrs_tombstones) ORDER BY reference_id LIMIT ?",
             (PROPOSED_MAX_REFERENCES_TOTAL + 1,),
         ).fetchall()
         if len(rows) > PROPOSED_MAX_REFERENCES_TOTAL:
             raise _Denied("stored_metadata_invalid")
-        return [_binding_from_row(row) for row in rows]
+        return [(_binding_from_row(row), row[9]) for row in rows]
 
     def _tombstones(self) -> list[ReferenceTombstone]:
         rows = self._conn.execute(
@@ -367,6 +520,18 @@ class ReferenceStore:
 
 def _binding_from_row(row: tuple) -> ReferenceBinding:
     return ReferenceBinding(row[0], row[1], row[2], row[3], row[4], ExtractorSpec(row[5], row[6], row[7]), row[8])
+
+
+def _open_selected(envelope: bytes, binding: ReferenceBinding, *, key: bytes, key_id: str) -> bytes:
+    try:
+        return open_reference_payload(envelope, binding, key=key, key_id=key_id)
+    except ReferenceEnvelopeOpenError:
+        raise _Denied("envelope_rejected") from None
+
+
+def _check_max_references(max_references: object) -> None:
+    if not _is_ms(max_references) or not 1 <= max_references <= PROPOSED_MAX_REFERENCES_TOTAL:
+        raise ReuseEligibilityInputError(f"max_references must be an integer in [1, {PROPOSED_MAX_REFERENCES_TOTAL}]")
 
 
 def _evidence(stamp: TrustedCheckpointStamp, applied: LedgerCheckpoint) -> LedgerFreshnessEvidence:

@@ -47,21 +47,13 @@ The function reads references through `AuthorizedReferenceSource`, which has two
 Give each invocation its own source or isolate its captured snapshot from concurrent calls. IDs alone do not
 prove the contents are unchanged.
 
-## Gap: no production reference source
+## Store-backed source
 
-No production implementation of the source exists, because the [encrypted store](voice-reference-store.md)
-cannot meet the contract today:
-
-- It has no public way to list the references that are live for a query.
-- `open_for_match` returns only the payload, not the stored binding. The reference's `person_id` therefore cannot be
-  taken from an authorized read.
-- Each `open_for_match` runs in its own transaction with its own trusted stamps. Several references are never read
-  as one snapshot.
-- Span quality is not persisted, and no payload encoding of the vector is defined.
-
-This change does not work around these points. Closing the gap needs a store read that returns stored bindings,
-opened vectors and recorded span quality for every eligible reference in one bounded transaction with a fresh
-trusted stamp before and after, plus a recheck of that whole set. That read needs its own review.
+`StoreAuthorizedReferenceSource` in `agentch/voice_reference_snapshot_source.py` implements this contract on the
+[encrypted store](voice-reference-store.md). It reads every eligible reference, with its stored binding, opened
+vector and sealed span quality, in one bounded transaction between two fresh trusted stamps, and it rechecks the
+whole set in a new transaction. See [voice-reference-snapshot.md](voice-reference-snapshot.md). Nothing in production
+constructs it yet.
 
 ## Tests
 
@@ -73,6 +65,9 @@ quality from the test's own fixtures, because the store cannot return them. On b
 opens every reference in its full synthetic set, so a test can show that a rival retained between the read and the
 recheck withholds the candidate. Each open is still a separate transaction, so the adapter proves the set-equality
 rule only, not transactional consistency.
+
+`tests/test_voice_reference_snapshot.py` runs the same flow through `StoreAuthorizedReferenceSource`, so the person
+and span quality come from the store itself and the read is one transaction.
 
 Scripted sources cover the snapshot contract: self-matches, extractor mismatch, repeated ids, malformed entries, the
 size bound, unusable rival vectors and spans, a sample confirmed for two people, a recheck that receives the whole
