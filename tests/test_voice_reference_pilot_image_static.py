@@ -98,3 +98,11 @@ def test_operator_guides_match_and_use_no_real_host_paths_or_published_ports() -
     # Both languages show the same commands.
     code = re.compile(r"```sh\n(.*?)```", re.S)
     assert code.findall(english) == code.findall(japanese)
+
+
+def test_workflow_log_name_is_preserved_after_shifting_cli_arguments() -> None:
+    text = (ROOT / ".github/workflows/voice-reference-pilot-image-smoke.yml").read_text()
+    run = text.split("run_pilot() {", 1)[1].split("run_pilot init-disabled", 1)[0]
+    assert "local label=$1 enabled=$2 key_mode=$3; shift 3" in run
+    assert '"$logs/$label.rc"' in run and '"$logs/$1.rc"' not in run
+    assert 'cat "$logs/$label.' not in run  # do not release output before checking for key material

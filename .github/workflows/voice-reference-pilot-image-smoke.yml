@@ -163,7 +163,8 @@ jobs:
 
           # run_pilot NAME ENABLED(0|1) KEY_MODE(rw|ro) ACTION...: one named, inspected, offline container.
           run_pilot() {
-            local name="$CTR_PREFIX-$1" enabled=$2 key_mode=$3; shift 3
+            local label=$1 enabled=$2 key_mode=$3; shift 3
+            local name="$CTR_PREFIX-$label" rc
             local key_opt=""; [ "$key_mode" = ro ] && key_opt=",readonly"
             local flag=(); [ "$enabled" = 1 ] && flag=(--env AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1)
             docker run --detach --name "$name" "${harden[@]}" "${flag[@]}" "${archive[@]}" \
@@ -174,9 +175,9 @@ jobs:
               --mount "type=bind,source=$VRP_ROOT/pilot.config.json,target=/voice/config/pilot.json,readonly" \
               "$IMAGE" agentch voice-reference-pilot "$@" --config /voice/config/pilot.json > /dev/null
             rc=$(timeout 60s docker wait "$name") || { echo "$name did not exit in time"; return 1; }
-            docker logs "$name" > "$logs/$1.out" 2> "$logs/$1.err"
-            docker inspect "$name" > "$logs/$1.inspect.json"
-            python3 -I - "$logs/$1.inspect.json" "$RUNNER_TEMP/vrp-image.json" "$VRP_ROOT" "$enabled" "$key_mode" <<'PY'
+            docker logs "$name" > "$logs/$label.out" 2> "$logs/$label.err"
+            docker inspect "$name" > "$logs/$label.inspect.json"
+            python3 -I - "$logs/$label.inspect.json" "$RUNNER_TEMP/vrp-image.json" "$VRP_ROOT" "$enabled" "$key_mode" <<'PY'
           import json, sys
           (c,), (img,), root, enabled, key_mode = (json.load(open(sys.argv[1])), json.load(open(sys.argv[2])),
                                                    *sys.argv[3:6])
@@ -200,8 +201,8 @@ jobs:
           assert [m for m in c["Mounts"] if m["Type"] not in ("bind", "tmpfs")] == [], "no volume or socket"
           PY
             docker rm "$name" > /dev/null
-            echo "$1: exit $rc"; cat "$logs/$1.out"; cat "$logs/$1.err"
-            echo "$rc" > "$logs/$1.rc"
+            echo "$label: exit $rc"
+            echo "$rc" > "$logs/$label.rc"
           }
 
           run_pilot init-disabled 0 rw init --create-key
