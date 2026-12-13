@@ -117,6 +117,19 @@ def test_inputs_are_not_modified_and_nothing_is_written(base: Path) -> None:
     assert sorted(os.listdir(base)) == listing
 
 
+def test_snapshot_keeps_the_checked_bytes_independent_of_later_file_changes(base: Path) -> None:
+    ref_1, ref_2, query = three_valid(base)
+    originals = {role: Path(path).read_bytes() for role, path in zip(checker.ROLES, (ref_1, ref_2, query))}
+    snapshot = checker.snapshot_roles([ref_1, ref_2], [query])
+    for path in (ref_1, ref_2, query):
+        Path(path).write_bytes(b"replaced after the check")
+    assert dict(snapshot.content) == originals
+    assert [item.role for item in snapshot.files] == list(checker.ROLES)
+    assert "content=" not in repr(snapshot) and str(base) not in repr(snapshot)  # audio stays out of logs
+    with pytest.raises(TypeError):
+        snapshot.content["query"] = b""  # type: ignore[index]
+
+
 def test_duration_bounds_are_inclusive(base: Path) -> None:
     shortest = write(base, "min.wav", wav(pcm(4, checker.MIN_DURATION_MS)))
     longest = write(base, "max.wav", wav(bytes(2 * SAMPLE_RATE * checker.MAX_DURATION_MS // 1000)))

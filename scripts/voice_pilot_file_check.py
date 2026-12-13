@@ -32,6 +32,9 @@ copied, renamed, normalized, resampled, enrolled, retained or sent anywhere: the
 (the file system may still update an access time). The command imports only the standard library and opens no
 socket.
 
+In-process callers (only ``voice_pilot_e2e_support.py`` so far) use ``snapshot_roles``: the same checks, plus the exact bytes
+that passed, kept in memory so that a later step never reopens a path.
+
 Exit 0: all three files passed; 2: refused (the first failing check is reported).
 """
 
@@ -44,8 +47,9 @@ import os
 import stat
 import struct
 import sys
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 CHECK_FORMAT = "agentch.voice-pilot-file-check.v1"
 
@@ -84,12 +88,24 @@ class CheckedFile:
     role: str
     device: int
     inode: int
-    content_sha256: bytes
+    content_sha256: bytes = field(repr=False)
     frames: int
 
     @property
     def duration_ms(self) -> int:
         return self.frames * 1000 // SAMPLE_RATE
+
+
+@dataclass(frozen=True)
+class VerifiedSnapshot:
+    """The checked files and, per role, the exact bytes that passed, each read once and kept in memory only.
+
+    A later in-process step uses ``content`` instead of opening the paths again, so a file replaced or edited after
+    the check cannot reach it. ``content`` is excluded from ``repr`` so that audio never ends up in a log line.
+    """
+
+    files: tuple[CheckedFile, ...]
+    content: Mapping[str, bytes] = field(repr=False)
 
 
 # --- one file --------------------------------------------------------------------------------------------------------
@@ -191,28 +207,39 @@ def _canonical_frames(data: bytes, role: str) -> int:
     return frames
 
 
-def check_file(raw_path: str, role: str) -> CheckedFile:
-    """Checks one file. Reads it once, read-only; raises FileCheckRefused with a fixed code on the first failure."""
+def _check_file_keeping_bytes(raw_path: str, role: str) -> tuple[CheckedFile, bytes]:
+    """Checks one file and returns it with the exact bytes that passed (read once, read-only)."""
     try:
         path = _require_plain_path(raw_path, role)
         info, data = _read_stable(path, role)
     except OSError:
         raise FileCheckRefused("file_unreadable", role, f"{role}: the file could not be read") from None
     frames = _canonical_frames(data, role)
-    return CheckedFile(role=role, device=info.st_dev, inode=info.st_ino,
-                       content_sha256=hashlib.sha256(data).digest(), frames=frames)
+    checked = CheckedFile(role=role, device=info.st_dev, inode=info.st_ino,
+                          content_sha256=hashlib.sha256(data).digest(), frames=frames)
+    return checked, data
+
+
+def check_file(raw_path: str, role: str) -> CheckedFile:
+    """Checks one file. Reads it once, read-only; raises FileCheckRefused with a fixed code on the first failure."""
+    checked, _ = _check_file_keeping_bytes(raw_path, role)
+    return checked
 
 
 # --- roles -----------------------------------------------------------------------------------------------------------
 
 
-def check_roles(references: Sequence[str], queries: Sequence[str]) -> list[CheckedFile]:
-    """Checks two references and one query, then refuses a file or content shared by any two roles."""
+def snapshot_roles(references: Sequence[str], queries: Sequence[str]) -> VerifiedSnapshot:
+    """Checks two references and one query, refuses a file or content shared by any two roles, and keeps the bytes.
+
+    Each path is opened exactly once. Nothing is written; the bytes exist only in the returned object.
+    """
     if len(references) != 2 or len(queries) != 1:
         raise FileCheckRefused("role_count_invalid", None, "give exactly two --reference files and one --query file")
     checked: list[CheckedFile] = []
+    content: dict[str, bytes] = {}
     for role, raw_path in zip(ROLES, (*references, *queries)):
-        current = check_file(raw_path, role)
+        current, data = _check_file_keeping_bytes(raw_path, role)
         for earlier in checked:
             if (earlier.device, earlier.inode) == (current.device, current.inode):
                 raise FileCheckRefused("duplicate_file", current.role,
@@ -221,7 +248,13 @@ def check_roles(references: Sequence[str], queries: Sequence[str]) -> list[Check
                 raise FileCheckRefused("duplicate_content", current.role,
                                        f"{current.role}: the same content is already given as {earlier.role}")
         checked.append(current)
-    return checked
+        content[role] = data
+    return VerifiedSnapshot(files=tuple(checked), content=MappingProxyType(content))
+
+
+def check_roles(references: Sequence[str], queries: Sequence[str]) -> list[CheckedFile]:
+    """Checks two references and one query, then refuses a file or content shared by any two roles."""
+    return list(snapshot_roles(references, queries).files)
 
 
 def summary(checked: Sequence[CheckedFile]) -> dict[str, object]:

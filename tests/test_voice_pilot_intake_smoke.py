@@ -236,6 +236,21 @@ def test_embedding_model_flags_come_as_a_valid_pair(base: Path, extra: tuple[str
     assert os.listdir(base) == []
 
 
+@pytest.mark.parametrize(("recordings", "code"), [
+    ({"reference_1": b"", "reference_2": b""}, "recordings_invalid"),
+    ({"reference_1": b"", "reference_2": b"", "query": b"", "extra": b""}, "recordings_invalid"),
+    ({key: intake.synthetic_wav(seed + 1) for key, seed in intake.RECORDING_SEEDS.items()},
+     "recordings_not_synthetic"),
+])
+def test_prepare_accepts_only_its_own_generated_recordings(
+    base: Path, recordings: dict[str, bytes], code: str,
+) -> None:
+    with pytest.raises(intake.IntakeRefused) as refused:
+        intake.prepare(str(base / "scratch"), env={}, recordings=recordings)
+    assert refused.value.code == code
+    assert os.listdir(base) == [], "a refusal creates nothing"
+
+
 @pytest.mark.parametrize("umask", [0o000, 0o022, 0o077])
 def test_scratch_root_mode_is_exactly_0700_whatever_the_umask(base: Path, umask: int) -> None:
     previous = os.umask(umask)
