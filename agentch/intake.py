@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
+from agentch.auday_metadata import auday_filename_time_candidate
 from agentch.config import Settings
 from agentch.db import transaction
 from agentch.storage import AudioStore
@@ -71,6 +72,9 @@ class IntakeRequest:
     original_filename: str | None
     client_model: str | None
     client_recorded_end_at: str | None = None
+    # Set ONLY by the authenticated native Auday async route after inspect_pcm_wav validated the
+    # complete PCM WAV: (frames, sample_rate). Enables the opt-in filename clock candidate.
+    native_auday_wav: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +125,44 @@ def decide_recorded_at(client_value: str | None, received_at_ms: int, max_future
     if recorded_ms < _EARLIEST_PLAUSIBLE_RECORDING_MS:
         return RecordedAtDecision(received_at_ms, False, "implausibly_old")
     return RecordedAtDecision(recorded_ms, True, "client_recorded_at")
+
+
+# recorded_at_basis of a start taken from the native Auday WAV basename (opt-in, no schema change).
+AUDAY_FILENAME_BASIS = "auday_native_filename_utc"
+
+
+def decide_auday_filename_start(
+    basename: str | None,
+    frames: int,
+    sample_rate: int,
+    received_at_ms: int,
+    max_future_skew_ms: int,
+    retention_days: int,
+) -> RecordedAtDecision | None:
+    """Trusted start from the exact observed native Auday WAV basename, or None (= unknown).
+
+    Uses only auday_filename_time_candidate (exact basename, strict UTC). Rejected: no candidate,
+    a non-positive or implausibly old start, a start whose retention window has already closed,
+    a start in the future, or a start + exact frame duration (rounded up) later than receipt
+    plus the clock-skew allowance. Integer arithmetic only.
+    """
+    if not basename or frames <= 0 or sample_rate <= 0:
+        return None
+    candidate = auday_filename_time_candidate(basename)
+    if candidate is None:
+        return None
+    start_ms = to_ms(candidate)
+    if start_ms <= 0 or start_ms < _EARLIEST_PLAUSIBLE_RECORDING_MS:
+        return None
+    if start_ms + retention_days * DAY_MS <= received_at_ms:
+        return None
+    latest_ms = received_at_ms + max_future_skew_ms
+    if start_ms > received_at_ms:
+        return None
+    # start + frames/rate seconds > latest, compared exactly in units of 1/(1000*rate) s.
+    if start_ms * sample_rate + frames * 1000 > latest_ms * sample_rate:
+        return None
+    return RecordedAtDecision(start_ms, True, AUDAY_FILENAME_BASIS)
 
 
 # A source span longer than this is not a plausible single recording (all-day is 12-18 h).
@@ -210,6 +252,19 @@ def register_upload(
     try:
         skew_ms = settings.recorded_at_max_future_skew_seconds * 1000
         decision = decide_recorded_at(request.client_recorded_at, now_ms, skew_ms)
+        # An explicit recorded_at (even an invalid one) is authoritative and is never rescued.
+        if (
+            settings.auday_native_filename_clock_enabled
+            and request.source == "auday"
+            and request.native_auday_wav is not None
+            and request.client_recorded_at is None
+        ):
+            frames, rate = request.native_auday_wav
+            filename_decision = decide_auday_filename_start(
+                request.original_filename, frames, rate, now_ms, skew_ms, settings.audio_retention_days
+            )
+            if filename_decision is not None:
+                decision = filename_decision
         end_decision = decide_recorded_end(request.client_recorded_end_at, request.source, decision, now_ms, skew_ms)
         # Retention runs from the trusted end (else start), never later than receipt.
         retention_anchor_ms, retention_basis = retention_anchor(decision, end_decision, now_ms)

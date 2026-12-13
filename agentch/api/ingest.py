@@ -279,6 +279,7 @@ def _create_asynchronous(
         original_filename=file.filename,
         client_model=model,
         client_recorded_end_at=recorded_end_at,
+        native_auday_wav=(wav.frames, wav.sample_rate),  # only this validated native path sets it
     )
     now_ms = to_ms(clock())
     try:
