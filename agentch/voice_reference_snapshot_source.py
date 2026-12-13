@@ -20,6 +20,12 @@ What it does
 * ``confirm_still_authorized`` answers ``True`` only if the request and the id list are exactly those of the
   snapshot it read, and :meth:`ReferenceStore.confirm_match_snapshot` allows in a new transaction with new stamps.
 
+An optional ``binding_gate`` (a :data:`~agentch.voice_reference_store.BindingGate`) is passed to the snapshot read,
+so it judges the whole allowed set before any envelope is opened. After the store recheck allows, it is asked again
+with the same bindings as the last step before ``True``. Any answer other than ``True`` refuses, and the gate never
+removes single references. ``agentch.voice_reference_archive_gate`` uses it to check each reference's original
+archive intent.
+
 One instance serves one ``propose_speaker_candidate`` call: a second ``read_authorized`` raises, so a snapshot can
 never be confirmed for another query. The adapter drops its snapshot when the exact recheck is attempted;
 Python cannot wipe the payloads or decoded vectors from memory.
@@ -32,7 +38,7 @@ from collections.abc import Sequence
 from agentch.voice_reference_eligibility import MatchRequest
 from agentch.voice_reference_envelope import _check_key, _check_key_id
 from agentch.voice_reference_payload import VoiceReferencePayloadError, decode_reference_payload
-from agentch.voice_reference_store import MatchSnapshot, ReferenceStore
+from agentch.voice_reference_store import BindingGate, MatchSnapshot, ReferenceStore
 from agentch.voice_speaker_candidate import AuthorizedReference
 
 
@@ -47,14 +53,19 @@ class ReferenceSnapshotUnavailable(RuntimeError):
 class StoreAuthorizedReferenceSource:
     """Reads one coherent, authorized snapshot from ``store`` and confirms it once. Not reusable across queries."""
 
-    def __init__(self, store: ReferenceStore, *, key: bytes, key_id: str) -> None:
+    def __init__(
+        self, store: ReferenceStore, *, key: bytes, key_id: str, binding_gate: BindingGate | None = None,
+    ) -> None:
         if not isinstance(store, ReferenceStore):
             raise TypeError("store must be a ReferenceStore")
+        if binding_gate is not None and not callable(binding_gate):
+            raise TypeError("binding_gate must be callable")
         _check_key(key)
         _check_key_id(key_id)
         self._store = store
         self._key = key  # used only for the one snapshot read; never stored elsewhere or logged
         self._key_id = key_id
+        self._binding_gate = binding_gate
         self._read_attempted = False
         self._snapshot: MatchSnapshot | None = None
 
@@ -63,7 +74,7 @@ class StoreAuthorizedReferenceSource:
             raise ReferenceSnapshotUnavailable("source_already_used")
         self._read_attempted = True
         snapshot = self._store.read_match_snapshot(request, key=self._key, key_id=self._key_id,
-                                                   max_references=max_references)
+                                                   max_references=max_references, binding_gate=self._binding_gate)
         if not snapshot.decision.allowed:
             raise ReferenceSnapshotUnavailable(snapshot.decision.code)
         references = []
@@ -84,4 +95,10 @@ class StoreAuthorizedReferenceSource:
         if tuple(reference_ids) != snapshot.reference_ids:
             return False
         self._snapshot = None  # consume before rechecking, including on denial or error
-        return self._store.confirm_match_snapshot(snapshot).allowed is True
+        if self._store.confirm_match_snapshot(snapshot).allowed is not True:
+            return False
+        if self._binding_gate is None:
+            return True
+        # The last step before release: the same bindings, judged again now. An exception reaches the candidate
+        # flow, which withholds the candidate.
+        return self._binding_gate(tuple(item.binding for item in snapshot.references)) is True

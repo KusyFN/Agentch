@@ -73,6 +73,10 @@ stop gives `snapshot_changed`. A restored older file gives `store_behind_authori
 - `confirm_still_authorized` answers `True` only if the request and the id list equal the snapshot's and
   `confirm_match_snapshot` allows.
 - A second `read_authorized` call raises, so one snapshot cannot be confirmed for another query.
+- An optional `binding_gate` is passed to `read_match_snapshot`. It sees the bindings of the whole allowed set
+  before any envelope is opened, and the source asks it again after `confirm_match_snapshot` allows. Anything but
+  `True` refuses the whole set (`binding_gate_refused`, or `binding_gate_unavailable` if it raised). The
+  [archive intent check](voice-reference-enrollment.md#archive-intent-check-before-a-candidate) uses it.
 
 The caller opens the store and passes the trusted checkpoint source, the clock and the key. The module has no
 defaults for any of them.

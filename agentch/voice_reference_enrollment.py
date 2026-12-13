@@ -38,7 +38,8 @@ neither implies the other.
 Residual race
 -------------
 The final intent and idempotency checks hold the archive write lock through the bounded store commit. Model work
-never holds that lock. Revoking an intent after enrollment is not yet routed to the separate reference witness.
+never holds that lock. Revoking an intent after enrollment is not yet routed to the separate reference witness;
+``agentch.voice_reference_archive_gate`` only refuses candidates while such an intent is ended.
 Separate retention consent is rechecked by the store before its commit.
 """
 
