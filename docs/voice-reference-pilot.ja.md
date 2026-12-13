@@ -23,7 +23,7 @@
 
 ## 始める前に
 
-- 任意の追加依存を導入します: `pip install 'agentch[voice-references,diarization]'`。埋め込みモデルの実行には `diarization` が導入する sherpa-onnx を使います。Agentch はモデルをダウンロードしません。
+- 任意の追加依存を導入します: `pip install 'agentch[voice-references,diarization]'`。埋め込みモデルの実行には `diarization` が導入する sherpa-onnx を使います。Agentch はモデルをダウンロードしません。Python 環境がない場合は、代わりに任意の Docker ターゲットをビルドします（[パイロットのイメージ](voice-reference-pilot-image.ja.md)）。
 - 埋め込みモデルの `.onnx` ファイルを、自分だけが書き込めるディレクトリに 1 つ置き、SHA-256 を記録します（`shasum -a 256 model.onnx`）。
 - アーカイブが存在し、現在のスキーマで動いている必要があります。パイロットはアーカイブを作成も移行もしません。
 - インテントは、これまでどおり既存の管理者 API で許可します（`docs/voice-reference-intents.ja.md`）。パイロットはインテントの許可も取り消しも行いません。

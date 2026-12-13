@@ -223,9 +223,11 @@ def test_dockerfile_default_target_is_plain_base_and_extra_is_opt_in() -> None:
     dockerfile = _read("Dockerfile")
     stages = [line for line in dockerfile.splitlines() if line.startswith("FROM ")]
 
-    assert stages == ["FROM python:3.12-slim AS base", "FROM base AS diarization", "FROM base AS runtime"]
+    assert stages == ["FROM python:3.12-slim AS base", "FROM base AS diarization",
+                      "FROM diarization AS voice-reference-pilot", "FROM base AS runtime"]
     base, rest = dockerfile.split("FROM base AS diarization", 1)
-    diarization, runtime = rest.split("FROM base AS runtime", 1)
+    diarization, rest = rest.split("FROM diarization AS voice-reference-pilot", 1)
+    _pilot, runtime = rest.split("FROM base AS runtime", 1)  # checked in test_voice_reference_pilot_image_static.py
     base_stage = base.split("FROM python:3.12-slim AS base", 1)[1]
     assert "sherpa" not in base_stage and "diarization" not in base_stage
     assert '".[diarization]"' in diarization and "--only-binary=:all:" in diarization
