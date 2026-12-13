@@ -45,6 +45,7 @@
 - `read_authorized` は `read_match_snapshot` を 1 回だけ呼び、各ペイロードを読み取ります。人物は保存された紐付けから、発話区間の品質は認証済みのペイロードから取り、呼び出し側の値は使いません。スナップショットが拒否された場合やペイロードを読み取れない場合は `ReferenceSnapshotUnavailable` を送出し、候補提示の処理は `references_unavailable` を返します。
 - `confirm_still_authorized` は、要求と ID の一覧がスナップショットと一致し、`confirm_match_snapshot` が許可した場合にだけ `True` を返します。
 - `read_authorized` を 2 回呼ぶと例外を送出します。1 つのスナップショットを別の照合に流用できないようにするためです。
+- 任意の `binding_gate`（紐付けの判定関数）を渡すと、`read_match_snapshot` に引き渡します。この関数は、エンベロープを 1 件も開く前に、許可された参照全体の紐付けを受け取ります。ソースは、`confirm_match_snapshot` が許可した後にも、同じ紐付けでもう一度判定させます。`True` 以外の答えは参照全体を拒否します（`binding_gate_refused`。関数が例外を送出した場合は `binding_gate_unavailable`）。[アーカイブ側のインテント確認](voice-reference-enrollment.ja.md#候補を返す前のアーカイブ側のインテント確認)がこの仕組みを使います。
 
 保存先を開き、信頼できる記録元、時計、鍵を渡すのは呼び出し側です。このモジュールはどれにも既定値を持ちません。
 

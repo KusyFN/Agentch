@@ -186,6 +186,10 @@ class TrustedCheckpointSource(Protocol):
     def read_stamp(self, store_id: str) -> TrustedCheckpointStamp: ...
 
 
+# A caller's check of a snapshot's whole allowed set before decryption. True only if every binding may be opened.
+BindingGate = Callable[[tuple[ReferenceBinding, ...]], bool]
+
+
 class ConsentStopLookup(Protocol):
     """Answers whether the authority ever published a stop for a consent. The revocation witness implements it.
 
@@ -395,7 +399,8 @@ class ReferenceStore:
         return OpenResult(EligibilityDecision(allowed=True, code=ALLOWED), payload)
 
     def read_match_snapshot(
-        self, request: MatchRequest, *, key: bytes, key_id: str, max_references: int
+        self, request: MatchRequest, *, key: bytes, key_id: str, max_references: int,
+        binding_gate: BindingGate | None = None,
     ) -> MatchSnapshot:
         """Opens EVERY reference that ``check_match`` allows for ``request``, in one read transaction.
 
@@ -404,11 +409,18 @@ class ReferenceStore:
         and decides again; the allowed set must not have changed. A reference refused by the policy is left out.
         Any stamp, checkpoint, metadata or envelope problem refuses the whole snapshot and returns no bytes, so a
         caller never receives a partial set. ``key`` is never stored or logged.
+
+        ``binding_gate``, if given, is called once with the bindings of the whole allowed set after the bound check
+        and before any envelope is selected or opened, while this read transaction is held. Unless it returns
+        exactly ``True``, the whole snapshot is refused with ``binding_gate_refused``, or with
+        ``binding_gate_unavailable`` if it raised. A gate can never remove single references from the set.
         """
         _check_request(request)
         _check_key(key)
         _check_key_id(key_id)
         _check_max_references(max_references)
+        if binding_gate is not None and not callable(binding_gate):
+            raise TypeError("binding_gate must be callable")
         if request.purpose != PURPOSE_SUGGEST_FOR_HUMAN_REVIEW:
             return MatchSnapshot(EligibilityDecision(allowed=False, code="purpose_not_permitted"))
         self._conn.execute("BEGIN DEFERRED")
@@ -418,6 +430,8 @@ class ReferenceStore:
                 raise _Denied("snapshot_over_bound")  # never truncate: a dropped reference may be the rival
             if any(stored_key_id != key_id for _, stored_key_id in eligible):
                 raise _Denied("envelope_rejected")
+            if binding_gate is not None:
+                _require_gate_allows(binding_gate, tuple(binding for binding, _ in eligible))
             opened: list[OpenedReference] = []
             digests: list[tuple[str, str]] = []
             for binding, _ in eligible:
@@ -775,6 +789,16 @@ def _open_selected(envelope: bytes, binding: ReferenceBinding, *, key: bytes, ke
         return open_reference_payload(envelope, binding, key=key, key_id=key_id)
     except ReferenceEnvelopeOpenError:
         raise _Denied("envelope_rejected") from None
+
+
+def _require_gate_allows(binding_gate: BindingGate, bindings: tuple[ReferenceBinding, ...]) -> None:
+    """Refuses the whole snapshot unless the caller's gate answers exactly True. Runs before any decryption."""
+    try:
+        allowed = binding_gate(bindings)
+    except Exception:  # the gate's own data (for example another database) is unreadable: fail closed
+        raise _Denied("binding_gate_unavailable") from None
+    if allowed is not True:
+        raise _Denied("binding_gate_refused")
 
 
 def _check_stop(stop: object) -> None:

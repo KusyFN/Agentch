@@ -12,7 +12,7 @@ human must still review that proposal.
 
 What this slice does **not** do:
 
-- Nothing in the worker, API, MCP server, CLI or scheduler calls it. It adds no route, setting, schema change,
+- Nothing in the worker, API, MCP server, CLI or scheduler calls it or the archive gate below. It adds no route, setting, schema change,
   default or dependency. It needs the existing optional `voice-references` extra.
 - It never links, names or relabels a speaker. A candidate is a proposal for an admin, as before.
 - It does not take the person from a transcript (for example a first-person sentence) or from a provider's slot
@@ -78,11 +78,41 @@ The result is `EnrollmentResult(enrolled, changed, code)` and nothing else. `enr
 - After a restart, a stop published but not yet applied refuses everything with `store_behind_authority` until
   `replay_stops` runs.
 
+## Archive intent check before a candidate
+
+The store never sees the main database, so on its own it keeps offering a reference whose intent has since ended.
+`agentch/voice_reference_archive_gate.py` closes that gap for the candidate flow.
+`archive_checked_reference_source(store, conn, clock=..., key=..., key_id=...)` returns a single-use
+`StoreAuthorizedReferenceSource` that runs `ArchiveIntentGate` twice:
+
+1. Inside the store's snapshot read, after the bound check and before any envelope is opened. A refusal gives
+   `references_unavailable`, and nothing is decrypted.
+2. After the store recheck allowed, as the last step before the candidate is released. A refusal gives
+   `authorization_not_confirmed`.
+
+For every binding of the set, in one read snapshot of the main database, the gate requires all of the following:
+
+| Check | Code on failure |
+| --- | --- |
+| The intent named by `source_intent_id` still exists. Erasing the segment or the transcript, or deleting the person, deletes it. | `archive_intent_missing` |
+| The intent's person, recording and audio deadline equal the binding's. | `archive_binding_changed` |
+| The intent's fresh check is usable now. A revoke, an unlink or relink, a person change, a segment revision, a purge, a shortened expiry or a passed deadline makes it unusable. | `archive_intent_not_usable` |
+
+One failing binding refuses the whole set. The gate never drops a single reference, because the scored set must
+stay the store's whole set, rivals included. A database error, a closed connection or a connection inside a
+transaction also refuses. The store reports these refusals as `binding_gate_refused` or `binding_gate_unavailable`.
+The gate writes nothing and changes no threshold.
+
+These checks narrow the race with archive writes. They do not make the store and the main database atomic: an
+intent that ends after the second check is not seen by a caller that already holds the candidate. A refused
+reference keeps blocking every candidate until the store ends it, and no stop for ended intents exists yet.
+`StoreAuthorizedReferenceSource` without a gate still skips this check.
+
 ## Remaining gaps
 
-- **Intent revocation after enrollment.** A final check holds the archive write lock through the bounded store
-  commit; it never holds the lock while extracting. Later archive-side revocation is not wired to the witness
-  yet. Separate retention-consent revocations are enforced by the witness.
+- **Intent revocation after enrollment is only checked, not applied.** The archive gate above refuses a candidate
+  while a reference's intent is ended, but nothing tombstones that reference in the store or publishes a stop
+  through the witness. Separate retention-consent revocations are enforced by the witness.
 - **Intent reuse is detected only from this store's rows.** A store rebuilt from nothing has no rows. The old
   consent stays stopped through the witness, but a new consent could then enroll the old intent again.
 - No production caller, setting or opt-in flow. Wiring this into the service needs its own review and its own
@@ -110,11 +140,22 @@ directories under `tmp_path`. It covers:
   tombstoned id, and a new consent that cannot reuse the old intent;
 - malformed caller input.
 
+`tests/test_voice_reference_archive_gate.py` reuses that fixture with two enrolled references. It covers:
+
+- the gate on the exact stored bindings, and a binding with another person, recording, deadline or intent;
+- a revoke, an unlink, a segment or transcript erasure, a person change and a shortened audio expiry, each before
+  the read (refused before any envelope is opened) and between the read and the recheck (candidate withheld);
+- a passed audio deadline, malformed input, an open transaction and a closed connection;
+- the store hook: only an exact `True` lets the snapshot open envelopes;
+- a candidate that an unlink of another person's slot in a source recording does not block, and the same revoke
+  that the store alone still misses.
+
 Run them with:
 
 ```sh
 python -m pip install -e '.[dev,voice-references]'
-AGENTCH_REQUIRE_VOICE_REFERENCES=1 python -m pytest -q tests/test_voice_reference_enrollment.py
+AGENTCH_REQUIRE_VOICE_REFERENCES=1 python -m pytest -q tests/test_voice_reference_enrollment.py \
+  tests/test_voice_reference_archive_gate.py
 ```
 
 Passing these tests says nothing about recognition quality on real voices.
