@@ -152,23 +152,9 @@ def _derive(conn: sqlite3.Connection, settings: Settings, query: QuerySpan, back
 def _load_query_binding(conn: sqlite3.Connection, query: QuerySpan, *, now_ms: int) -> tuple[str, _Binding]:
     """Checks 2 to 4 for ``query``. Run inside one read snapshot."""
     rid = query.recording_id
-    recording = conn.execute(
-        "SELECT id, status, content_sha256, audio_expires_at_ms, audio_purged_at_ms FROM recordings WHERE id = ?",
-        (rid,),
-    ).fetchone()
-    if recording is None:
-        raise _Refused("recording_not_found")
-    job = conn.execute("SELECT status, inflight_chunk_id FROM jobs WHERE recording_id = ?", (rid,)).fetchone()
-    transcript_erased = conn.execute(
-        "SELECT 1 FROM transcript_erasures WHERE recording_id = ?", (rid,)).fetchone() is not None
-    if (recording["status"] != "transcribed" or job is None or job["status"] != "succeeded"
-            or job["inflight_chunk_id"] is not None or transcript_erased):
-        raise _Refused("recording_not_ready")
-    # The same boundary as intents and retention: audio is expired at the deadline itself.
-    if recording["audio_purged_at_ms"] is not None or recording["audio_expires_at_ms"] <= now_ms:
-        raise _Refused("audio_expired")
+    recording, job = load_ready_recording(conn, rid, now_ms=now_ms)
 
-    slot = conn.execute("SELECT speaker_id FROM recording_speakers WHERE recording_id = ? AND label = ?",
+    slot =conn.execute("SELECT speaker_id FROM recording_speakers WHERE recording_id = ? AND label = ?",
                         (rid, query.label)).fetchone()
     if slot is None:
         raise _Refused("slot_not_found")
@@ -183,15 +169,7 @@ def _load_query_binding(conn: sqlite3.Connection, query: QuerySpan, *, now_ms: i
     if len(segments) != 1:
         raise _Refused("span_not_in_slot_segment")
     segment = segments[0]
-    overlapped = conn.execute(
-        "SELECT 1 FROM segments WHERE recording_id = ? AND id <> ? AND start_ms < ? AND end_ms > ? LIMIT 1",
-        (rid, segment["id"], end_ms, start_ms),
-    ).fetchone() is not None or conn.execute(
-        """SELECT 1 FROM segment_erasures WHERE recording_id = ? AND (start_ms IS NULL OR end_ms IS NULL
-               OR (start_ms < ? AND end_ms > ?)) LIMIT 1""",
-        (rid, end_ms, start_ms),
-    ).fetchone() is not None
-    if overlapped:
+    if span_overlapped(conn, rid, segment_id=segment["id"], start_ms=start_ms, end_ms=end_ms):
         raise _Refused("span_overlapped")
 
     authority: tuple[tuple[str, Any], ...] = (
@@ -208,3 +186,43 @@ def _load_query_binding(conn: sqlite3.Connection, query: QuerySpan, *, now_ms: i
         span_start_ms=start_ms, span_end_ms=end_ms, now_ms=now_ms,
     )
     return slot["speaker_id"], binding
+
+
+def load_ready_recording(conn: sqlite3.Connection, recording_id: str, *, now_ms: int) -> tuple[sqlite3.Row, sqlite3.Row]:
+    """Check 2: the recording and job rows of a finished, unerased transcript whose audio is still retained.
+
+    Also used by ``agentch.voice_chunk_hint_span``. Run inside the caller's read snapshot. Raises _Refused with
+    ``recording_not_found``, ``recording_not_ready`` or ``audio_expired``.
+    """
+    recording = conn.execute(
+        "SELECT id, status, content_sha256, audio_expires_at_ms, audio_purged_at_ms FROM recordings WHERE id = ?",
+        (recording_id,),
+    ).fetchone()
+    if recording is None:
+        raise _Refused("recording_not_found")
+    job = conn.execute("SELECT status, inflight_chunk_id FROM jobs WHERE recording_id = ?", (recording_id,)).fetchone()
+    transcript_erased = conn.execute(
+        "SELECT 1 FROM transcript_erasures WHERE recording_id = ?", (recording_id,)).fetchone() is not None
+    if (recording["status"] != "transcribed" or job is None or job["status"] != "succeeded"
+            or job["inflight_chunk_id"] is not None or transcript_erased):
+        raise _Refused("recording_not_ready")
+    # The same boundary as intents and retention: audio is expired at the deadline itself.
+    if recording["audio_purged_at_ms"] is not None or recording["audio_expires_at_ms"] <= now_ms:
+        raise _Refused("audio_expired")
+    return recording, job
+
+
+def span_overlapped(conn: sqlite3.Connection, recording_id: str, *, segment_id: int, start_ms: int,
+                    end_ms: int) -> bool:
+    """True if a segment other than ``segment_id``, or an erased segment, overlaps ``[start_ms, end_ms)``.
+
+    An erased segment of unknown extent counts as overlapping. Also used by ``agentch.voice_chunk_hint_span``.
+    """
+    return conn.execute(
+        "SELECT 1 FROM segments WHERE recording_id = ? AND id <> ? AND start_ms < ? AND end_ms > ? LIMIT 1",
+        (recording_id, segment_id, end_ms, start_ms),
+    ).fetchone() is not None or conn.execute(
+        """SELECT 1 FROM segment_erasures WHERE recording_id = ? AND (start_ms IS NULL OR end_ms IS NULL
+               OR (start_ms < ? AND end_ms > ?)) LIMIT 1""",
+        (recording_id, end_ms, start_ms),
+    ).fetchone() is not None

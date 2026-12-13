@@ -44,7 +44,8 @@ the segment gets a **chunk-local** speaker hint, shown in read views, search res
   block, `recording_speakers`, task owners, `relation_to_owner` and `diarization_status` stay exactly as
   in the default mode (unknown / `not_attempted`). Search filters `speaker_label` and `speaker_name`
   ignore chunk hints.
-- **No identity matching.** There is no voiceprint, embedding or cross-chunk merge.
+- **No identity matching.** There is no voiceprint, embedding or cross-chunk merge in the worker, API or MCP. The
+  only exception is the default-off operator review of one hint described below, which never merges or writes.
 
 ## Validation (whole response rejected, never partially used)
 
@@ -84,6 +85,14 @@ the rows together with their segments.
 A hint is evidence, not a decision. To confirm who spoke, an admin assigns a recording-level label with the
 existing `PUT /v1/admin/recordings/{id}/segments/{segment_id}/speaker`, and names it with the existing
 rename endpoint. Assigning one segment never propagates to other segments with the same hint key.
+
+## Operator review of one hint (default-off pilot)
+
+The default-off local operator pilot can propose a confirmed person for one span of one hinted segment:
+`agentch voice-reference-pilot chunk-hint-candidate` ([pilot guide, step 6b](voice-reference-pilot.md)). It addresses a
+hint only by the exact recording, chunk index and ordinal, never groups equal keys across chunks, never reads segment
+text, compares only against consented local references, and writes nothing. Its answer is a proposal for that one
+segment; an admin still decides through the segment speaker assignment above.
 
 ## Future portable interface (not implemented)
 

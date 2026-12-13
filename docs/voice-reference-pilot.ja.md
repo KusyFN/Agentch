@@ -10,6 +10,7 @@
 | `authorize-retention` | 名前を指定して確認した[インテント](voice-reference-intents.ja.md) 1 件を確かめた後、`ReferenceStore.register_consent` で同意 B を登録します。 |
 | `enroll` | 範囲を限ったローカルの抽出器で [`enroll_reference`](voice-reference-enrollment.ja.md) を実行します。 |
 | `candidate` | [アーカイブ側を確認する保存先ソース](voice-reference-snapshot.ja.md)を使い、[`propose_speaker_candidate`](voice-speaker-candidate.ja.md) を実行します。 |
+| `chunk-hint-candidate` | チャンク内の話者ヒントが付いた区間を読み取り、同じ参照で照合します（手順6b）。 |
 | `revoke-consent` | `RevocationWitness.publish_consent_revocation` で停止を公開し、`replay_stops` で保存先に適用します。 |
 | `replay` | `replay_stops` を実行します。 |
 
@@ -104,6 +105,29 @@ agentch voice-reference-pilot candidate --config pilot.json \
 ```
 
 区間は 3〜15 秒の長さで、その話者区分の文字起こしセグメント 1 つの中に収まり、ほかのセグメントと重ならず、書き込み時の記録（ブロックの照合値）がある保持中のチャンクから読める必要があります。名前を提案するのは、ほかの 2 つ以上の録音から作った参照があり、各参照の元のインテントがまだ利用可能な場合だけです。`candidate` は何も書き込まず、停止の再適用も行いません。復元の後に `references_unavailable` が返ったら、先に `replay` を実行します。結果には `requires_human_confirmation: true` と `calibrated: false` が含まれます。
+
+## 6b. クラウドの話者ヒントから候補を求める（読み取りのみ）
+
+`gpt-4o-transcribe-diarize` では、録音全体のラベルではなく、チャンク内に限ったヒント（例: `c1-s2`）が付きます。通常の `candidate` では `slot_not_found` が返るため、録音 ID、チャンク番号、話者番号と区間を次のように指定します。
+
+```sh
+agentch voice-reference-pilot chunk-hint-candidate --config pilot.json \
+  --recording-id rec_... --chunk-index 1 --ordinal 2 --start-cs 1450 --end-cs 1850
+```
+
+別のチャンクで同じ番号やラベルが使われても、同じ人とはみなしません。文字起こしの本文も読みません。指定区間は3〜15秒で、書き込み時の照合値がある保持中のチャンクに収まり、ヒント付きの発話1件だけに含まれる必要があります。消去された発話や、ラベルのない発話も含め、他の発話と重なる区間は使えません。
+
+| コード | 意味 |
+| --- | --- |
+| `chunk_not_found` | 指定した文字起こし済みのチャンクがありません。 |
+| `hint_not_found` | 指定した話者番号のヒントがないか、発話と一緒に消去されました。 |
+| `span_not_in_hint_segment` | 指定区間の全体を含むヒント付きの発話がありません。 |
+| `hint_segment_ambiguous` | 指定区間を含むヒント付きの発話が複数あります。 |
+| `span_overlapped` | 別の発話や消去された発話と重なります。 |
+| `source_not_canonical` | 保持中の正規ファイルではないか、区間が照合済みの範囲を超えています。 |
+| `authorization_changed` | 抽出または照合中に、ヒント、発話、話者名の割り当て、訂正、消去、チャンク、照合値のいずれかが変わりました。 |
+
+候補が出ると、その人の ID と対象の `segment_id`、`requires_human_confirmation: true`、`calibrated: false` が返ります。自動では保存しません。確認できた場合だけ、既存の管理 API でその発話を割り当てます。同じヒントが付いた別の発話には反映しません。同じ発話内の話者混在や、話者が切り替わる時刻の誤りは検出できません。
 
 ## 7. 取り消しと再適用
 
