@@ -15,12 +15,16 @@ gates into operator steps on one host; it does not re-implement any policy:
 * ``replay``: applies every witness stop the store lacks (after a restart or a restore of the store).
 * ``candidate``: read-only. Embeds one attested query span (``agentch.voice_query_span``) and runs
   :func:`agentch.voice_speaker_candidate.propose_speaker_candidate` with the archive-checked store source.
+* ``chunk_hint_candidate``: read-only. The same for one span under one exact chunk-local provider speaker hint of
+  the opt-in diarized cloud mode (``agentch.voice_chunk_hint_span``), with
+  :func:`agentch.voice_speaker_candidate.propose_chunk_hint_candidate`.
 
 Gates
 -----
 Every step needs a pilot config (JSON, schema :data:`CONFIG_FORMAT`) that the current user owns and nobody else can
-write. ``initialize``, ``authorize_retention``, ``enroll`` and ``candidate`` also need ``"enabled": true`` in that
-config AND ``AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED`` on; otherwise they refuse before touching any file.
+write. ``initialize``, ``authorize_retention``, ``enroll``, ``candidate`` and ``chunk_hint_candidate`` also need
+``"enabled": true`` in that config AND ``AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED`` on; otherwise they refuse before
+touching any file.
 ``revoke_consent`` and ``replay`` only need a valid config: stopping retention must never wait for a switch.
 
 The config must name the archive data directory of the running settings (``archive_data_dir``), so a config can never
@@ -53,6 +57,8 @@ from agentch.config import Settings
 from agentch.db import SCHEMA_VERSION, connect_existing, read_snapshot
 from agentch.people import PERSON_ID_PATTERN
 from agentch.timeutil import Clock, to_ms, utc_now
+from agentch.voice_chunk_hint_span import SUCCEEDED as HINT_SUCCEEDED
+from agentch.voice_chunk_hint_span import ChunkHintSpan, chunk_hint_binding_is_current, derive_chunk_hint_embedding
 from agentch.voice_embedding import DEFAULT_NAMESPACE, EmbeddingBackend, build_sherpa_embedding_backend
 from agentch.voice_query_span import SUCCEEDED, QuerySpan, derive_query_embedding
 from agentch.voice_reference_archive_gate import archive_checked_reference_source
@@ -83,7 +89,12 @@ from agentch.voice_reference_store import (
     initialize_reference_store,
     open_reference_store,
 )
-from agentch.voice_speaker_candidate import DiarizedSlotQuery, propose_speaker_candidate
+from agentch.voice_speaker_candidate import (
+    ChunkHintQuery,
+    DiarizedSlotQuery,
+    propose_chunk_hint_candidate,
+    propose_speaker_candidate,
+)
 
 CONFIG_FORMAT = "agentch.voice-reference-pilot.v1"
 STORE_FILENAME = "voice-reference-store.sqlite3"
@@ -523,6 +534,45 @@ def candidate(
         "ok": proposal.code == "candidate",
         "code": proposal.code,
         "slot_speaker_id": proposal.slot_speaker_id,
+        "candidate_person_id": proposal.candidate_person_id,
+        "requires_human_confirmation": proposal.requires_human_confirmation,
+        "calibrated": proposal.calibrated,
+    }
+
+
+def chunk_hint_candidate(
+    config: PilotConfig, settings: Settings, deps: PilotDependencies, *, query: ChunkHintSpan,
+) -> dict[str, Any]:
+    """Read-only: proposes at most one confirmed person for ONE span under ONE exact chunk-local provider hint.
+
+    The hint is addressed only by (recording, chunk index, ordinal); equal ordinals or provider labels of other
+    chunks are never consulted (``agentch.voice_chunk_hint_span``). The proposal covers the one segment the span
+    came from. Never replays, links, names, assigns a speaker or writes. Same gates as :func:`candidate`.
+    """
+    _require_enabled(config, settings)
+    model = _require_model(config)
+    key = read_key_file(config)
+    backend = deps.backend_factory(model)
+    with closing(_open_archive(settings)) as conn:
+        derived = derive_chunk_hint_embedding(conn, settings, query, backend, clock=deps.clock)
+        if derived.code != HINT_SUCCEEDED or derived.embedding is None or derived.segment_id is None:
+            return _refusal(derived.code)
+        embedding = derived.embedding
+        hint = ChunkHintQuery(recording_id=query.recording_id, chunk_index=query.chunk_index, ordinal=query.ordinal,
+                              segment_id=derived.segment_id, extractor=embedding.extractor, span=embedding.span,
+                              vector=embedding.vector)
+        del embedding
+        with _open_store(config, deps, replay=False) as (_, store):
+            source = archive_checked_reference_source(store, conn, clock=deps.clock, key=key, key_id=config.key_id)
+            proposal = propose_chunk_hint_candidate(hint, source, enabled=True)
+        if proposal.code == "candidate" and not chunk_hint_binding_is_current(conn, query, derived, clock=deps.clock):
+            return _refusal("authorization_changed")
+    del key
+    return {
+        "ok": proposal.code == "candidate",
+        "code": proposal.code,
+        "hint_key": proposal.hint_key,
+        "segment_id": proposal.segment_id,
         "candidate_person_id": proposal.candidate_person_id,
         "requires_human_confirmation": proposal.requires_human_confirmation,
         "calibrated": proposal.calibrated,

@@ -207,8 +207,9 @@ def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
         help="default-off local operator pilot for consented voice references (needs the voice-references extra)",
         description=(
             "Local, operator-run steps for retained voice references (Issue #66): init, authorize-retention, enroll, "
-            "candidate, revoke-consent, replay. Every step except new-id needs --config, a pilot config JSON owned "
-            "by you. init, authorize-retention, enroll and candidate also need \"enabled\": true in that config and "
+            "candidate, chunk-hint-candidate, revoke-consent, replay. Every step except new-id needs --config, a "
+            "pilot config JSON owned by you. init, authorize-retention, enroll, candidate and chunk-hint-candidate "
+            "also need \"enabled\": true in that config and "
             "AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1. revoke-consent and replay are never blocked by those "
             "switches. The key is read only from the config's key_file and is never printed. Nothing here links, "
             "names or relabels a speaker, runs in the background, or uses the network. Prints one JSON object; "
@@ -261,6 +262,19 @@ def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
     candidate.add_argument("--end-cs", type=int, required=True, help="span end, centiseconds (3-15 s after start)")
     candidate.set_defaults(handler=_voice_pilot, pilot_action="candidate")
 
+    hint_candidate = actions.add_parser(
+        "chunk-hint-candidate", parents=[with_config],
+        help="read-only: propose a person for one span under one exact chunk-local provider hint (c<i>-s<n>), "
+             "for human review",
+    )
+    hint_candidate.add_argument("--recording-id", required=True)
+    hint_candidate.add_argument("--chunk-index", type=int, required=True, help="the i of hint key c<i>-s<n>")
+    hint_candidate.add_argument("--ordinal", type=int, required=True,
+                                help="the n of hint key c<i>-s<n>; meaningful only inside that one chunk")
+    hint_candidate.add_argument("--start-cs", type=int, required=True, help="span start, centiseconds")
+    hint_candidate.add_argument("--end-cs", type=int, required=True, help="span end, centiseconds (3-15 s after start)")
+    hint_candidate.set_defaults(handler=_voice_pilot, pilot_action="chunk-hint-candidate")
+
     revoke = actions.add_parser("revoke-consent", parents=[with_config],
                                 help="publish a consent stop to the witness and apply it to the store")
     revoke.add_argument("--consent-id", required=True)
@@ -286,6 +300,7 @@ def _voice_pilot(args: argparse.Namespace) -> int:
             raise
         print("voice-reference-pilot: the optional 'voice-references' extra is not installed", file=sys.stderr)
         return 2
+    from agentch.voice_chunk_hint_span import ChunkHintInputError, ChunkHintSpan
     from agentch.voice_query_span import QuerySpan, QuerySpanInputError
     from agentch.voice_reference_eligibility import ReuseEligibilityInputError
     from agentch.voice_reference_revocation_witness import WitnessError
@@ -313,12 +328,15 @@ def _voice_pilot(args: argparse.Namespace) -> int:
         elif action == "candidate":
             query = QuerySpan(args.recording_id, args.label, args.start_cs, args.end_cs)
             result = pilot.candidate(config, settings, deps, query=query)
+        elif action == "chunk-hint-candidate":
+            hint_query = ChunkHintSpan(args.recording_id, args.chunk_index, args.ordinal, args.start_cs, args.end_cs)
+            result = pilot.chunk_hint_candidate(config, settings, deps, query=hint_query)
         elif action == "revoke-consent":
             result = pilot.revoke_consent(config, deps, consent_id=args.consent_id,
                                           confirm_consent_id=args.confirm_consent, stop_id=args.stop_id)
         else:
             result = pilot.replay(config, deps)
-    except (pilot.PilotRefused, QuerySpanInputError, ReuseEligibilityInputError, WitnessError,
+    except (pilot.PilotRefused, QuerySpanInputError, ChunkHintInputError, ReuseEligibilityInputError, WitnessError,
             ReferenceStoreError) as exc:
         # Fixed messages by contract: no key, path, vector or name.
         print(f"voice-reference-pilot: {exc}", file=sys.stderr)

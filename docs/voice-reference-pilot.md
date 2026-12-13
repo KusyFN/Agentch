@@ -11,6 +11,7 @@ reference steps by hand. It connects the existing library gates. It does not add
 | `authorize-retention` | `ReferenceStore.register_consent` (consent B), after checking one named and confirmed [intent](voice-reference-intents.md) |
 | `enroll` | [`enroll_reference`](voice-reference-enrollment.md) with the bounded local extractor |
 | `candidate` | [`propose_speaker_candidate`](voice-speaker-candidate.md) with the [archive-checked store source](voice-reference-snapshot.md) |
+| `chunk-hint-candidate` | `agentch.voice_chunk_hint_span`, then `propose_chunk_hint_candidate` with the same source (see 6b) |
 | `revoke-consent` | `RevocationWitness.publish_consent_revocation`, then `replay_stops` |
 | `replay` | `replay_stops` |
 
@@ -127,6 +128,42 @@ recordings, and only while every reference's original intent is still usable. `c
 not replay; if it answers `references_unavailable` after a restore, run `replay` first. The result shows
 `requires_human_confirmation: true` and `calibrated: false`.
 
+## 6b. Ask for a candidate for one chunk-local cloud hint (read-only)
+
+A recording transcribed by the opt-in `gpt-4o-transcribe-diarize` mode has no recording slots (`--label`), only
+chunk-local hints such as `c1-s2` ([cloud speaker hints](cloud-speaker-hints.md)). `candidate` therefore answers
+`slot_not_found` for it. To review one hinted segment, name the exact recording, chunk index and ordinal of the
+hint key `c<chunk-index>-s<ordinal>` and one span:
+
+```sh
+agentch voice-reference-pilot chunk-hint-candidate --config pilot.json \
+  --recording-id rec_... --chunk-index 1 --ordinal 2 --start-cs 1450 --end-cs 1850
+```
+
+The provider numbers speakers per request, so ordinal 1 of chunk 0 and ordinal 1 of chunk 1 can be different people.
+The query looks only at the named chunk: it never groups segments with an equal key, ordinal, provider label, speaker
+order or text, and the answer concerns only the one segment it names (`segment_id`). Segment text is never read.
+
+The span must be 3 to 15 s long, lie inside exactly one segment of that chunk that carries the hint, overlap no other
+segment (attributed or not) and no erased segment, and lie inside the retained chunk with writer commitments. Fixed
+codes in addition to those of `candidate`:
+
+| Code | Meaning |
+| --- | --- |
+| `chunk_not_found` | The recording has no transcribed chunk with this index. |
+| `hint_not_found` | The chunk has no hint with this ordinal (or it was erased with its segment). |
+| `span_not_in_hint_segment` | No segment carrying this hint contains the whole span (for example a span from another ordinal, from another chunk, or across a speaker turn). |
+| `hint_segment_ambiguous` | More than one segment carrying this hint contains the span. |
+| `span_overlapped` | Another segment, or an erased segment, overlaps the span. |
+| `source_not_canonical` | The span lies outside the chunk's attested bounds, or the chunk is not the retained canonical file. |
+| `authorization_changed` | A hint, segment, speaker assignment, text revision, erasure, chunk or attestation changed while the span was embedded or references were checked. |
+
+A successful answer looks like
+`{"ok": true, "code": "candidate", "hint_key": "c1-s2", "segment_id": 42, "candidate_person_id": "per_...",
+"requires_human_confirmation": true, "calibrated": false}`. Nothing is written. To act on it, an admin assigns that
+one segment with the existing `PUT /v1/admin/recordings/{id}/segments/{segment_id}/speaker`; the proposal is never
+copied to other segments with the same hint key.
+
 ## 7. Revoke and replay
 
 ```sh
@@ -164,5 +201,8 @@ Each step prints one JSON object with ids and fixed codes only, never a key, vec
   the archive gate only blocks candidates in the meantime.
 - The query span is assumed to be single-speaker and clean once the transcript shows no overlapping segment. No
   noise or speaker-count detector exists.
+- For `chunk-hint-candidate`, the span is chosen by the provider's unverified grouping and time stamps. A provider
+  error inside one segment (two voices under one ordinal, or a turn placed too late) is not detected. One query
+  covers one span of one segment; there is no aggregation over several segments or chunks.
 - No real model, real recording or long-running deployment was exercised. The tests use a stand-in embedding
   backend, synthetic tones and isolated SQLite files.
