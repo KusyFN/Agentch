@@ -7,6 +7,10 @@ download or persistence. A caller (today: tests only) passes an open database co
 ``succeeded`` and one fixed ``code``. The vector, the PCM samples, paths, ids and timings are never returned,
 stored, logged or put into an error, and nothing is written to the database or the filesystem.
 
+:func:`derive_reference_embedding` runs exactly the same steps and, only when all of them pass, also returns the
+verified vector. Its one caller is the enrollment library (``agentch.voice_reference_enrollment``), which seals the
+vector into the encrypted store in the same operation; nothing in the service calls either of them.
+
 Order of steps (each failure ends the probe with its code):
 
 1. ``AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED`` must be on. With the setting off (including an intent granted
@@ -72,7 +76,13 @@ from agentch.db import read_snapshot
 from agentch.storage import AudioStore
 from agentch.streaming_chunks import BYTES_PER_SAMPLE, WAV_HEADER_BYTES
 from agentch.timeutil import Clock, to_ms
-from agentch.voice_embedding import EmbeddingBackend, VoiceEmbeddingError, embed_wav_span, require_backend_spec
+from agentch.voice_embedding import (
+    EmbeddingBackend,
+    SpanEmbedding,
+    VoiceEmbeddingError,
+    embed_wav_span,
+    require_backend_spec,
+)
 from agentch.voice_match_preview import SpanQuality
 from agentch.wav_block_commitments import BlockCommitmentError, read_committed_span
 from agentch.wav_span import SAMPLE_RATE, WavSpan
@@ -150,6 +160,20 @@ class _FileIdentity:
                    info.st_nlink)
 
 
+@dataclass(frozen=True)
+class DerivedReferenceEmbedding:
+    """A vector derived under every probe check, plus the intent facts it was derived for.
+
+    Returned only by :func:`derive_reference_embedding`, whose one caller is the enrollment library
+    (``agentch.voice_reference_enrollment``). The vector stays out of repr; nothing here is persisted.
+    """
+
+    person_id: str
+    recording_id: str
+    audio_deadline_ms: int  # the intent's audio_expires_at_ms
+    embedding: SpanEmbedding = field(repr=False)
+
+
 def probe_reference_extraction(
     conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend, *, clock: Clock,
 ) -> ProbeResult:
@@ -160,14 +184,35 @@ def probe_reference_extraction(
     example KeyboardInterrupt) propagate.
     """
     try:
-        _probe(conn, settings, intent_id, backend, clock)
+        _, embedding = _derive(conn, settings, intent_id, backend, clock)
     except _Refused as refused:
         return ProbeResult(succeeded=False, code=refused.code)
+    del embedding  # only "could it be computed" leaves this function
     return ProbeResult(succeeded=True, code=SUCCEEDED)
 
 
-def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend,
-           clock: Clock) -> None:
+def derive_reference_embedding(
+    conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend, *, clock: Clock,
+) -> tuple[ProbeResult, DerivedReferenceEmbedding | None]:
+    """The same steps as :func:`probe_reference_extraction`, but the verified vector is returned on success.
+
+    Only for the enrollment library, which seals the vector into the encrypted store in the same operation. The
+    vector is returned only after the file identity and the second snapshot (steps 10 and 11) passed; on any
+    refusal the second element is None. Read-only; must not be called inside a transaction.
+    """
+    try:
+        binding, embedding = _derive(conn, settings, intent_id, backend, clock)
+    except _Refused as refused:
+        return ProbeResult(succeeded=False, code=refused.code), None
+    intent = dict(binding.intent)
+    derived = DerivedReferenceEmbedding(person_id=intent["person_id"], recording_id=intent["recording_id"],
+                                        audio_deadline_ms=intent["audio_expires_at_ms"], embedding=embedding)
+    return ProbeResult(succeeded=True, code=SUCCEEDED), derived
+
+
+def _derive(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend: EmbeddingBackend,
+            clock: Clock) -> tuple[_Binding, SpanEmbedding]:
+    """Runs every probe step and returns the binding and the vector only if all of them passed."""
     if settings.voice_reference_intents_enabled is not True:
         raise _Refused("feature_disabled")
     try:
@@ -199,7 +244,6 @@ def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend
             raise _Refused("extraction_refused") from None
         finally:
             del pcm
-        del embedding  # only "could it be computed" leaves this function
 
         _require_same_file(fd, root, binding.path_parts, opened)
     finally:
@@ -212,6 +256,7 @@ def _probe(conn: sqlite3.Connection, settings: Settings, intent_id: str, backend
         raise _Refused("authorization_changed") from None
     if after != binding:
         raise _Refused("authorization_changed")
+    return binding, embedding
 
 
 # read_committed_span error code -> probe code. Any other code (an invalid span request, a file of another length

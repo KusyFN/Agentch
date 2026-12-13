@@ -35,6 +35,10 @@ result = probe_reference_extraction(conn, settings, "vri_...", backend, clock=ut
 hash-checked sherpa-onnx backend. `conn` must not be inside a transaction. The result holds only `succeeded`
 and `code`. It never includes the vector, samples, paths, ids or timings.
 
+`derive_reference_embedding` runs the same steps and also returns the verified vector when every step passed. Its
+only caller is the [enrollment library](voice-reference-enrollment.md), which seals the vector into the encrypted
+store in the same operation.
+
 ## Steps
 
 | Step | Check | Code on failure |

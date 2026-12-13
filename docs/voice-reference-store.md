@@ -60,8 +60,9 @@ recheck is not seen by a caller that already holds the bytes.
 
 ## Not implemented
 
-- Consent provisioning, and stop kinds other than consent revocation. The tests write consent rows with raw SQL
-  as controlled fixtures. `ReferenceStore.apply_consent_revocation` applies one consent revocation at a time; the
+- Stop kinds other than consent revocation. `ReferenceStore.register_consent` now records an explicit consent
+  after asking the witness ([Voice reference enrollment](voice-reference-enrollment.md)); older tests still write
+  consent rows with raw SQL as controlled fixtures. `ReferenceStore.apply_consent_revocation` applies one consent revocation at a time; the
   [local revocation witness](voice-reference-revocation-witness.md) publishes and replays them.
 - Erasure, sweeping, key management, key rotation and a non-local trusted checkpoint backend.
 - Secure deletion. SQLite may keep old pages, and Python cannot wipe the returned bytes.

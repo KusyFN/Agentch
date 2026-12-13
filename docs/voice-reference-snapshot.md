@@ -80,8 +80,9 @@ defaults for any of them.
 ## Remaining gaps
 
 - No production caller. Wiring into the worker, API or CLI, a setting and an opt-in flow are left for later.
-- No provisioning. Consent registration, retaining real vectors from confirmed slot links, stop application,
-  replay and key management are not implemented. The tests write consents and stops with raw SQL.
+- Provisioning is library-only. Consent registration and enrollment from granted intents now exist as an unwired
+  library ([Voice reference enrollment](voice-reference-enrollment.md)); key management does not. The tests in this
+  module still write consents and stops with raw SQL.
 - No calibration. The preview thresholds are uncalibrated. Automatic assignment stays out of scope until precision
   is measured on labeled recordings.
 - The recheck narrows races but does not remove them. A stop published after the recheck is not seen by a caller

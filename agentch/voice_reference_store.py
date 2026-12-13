@@ -41,10 +41,16 @@ consent revocation, envelope deletion and the applied checkpoint commit together
 stop's predecessor. It does not decide whether the stop is on the trusted chain; replay with
 ``agentch.voice_reference_revocation_witness.replay_stops`` reads stops from the witness and calls it.
 
+Enrollment support
+------------------
+:meth:`ReferenceStore.register_consent` records one explicit consent B after asking the revocation witness, inside
+the write transaction, whether that consent was ever stopped. :meth:`ReferenceStore.preflight_retain` and
+:meth:`ReferenceStore.lookup_reference` are read-only helpers for ``agentch.voice_reference_enrollment``.
+
 Not implemented here
 --------------------
-Consent provisioning, other stop kinds, erasure, sweeping, key management and rotation. No claim of secure
-deletion is made: SQLite may keep old pages, and Python cannot wipe the returned bytes.
+Consent revocation requests other than through the witness, other stop kinds, erasure, sweeping, key management and
+rotation. No claim of secure deletion is made: SQLite may keep old pages, and Python cannot wipe the returned bytes.
 """
 
 from __future__ import annotations
@@ -69,6 +75,7 @@ from agentch.voice_reference_eligibility import (
     MatchRequest,
     MAX_TOMBSTONES,
     PROPOSED_MAX_REFERENCES_TOTAL,
+    PURPOSE_RETAIN_REFERENCE,
     PURPOSE_SUGGEST_FOR_HUMAN_REVIEW,
     REFUSAL_CODES,
     ReferenceBinding,
@@ -78,6 +85,7 @@ from agentch.voice_reference_eligibility import (
     _check_reference,
     _check_request,
     _checkpoint_is_well_formed,
+    _consent_is_well_formed,
     _is_ms,
     _tombstoned_ids,
     check_match,
@@ -92,6 +100,7 @@ from agentch.voice_reference_envelope import (
     open_reference_payload,
     seal_reference_payload,
 )
+from agentch.voice_reference_intents import INTENT_ID_PATTERN
 
 SCHEMA_VERSION = 1
 STORE_ID_PATTERN = r"^vrs_[0-9a-f]{32}$"
@@ -133,11 +142,15 @@ _BINDING_COLUMNS = (
 _STORE_ID = re.compile(STORE_ID_PATTERN)
 _REFERENCE_ID = re.compile(REFERENCE_ID_PATTERN)
 _CONSENT_ID = re.compile(CONSENT_ID_PATTERN)
+_INTENT_ID = re.compile(INTENT_ID_PATTERN)
 STOP_REASON_CONSENT_REVOKED = "consent_revoked"  # one of ENDED_REASONS; the tombstone reason this stop writes
 # A snapshot leaves out a reference refused for one of these reasons: it is simply not authorized for the request.
 # ledger_not_current is not among them, because every snapshot decision runs against a stamp already checked equal
 # to the applied checkpoint; seeing it would mean the whole decision is not current.
 _PER_REFERENCE_REFUSALS = frozenset(REFUSAL_CODES) - {"ledger_not_current"}
+# The only purposes a consent may be registered with. A consent listing anything else (for example automatic
+# relabeling) is refused at registration, although check_match would refuse such a purpose anyway.
+REGISTRABLE_CONSENT_PURPOSES = frozenset({PURPOSE_RETAIN_REFERENCE, PURPOSE_SUGGEST_FOR_HUMAN_REVIEW})
 
 
 class ReferenceStoreError(RuntimeError):
@@ -171,6 +184,40 @@ class TrustedCheckpointSource(Protocol):
     """Reads the authoritative checkpoint from outside every restorable copy of the store. Injected by the caller."""
 
     def read_stamp(self, store_id: str) -> TrustedCheckpointStamp: ...
+
+
+class ConsentStopLookup(Protocol):
+    """Answers whether the authority ever published a stop for a consent. The revocation witness implements it.
+
+    Pass the same witness that serves as this store's trusted checkpoint source.
+    """
+
+    @property
+    def store_id(self) -> str: ...
+
+    def stop_for_consent(self, consent_id: str) -> object | None: ...
+
+
+@dataclass(frozen=True)
+class ConsentRegistration:
+    """The outcome of one consent registration. ``changed`` is True only when this call inserted the row."""
+
+    decision: EligibilityDecision
+    changed: bool = False
+
+
+@dataclass(frozen=True)
+class ReferenceLookup:
+    """Whether a reference id is already used, read at a fresh checkpoint. Metadata only, never the envelope.
+
+    ``binding`` is set only when ``decision.allowed`` and the id exists; ``ended`` tells whether it has a tombstone.
+    ``intent_used_by_other`` tells whether another reference id, live or ended, was derived from the same intent.
+    """
+
+    decision: EligibilityDecision
+    binding: ReferenceBinding | None = None
+    ended: bool = False
+    intent_used_by_other: bool = False
 
 
 @dataclass(frozen=True)
@@ -416,6 +463,123 @@ class ReferenceStore:
         finally:
             self._conn.execute("COMMIT")  # read-only: ends the snapshot
         return EligibilityDecision(allowed=True, code=ALLOWED)
+
+    # --- enrollment support ----------------------------------------------------------------------------------------
+
+    def register_consent(
+        self, consent: ReuseConsent, *, stop_lookup: ConsentStopLookup, explicit_consent: bool
+    ) -> ConsentRegistration:
+        """Records one retention and reuse consent (consent B), only if it is explicit, new or identical, and unstopped.
+
+        ``explicit_consent`` must be exactly True: the caller asserts that the subject agreed to the listed purposes
+        until ``expires_at_ms``. Who agreed, when and how is recorded outside this store, as for an intent's
+        ``confirm_consent``. Nothing is inferred from an intent, a link or a transcript.
+
+        In one write transaction, between two fresh stamps that must equal the applied checkpoint, the witness is
+        asked whether the consent was ever stopped. Holding the write lock keeps replay from applying a stop in
+        between, and the second stamp refuses a stop published after the lookup. A consent id that the witness
+        stopped is refused for good, even if this file never held it (for example a store rebuilt from nothing).
+
+        An identical existing, unrevoked consent returns ``changed`` False (a safe retry). Any other existing row
+        with that id is ``consent_conflict``; a row is never updated. Refusal codes: ``explicit_consent_missing``,
+        ``purpose_not_permitted``, ``reuse_consent_revoked``, ``consent_conflict``, ``reuse_consent_expired``,
+        ``revocation_lookup_unavailable`` and the stamp codes of the other operations. Malformed input raises
+        ReuseEligibilityInputError; a lookup for another store id raises ReferenceStoreError. Nothing is written
+        on any refusal.
+        """
+        if explicit_consent is not True:
+            return ConsentRegistration(EligibilityDecision(allowed=False, code="explicit_consent_missing"))
+        if not isinstance(consent, ReuseConsent) or not _consent_is_well_formed(consent):
+            raise ReuseEligibilityInputError("consent must be a well-formed ReuseConsent")
+        if consent.revoked_at_ms is not None:
+            raise ReuseEligibilityInputError("consent.revoked_at_ms must be None for a new registration")
+        if getattr(stop_lookup, "store_id", None) != self._store_id:
+            raise ReferenceStoreError("stop lookup belongs to another store")
+        if not consent.purposes <= REGISTRABLE_CONSENT_PURPOSES:
+            return ConsentRegistration(EligibilityDecision(allowed=False, code="purpose_not_permitted"))
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            stamp, local_now = self._stamp_matching_applied()
+            try:
+                stopped = stop_lookup.stop_for_consent(consent.consent_id)
+            except Exception:
+                raise _Denied("revocation_lookup_unavailable") from None
+            if stopped is not None:
+                raise _Denied("reuse_consent_revoked")
+            existing = self._conn.execute(
+                "SELECT subject_person_id, purposes, expires_at_ms, revoked_at_ms FROM vrs_consents"
+                " WHERE consent_id = ?", (consent.consent_id,)).fetchone()
+            if existing is not None and existing[3] is not None:
+                raise _Denied("reuse_consent_revoked")
+            identical = existing is not None and (
+                existing[0] == consent.subject_person_id
+                and isinstance(existing[1], str) and frozenset(existing[1].split(",")) == consent.purposes
+                and existing[2] == consent.expires_at_ms
+            )
+            if existing is not None and not identical:
+                raise _Denied("consent_conflict")
+            if consent.expires_at_ms <= max(stamp.observed_at_ms, local_now):
+                raise _Denied("reuse_consent_expired")
+            if existing is None:
+                self._conn.execute("INSERT INTO vrs_consents VALUES (?, ?, ?, ?, NULL)",
+                                   (consent.consent_id, consent.subject_person_id,
+                                    ",".join(sorted(consent.purposes)), consent.expires_at_ms))
+            self._stamp_matching_applied()  # a stop published after the lookup moves the authority: refused
+            self._conn.execute("COMMIT")
+        except _Denied as denied:
+            self._conn.execute("ROLLBACK")
+            return ConsentRegistration(EligibilityDecision(allowed=False, code=denied.code))
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+        return ConsentRegistration(EligibilityDecision(allowed=True, code=ALLOWED), changed=existing is None)
+
+    def preflight_retain(self, binding: ReferenceBinding) -> EligibilityDecision:
+        """Read-only: would :meth:`retain` allow ``binding`` now? Lets a caller refuse before reading any audio.
+
+        The same checks as the first decision of ``retain`` (fresh stamp, consent, tombstones, bounds, deadlines),
+        in one read transaction. It is advice only: ``retain`` decides again, twice, before it commits.
+        """
+        _check_reference("binding", binding)
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            self._decide_retain(binding, inserted=False)
+        except _Denied as denied:
+            return EligibilityDecision(allowed=False, code=denied.code)
+        finally:
+            self._conn.execute("COMMIT")  # read-only: ends the snapshot
+        return EligibilityDecision(allowed=True, code=ALLOWED)
+
+    def lookup_reference(self, reference_id: str, *, source_intent_id: str) -> ReferenceLookup:
+        """The stored binding of ``reference_id``, whether it ended, and whether ``source_intent_id`` was used by
+        another reference id, all read at a fresh checkpoint.
+
+        For idempotent enrollment retries and for refusing a second reference from one intent: an ended reference
+        keeps its metadata row, so a new consent cannot re-derive from the intent of a stopped reference. Never
+        reads the envelope table. A stamp or checkpoint problem refuses with the usual codes, so a restored older
+        file never reports a reference the authority has since stopped.
+        """
+        if not isinstance(reference_id, str) or not _REFERENCE_ID.fullmatch(reference_id):
+            raise ReuseEligibilityInputError(f"reference_id must match {REFERENCE_ID_PATTERN}")
+        if not isinstance(source_intent_id, str) or not _INTENT_ID.fullmatch(source_intent_id):
+            raise ReuseEligibilityInputError(f"source_intent_id must match {INTENT_ID_PATTERN}")
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            self._stamp_matching_applied()
+            row = self._conn.execute(f"SELECT {_BINDING_COLUMNS} FROM vrs_references WHERE reference_id = ?",
+                                     (reference_id,)).fetchone()
+            ended = self._conn.execute("SELECT 1 FROM vrs_tombstones WHERE reference_id = ?",
+                                       (reference_id,)).fetchone() is not None
+            intent_used_by_other = self._conn.execute(
+                "SELECT 1 FROM vrs_references WHERE source_intent_id = ? AND reference_id != ? LIMIT 1",
+                (source_intent_id, reference_id)).fetchone() is not None
+        except _Denied as denied:
+            return ReferenceLookup(EligibilityDecision(allowed=False, code=denied.code))
+        finally:
+            self._conn.execute("COMMIT")  # read-only: ends the snapshot
+        binding = None if row is None else _binding_from_row(row)
+        return ReferenceLookup(EligibilityDecision(allowed=True, code=ALLOWED), binding, ended, intent_used_by_other)
 
     # --- applying published stops --------------------------------------------------------------------------------
 
