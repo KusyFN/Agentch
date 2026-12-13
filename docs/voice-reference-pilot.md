@@ -29,7 +29,8 @@ What it does **not** do:
 ## Before you start
 
 - Install the optional extras: `pip install 'agentch[voice-references,diarization]'`. `diarization` provides
-  sherpa-onnx for the embedding model. Agentch never downloads a model.
+  sherpa-onnx for the embedding model. Agentch never downloads a model. Without a Python environment, build the
+  optional Docker target instead: [pilot image](voice-reference-pilot-image.md).
 - Put one embedding `.onnx` file in a directory that only you can write, and record its SHA-256
   (`shasum -a 256 model.onnx`).
 - The archive must exist and run the current schema. The pilot never creates or migrates it.

@@ -1,0 +1,269 @@
+name: Voice reference pilot image smoke
+# Linux x86_64 packaging smoke of the explicit, optional Dockerfile target `voice-reference-pilot`
+# (docs/voice-reference-pilot-image.md). Scope: build only that target, then run the image offline
+# (network none, uid 10001, read-only root, no capabilities, no published port) to check
+#   1. the installed extras import and work without a network (sherpa-onnx native module, AESGCM),
+#   2. the operator CLI refuses `init` while the pilot is switched off and writes nothing,
+#   3. `init --create-key`, a refused second `init` and `replay` on a generated, empty archive with
+#      separate archive, store, witness, key, model and config mounts under RUNNER_TEMP.
+# No model is downloaded: the model mount holds generated placeholder bytes that `init` never opens.
+# No enrollment, candidate or real audio runs. The generated key is never printed; the last step
+# checks that no log contains it. No secret, token, cache or artifact is used, and every file and
+# the image are deleted at the end. The default `runtime` stage is checked statically, not built.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/voice-reference-pilot-image-smoke.yml
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - agentch/cli.py
+      - agentch/config.py
+      - agentch/db.py
+      - agentch/voice_*.py
+      - agentch/diarizer_sherpa.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: voice-reference-pilot-image-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  voice-reference-pilot-image-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OPENAI_API_KEY: ""
+      OPENAI_API_KEY_FILE: ""
+      IMAGE: agentch-voice-reference-pilot:ci-${{ github.run_id }}-${{ github.run_attempt }}
+      CTR_PREFIX: agentch-vrp-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check statically that the default stage and Compose stay independent of the pilot target
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import pathlib, re
+          text = pathlib.Path("Dockerfile").read_text()
+          stages = re.findall(r"^FROM (\S+) AS (\S+)$", text, re.M)
+          assert stages == [("python:3.12-slim", "base"), ("base", "diarization"),
+                            ("diarization", "voice-reference-pilot"), ("base", "runtime")], stages
+          runtime = text.split("FROM base AS runtime", 1)[1]
+          assert not [l for l in runtime.splitlines() if l.strip() and not l.startswith("#")], "runtime must stay plain base"
+          assert "--from=" not in text, "no stage may copy from another stage"
+          for compose in sorted(pathlib.Path(".").glob("docker-compose*.yml")):
+              assert "voice-reference-pilot" not in compose.read_text(), compose
+          print("default target: plain base; pilot target referenced by no stage or Compose file")
+          PY
+
+      - name: Build only the voice-reference-pilot target
+        run: |
+          set -euo pipefail
+          timeout 480s docker build --target voice-reference-pilot --tag "$IMAGE" .
+          docker image inspect "$IMAGE" > "$RUNNER_TEMP/vrp-image.json"
+          python3 -I - "$RUNNER_TEMP/vrp-image.json" <<'PY'
+          import json, sys
+          (img,) = json.load(open(sys.argv[1]))
+          cfg = img["Config"]
+          assert cfg["User"] == "agentch", cfg["User"]
+          assert cfg["Cmd"] == ["agentch", "voice-reference-pilot", "--help"], cfg["Cmd"]
+          env = dict(e.split("=", 1) for e in cfg["Env"])
+          assert env["AGENTCH_DATA_DIR"] == "/data"
+          # Only Agentch/OpenAI names matter here (the Python base image sets its own GPG_KEY).
+          assert not [k for k in env if k.startswith(("OPENAI", "AGENTCH_"))
+                      and any(w in k for w in ("KEY", "TOKEN", "SECRET"))], sorted(env)
+          print("image OK: user agentch, CLI help as default command, no key variables")
+          PY
+
+      - name: Prepare generated, isolated mounts under RUNNER_TEMP
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TEMP}/vrp-smoke"
+          mkdir -m 0755 "$root"
+          # Each directory is its own mount; uid 10001 must own them (the pilot requires owner + 0700).
+          for d in archive store witness key model logs; do
+            sudo install -d -o 10001 -g 10001 -m 0700 "$root/$d"
+          done
+          sudo chown "$(id -u):$(id -g)" "$root/logs"
+          # Placeholder bytes, not a model: `init` never opens the model path.
+          head -c 4096 /dev/urandom > "$root/placeholder.onnx"
+          sudo install -o 10001 -g 10001 -m 0444 "$root/placeholder.onnx" "$root/model/speaker.onnx"
+          model_sha=$(sha256sum "$root/placeholder.onnx" | cut -d' ' -f1)
+          rm -f "$root/placeholder.onnx"
+          sudo chmod 0755 "$root/model"
+          {
+            echo "VRP_ROOT=$root"
+            echo "MODEL_SHA=$model_sha"
+          } >> "$GITHUB_ENV"
+
+      - name: Offline dependency and CLI smoke
+        run: |
+          set -euo pipefail
+          logs="$VRP_ROOT/logs"
+          harden=(--pull never --network none --user 10001:10001 --read-only --cap-drop ALL
+                  --security-opt no-new-privileges:true --pids-limit 64 --memory 512m --memory-swap 512m
+                  --cpus 1.0 --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m"
+                  --tmpfs "/data:ro,noexec,nosuid,nodev,size=1m")
+          # Default command: the CLI help, exit 0.
+          timeout 60s docker run --rm "${harden[@]}" "$IMAGE" > "$logs/help.out" 2> "$logs/help.err"
+          grep -q "^usage: agentch voice-reference-pilot" "$logs/help.out"
+          timeout 60s docker run --rm "${harden[@]}" "$IMAGE" python -I -c '
+          import importlib.metadata as m, json, os
+          import sherpa_onnx
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          import agentch.voice_reference_pilot  # noqa: F401
+          key, nonce = os.urandom(32), os.urandom(12)  # in memory only, never printed
+          box = AESGCM(key)
+          assert box.decrypt(nonce, box.encrypt(nonce, b"synthetic", b"aad"), b"aad") == b"synthetic"
+          print(json.dumps({"sherpa_onnx": m.version("sherpa-onnx"), "cryptography": m.version("cryptography"),
+                            "sherpa_module": hasattr(sherpa_onnx, "SpeakerEmbeddingExtractor"), "aesgcm": True,
+                            "uid": os.getuid(), "network_interfaces": sorted(os.listdir("/sys/class/net"))}))
+          ' > "$logs/deps.out" 2> "$logs/deps.err"
+          cat "$logs/deps.out"
+          python3 -I - "$(tail -n 1 "$logs/deps.out")" <<'PY'
+          import json, sys
+          s = json.loads(sys.argv[1])
+          assert s["sherpa_onnx"] == "1.13.7" and int(s["cryptography"].split(".")[0]) >= 46, s
+          assert s["sherpa_module"] is True and s["aesgcm"] is True, s
+          assert s["uid"] == 10001 and s["network_interfaces"] == ["lo"], s
+          print("dependencies OK offline")
+          PY
+
+      - name: Offline pilot init, refused re-init and replay on a generated archive
+        run: |
+          set -euo pipefail
+          logs="$VRP_ROOT/logs"
+          harden=(--pull never --network none --user 10001:10001 --read-only --cap-drop ALL
+                  --security-opt no-new-privileges:true --pids-limit 64 --memory 512m --memory-swap 512m
+                  --cpus 1.0 --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m" --restart no
+                  --log-driver json-file --log-opt max-size=1m --log-opt max-file=1)
+          archive=(--mount "type=bind,source=$VRP_ROOT/archive,target=/data")
+          # Generated, empty archive of the current schema (the pilot never creates one).
+          timeout 60s docker run --rm "${harden[@]}" "${archive[@]}" "$IMAGE" \
+            python -I -c 'from agentch.config import Settings; from agentch.db import init_db; init_db(Settings.from_env().db_path)'
+          sudo sha256sum "$VRP_ROOT/archive/agentch.sqlite3" | cut -d' ' -f1 > "$logs/archive.sha256.before"
+
+          store_id=$(timeout 60s docker run --rm "${harden[@]}" --tmpfs /data:ro,size=1m "$IMAGE" \
+            agentch voice-reference-pilot new-id store | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+          [[ "$store_id" =~ ^vrs_[0-9a-f]{32}$ ]] || { echo "unexpected store id"; exit 1; }
+          python3 -I - "$store_id" "$MODEL_SHA" > "$VRP_ROOT/pilot.json" <<'PY'
+          import json, sys
+          print(json.dumps({
+              "format": "agentch.voice-reference-pilot.v1", "enabled": True, "archive_data_dir": "/data",
+              "store_id": sys.argv[1], "store_dir": "/voice/store", "witness_dir": "/voice/witness",
+              "key_file": "/voice/key/pilot.key", "key_id": "ci-key-1",
+              "embedding_model": {"path": "/voice/model/speaker.onnx", "sha256": sys.argv[2]},
+          }, indent=2))
+          PY
+          sudo install -o 10001 -g 10001 -m 0600 "$VRP_ROOT/pilot.json" "$VRP_ROOT/pilot.config.json"
+          rm -f "$VRP_ROOT/pilot.json"
+
+          # run_pilot NAME ENABLED(0|1) KEY_MODE(rw|ro) ACTION...: one named, inspected, offline container.
+          run_pilot() {
+            local name="$CTR_PREFIX-$1" enabled=$2 key_mode=$3; shift 3
+            local key_opt=""; [ "$key_mode" = ro ] && key_opt=",readonly"
+            local flag=(); [ "$enabled" = 1 ] && flag=(--env AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1)
+            docker run --detach --name "$name" "${harden[@]}" "${flag[@]}" "${archive[@]}" \
+              --mount "type=bind,source=$VRP_ROOT/store,target=/voice/store" \
+              --mount "type=bind,source=$VRP_ROOT/witness,target=/voice/witness" \
+              --mount "type=bind,source=$VRP_ROOT/key,target=/voice/key$key_opt" \
+              --mount "type=bind,source=$VRP_ROOT/model,target=/voice/model,readonly" \
+              --mount "type=bind,source=$VRP_ROOT/pilot.config.json,target=/voice/config/pilot.json,readonly" \
+              "$IMAGE" agentch voice-reference-pilot "$@" --config /voice/config/pilot.json > /dev/null
+            rc=$(timeout 60s docker wait "$name") || { echo "$name did not exit in time"; return 1; }
+            docker logs "$name" > "$logs/$1.out" 2> "$logs/$1.err"
+            docker inspect "$name" > "$logs/$1.inspect.json"
+            python3 -I - "$logs/$1.inspect.json" "$RUNNER_TEMP/vrp-image.json" "$VRP_ROOT" "$enabled" "$key_mode" <<'PY'
+          import json, sys
+          (c,), (img,), root, enabled, key_mode = (json.load(open(sys.argv[1])), json.load(open(sys.argv[2])),
+                                                   *sys.argv[3:6])
+          host = c["HostConfig"]
+          assert host["NetworkMode"] == "none" and set(c["NetworkSettings"]["Networks"] or {}) <= {"none"}
+          assert not host["PortBindings"] and host["PublishAllPorts"] is False
+          assert c["Config"]["User"] == "10001:10001" and host["ReadonlyRootfs"] is True
+          assert host["Privileged"] is False and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+          assert "no-new-privileges:true" in (host["SecurityOpt"] or [])
+          extra = ["AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1"] if enabled == "1" else []
+          assert sorted(c["Config"]["Env"]) == sorted(img["Config"]["Env"] + extra), "unexpected environment"
+          mounts = {m["Destination"]: (m["Source"], m["RW"]) for m in c["Mounts"] if m["Type"] == "bind"}
+          assert mounts == {
+              "/data": (f"{root}/archive", True),
+              "/voice/store": (f"{root}/store", True),
+              "/voice/witness": (f"{root}/witness", True),
+              "/voice/key": (f"{root}/key", key_mode == "rw"),
+              "/voice/model": (f"{root}/model", False),
+              "/voice/config/pilot.json": (f"{root}/pilot.config.json", False),
+          }, mounts
+          assert [m for m in c["Mounts"] if m["Type"] not in ("bind", "tmpfs")] == [], "no volume or socket"
+          PY
+            docker rm "$name" > /dev/null
+            echo "$1: exit $rc"; cat "$logs/$1.out"; cat "$logs/$1.err"
+            echo "$rc" > "$logs/$1.rc"
+          }
+
+          run_pilot init-disabled 0 rw init --create-key
+          [ "$(cat "$logs/init-disabled.rc")" = 2 ] || { echo "disabled init did not exit 2"; exit 1; }
+          grep -q "is off; nothing was done" "$logs/init-disabled.err"
+          [ -z "$(sudo find "$VRP_ROOT/store" "$VRP_ROOT/witness" "$VRP_ROOT/key" -mindepth 1 -print -quit)" ] \
+            || { echo "disabled init wrote a file"; exit 1; }
+
+          run_pilot init 1 rw init --create-key
+          [ "$(cat "$logs/init.rc")" = 0 ] || { echo "init did not exit 0"; exit 1; }
+          python3 -I - "$(cat "$logs/init.out")" "$store_id" <<'PY'
+          import json, sys
+          r = json.loads(sys.argv[1])
+          assert r == {"ok": True, "code": "initialized", "store_id": sys.argv[2], "key_created": True}, r
+          PY
+
+          run_pilot reinit 1 ro init
+          [ "$(cat "$logs/reinit.rc")" = 2 ] || { echo "second init did not exit 2"; exit 1; }
+          grep -q "init' never reuses one" "$logs/reinit.err"
+
+          run_pilot replay 0 ro replay
+          [ "$(cat "$logs/replay.rc")" = 0 ] || { echo "replay did not exit 0"; exit 1; }
+          python3 -I - "$(cat "$logs/replay.out")" <<'PY'
+          import json, sys
+          r = json.loads(sys.argv[1])
+          assert r["ok"] is True and r["code"] == "caught_up" and r["applied"] == 0, r
+          PY
+
+      - name: Check files, separate domains, unchanged archive and that no log holds the key
+        run: |
+          set -euo pipefail
+          sudo python3 -I - "$VRP_ROOT" <<'PY'
+          import base64, hashlib, os, pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          key_path = root / "key" / "pilot.key"
+          info = os.lstat(key_path)
+          key = key_path.read_bytes()
+          checks = {
+              "key_32_bytes": len(key) == 32,
+              "key_mode_0600": stat.S_IMODE(info.st_mode) == 0o600 and info.st_uid == 10001,
+              "key_dir_only_key": sorted(p.name for p in (root / "key").iterdir()) == ["pilot.key"],
+              "store_in_store_dir": (root / "store" / "voice-reference-store.sqlite3").is_file(),
+              "witness_in_witness_dir": (root / "witness" / "voice-reference-revocation-witness.sqlite3").is_file(),
+              "no_witness_in_store_dir": not list((root / "store").glob("*witness*")),
+              "no_store_in_witness_dir": not list((root / "witness").glob("*reference-store*")),
+              "model_untouched_ro": stat.S_IMODE(os.lstat(root / "model" / "speaker.onnx").st_mode) == 0o444,
+              "archive_unchanged": hashlib.sha256((root / "archive" / "agentch.sqlite3").read_bytes()).hexdigest()
+                                   == (root / "logs" / "archive.sha256.before").read_text().strip(),
+          }
+          needles = [key, key.hex().encode(), key.hex().upper().encode(), base64.b64encode(key),
+                     base64.urlsafe_b64encode(key)]
+          logs = [p.read_bytes() for p in (root / "logs").iterdir() if p.is_file()]
+          checks["key_absent_from_logs"] = not any(n in blob for n in needles for blob in logs)
+          del key
+          for name, ok in checks.items():
+              print(f"{name}: {'ok' if ok else 'FAILED'}")
+          sys.exit(0 if all(checks.values()) else 1)
+          PY
+
+      - name: Remove this run's containers, image and generated files
+        if: always()
+        run: |
+          docker ps -aq --filter "name=^${CTR_PREFIX}-" | xargs -r docker rm -f || true
+          docker image rm -f "$IMAGE" || true
+          sudo rm -rf -- "$RUNNER_TEMP/vrp-smoke" "$RUNNER_TEMP/vrp-image.json"
