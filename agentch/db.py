@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 # Version 9 -> 10 (per-segment transcript erasure, FR-07): these tables are rebuilt with
 # INTEGER PRIMARY KEY AUTOINCREMENT, so an id of a deleted row (by recording- or segment-wide
@@ -1113,6 +1113,166 @@ BEGIN DELETE FROM chunk_block_commitments
 
 SCHEMA += CHUNK_BLOCK_COMMITMENT_SCHEMA
 
+# Schema 20: opt-in incremental transcript feed for one personal assistant (see agentch.transcript_feed and
+# docs/transcript-feed.md). Default off: nothing serves these tables unless AGENTCH_TRANSCRIPT_FEED_ENABLED is set
+# and the separate `agentch serve-feed` process runs.
+#
+# transcript_feed_events is the durable completion cursor: one row per recording, appended by the trigger below in
+# the same transaction that sets recordings.status to 'transcribed' (the worker writes the segments, speaker labels,
+# tasks and that status together), so a rolled-back finalization leaves no event and a committed one always has one.
+# SQLite serializes writers (BEGIN IMMEDIATE), so commit order equals seq order and a reader never sees a lower seq
+# appear behind a higher one. Rows hold ids and the completion time only, never text: readers hydrate the current
+# text from segments at read time, so an erased or corrected transcript is never served from a copy. Rows are
+# immutable and never deleted; recording_id has no foreign key, so a missing recording is reported, not hidden.
+#
+# transcript_feed_credentials holds the feed's own bearer credentials (SHA-256 digests only), separate from
+# api_tokens, so no ingest/read/admin token can read the feed and no feed credential can call any other route. At
+# most one credential is active (one personal assistant). The insert guard pins baseline_seq to the feed head at
+# creation, so a new credential never receives transcripts completed before it existed (no backfill).
+#
+# transcript_feed_meta holds one random feed id, created once per archive. Cursors carry it, so a cursor from
+# another archive is refused instead of being misread.
+#
+# Each event also gets a random event_id in the same trigger. Cursors carry the event_id of the seq they name and a
+# read refuses a cursor whose seq now holds another event (or none): restoring an older backup and completing other
+# recordings can refill the same seq numbers, and the seq alone would then silently skip those events. The event_id
+# is also the stable source id the reader keys its summaries on.
+#
+# transcript_feed_source_versions holds one random version id per recording that has an event. The triggers below
+# replace it with a fresh random value in the same transaction as every change to what the feed delivers for that
+# recording: segments inserted, deleted (segment or recording-wide erasure) or reassigned to another speaker slot,
+# corrections and clears, speaker slots and their names, the owner marker, confirmed-person links and those people's
+# names, chunk-local speakers, the stored clock (admin clock corrections), the recording status, its transcription
+# facts and a recording-wide erasure. A reader compares the version it stored with its summary against the current
+# one (agentch.transcript_feed.read_validity). The value is random, not a counter and not derived from content, so
+# it reveals nothing about the text and a restored older copy can never hand out a version the reader saw for
+# different content. Changing it more often than needed is safe (the reader only re-reads); missing a change is not.
+TRANSCRIPT_FEED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS transcript_feed_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    feed_id TEXT NOT NULL UNIQUE CHECK (length(feed_id) = 36 AND feed_id GLOB 'tff_*')
+);
+INSERT OR IGNORE INTO transcript_feed_meta (singleton, feed_id) VALUES (1, 'tff_' || lower(hex(randomblob(16))));
+CREATE TRIGGER IF NOT EXISTS transcript_feed_meta_no_update BEFORE UPDATE ON transcript_feed_meta
+BEGIN SELECT RAISE(ABORT, 'transcript_feed_meta is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_meta_no_delete BEFORE DELETE ON transcript_feed_meta
+BEGIN SELECT RAISE(ABORT, 'transcript_feed_meta is immutable'); END;
+CREATE TABLE IF NOT EXISTS transcript_feed_events (
+    -- AUTOINCREMENT: a committed seq is never handed out again in this archive.
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id TEXT NOT NULL UNIQUE,
+    -- recordings.transcribed_at_ms of the completing update (server clock); NULL when that update set none.
+    completed_at_ms INTEGER,
+    -- Random identity of this event ('tfe_' + 32 hex), assigned by the trigger below; never derived from content.
+    event_id TEXT NOT NULL UNIQUE CHECK (length(event_id) = 36 AND event_id GLOB 'tfe_*')
+);
+CREATE TRIGGER IF NOT EXISTS transcript_feed_events_no_update BEFORE UPDATE ON transcript_feed_events
+BEGIN SELECT RAISE(ABORT, 'transcript_feed_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_events_no_delete BEFORE DELETE ON transcript_feed_events
+BEGIN SELECT RAISE(ABORT, 'transcript_feed_events is append-only'); END;
+CREATE TABLE IF NOT EXISTS transcript_feed_source_versions (
+    recording_id TEXT PRIMARY KEY,
+    -- Random ('tfv_' + 32 hex); replaced, never derived from content, by the transcript_feed_version_* triggers.
+    version_id TEXT NOT NULL CHECK (length(version_id) = 36 AND version_id GLOB 'tfv_*')
+);
+CREATE TRIGGER IF NOT EXISTS transcript_feed_source_versions_needs_event
+BEFORE INSERT ON transcript_feed_source_versions
+WHEN NOT EXISTS (SELECT 1 FROM transcript_feed_events WHERE recording_id = NEW.recording_id)
+BEGIN SELECT RAISE(ABORT, 'a source version belongs to a recording with a feed event'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_source_versions_replace_only
+BEFORE UPDATE ON transcript_feed_source_versions
+WHEN NEW.recording_id IS NOT OLD.recording_id OR NEW.version_id IS OLD.version_id
+BEGIN SELECT RAISE(ABORT, 'a source version only changes to a new value'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_source_versions_no_delete
+BEFORE DELETE ON transcript_feed_source_versions
+BEGIN SELECT RAISE(ABORT, 'source versions are never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_events_on_transcribed AFTER UPDATE OF status ON recordings
+WHEN NEW.status = 'transcribed' AND OLD.status IS NOT 'transcribed'
+BEGIN INSERT OR IGNORE INTO transcript_feed_events (recording_id, completed_at_ms, event_id)
+      VALUES (NEW.id, NEW.transcribed_at_ms, 'tfe_' || lower(hex(randomblob(16))));
+      INSERT OR IGNORE INTO transcript_feed_source_versions (recording_id, version_id)
+      VALUES (NEW.id, 'tfv_' || lower(hex(randomblob(16)))); END;
+""" + "".join(
+    f"CREATE TRIGGER IF NOT EXISTS transcript_feed_version_{name} {when}\n"
+    "BEGIN UPDATE transcript_feed_source_versions SET version_id = 'tfv_' || lower(hex(randomblob(16)))\n"
+    f"      WHERE recording_id {target}; END;\n"
+    for name, when, target in (
+        ("segment_insert", "AFTER INSERT ON segments", "= NEW.recording_id"),
+        ("segment_delete", "AFTER DELETE ON segments", "= OLD.recording_id"),
+        ("segment_speaker", "AFTER UPDATE OF speaker_label ON segments WHEN NEW.speaker_label IS NOT OLD.speaker_label",
+         "= NEW.recording_id"),
+        ("revision_insert", "AFTER INSERT ON segment_revisions", "= NEW.recording_id"),
+        ("revision_delete", "AFTER DELETE ON segment_revisions", "= OLD.recording_id"),
+        ("segment_erasure", "AFTER INSERT ON segment_erasures", "= NEW.recording_id"),
+        ("transcript_erasure", "AFTER INSERT ON transcript_erasures", "= NEW.recording_id"),
+        ("speaker_insert", "AFTER INSERT ON recording_speakers", "= NEW.recording_id"),
+        ("speaker_delete", "AFTER DELETE ON recording_speakers", "= OLD.recording_id"),
+        ("speaker_update",
+         "AFTER UPDATE ON recording_speakers WHEN NEW.display_name IS NOT OLD.display_name "
+         "OR NEW.is_self IS NOT OLD.is_self OR NEW.speaker_id IS NOT OLD.speaker_id OR NEW.label IS NOT OLD.label "
+         "OR NEW.recording_id IS NOT OLD.recording_id",
+         "IN (NEW.recording_id, OLD.recording_id)"),
+        ("person_link_insert", "AFTER INSERT ON recording_speaker_people", "= NEW.recording_id"),
+        ("person_link_delete", "AFTER DELETE ON recording_speaker_people", "= OLD.recording_id"),
+        ("person_name", "AFTER UPDATE OF display_name ON people WHEN NEW.display_name IS NOT OLD.display_name",
+         "IN (SELECT recording_id FROM recording_speaker_people WHERE person_id = NEW.person_id)"),
+        ("chunk_speaker_insert", "AFTER INSERT ON segment_chunk_speakers", "= NEW.recording_id"),
+        ("chunk_speaker_delete", "AFTER DELETE ON segment_chunk_speakers", "= OLD.recording_id"),
+        ("recording",
+         "AFTER UPDATE ON recordings WHEN NEW.status IS NOT OLD.status "
+         "OR NEW.transcribed_at_ms IS NOT OLD.transcribed_at_ms OR NEW.duration_ms IS NOT OLD.duration_ms "
+         "OR NEW.speech_ms IS NOT OLD.speech_ms OR NEW.diarization_status IS NOT OLD.diarization_status "
+         "OR NEW.transcription_provider IS NOT OLD.transcription_provider "
+         "OR NEW.transcription_model IS NOT OLD.transcription_model OR NEW.clock_revision IS NOT OLD.clock_revision "
+         "OR NEW.clock_start_at_ms IS NOT OLD.clock_start_at_ms OR NEW.clock_start_input IS NOT OLD.clock_start_input "
+         "OR NEW.clock_end_at_ms IS NOT OLD.clock_end_at_ms",
+         "= NEW.id"),
+    )
+) + """
+CREATE TABLE IF NOT EXISTS transcript_feed_credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- Stable opaque id ('tfk_' + 32 hex), random, never derived from the secret.
+    credential_id TEXT NOT NULL UNIQUE CHECK (length(credential_id) = 36 AND credential_id GLOB 'tfk_*'),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 64),
+    token_sha256 TEXT NOT NULL UNIQUE CHECK (length(token_sha256) = 64),
+    -- Feed head (MAX(seq), 0 when empty) when the first credential of a rotation chain was created; cursors below
+    -- it are refused. A rotated credential inherits its predecessor's value, so the reader's saved cursor stays
+    -- valid and nothing completed between activation and the rotation is skipped.
+    baseline_seq INTEGER NOT NULL CHECK (baseline_seq >= 0),
+    -- Constant column for the one-active-credential index below.
+    slot INTEGER NOT NULL DEFAULT 1 CHECK (slot = 1),
+    created_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER,
+    -- The credential this one replaced in one rotation transaction (agentch.transcript_feed.rotate_credential);
+    -- NULL for a fresh activation. UNIQUE: a credential is rotated at most once.
+    rotated_from_credential_id TEXT UNIQUE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS transcript_feed_credentials_one_active ON transcript_feed_credentials(slot)
+    WHERE revoked_at_ms IS NULL;
+-- A fresh credential starts at the current head (no backfill). A rotated one keeps the baseline of the credential it
+-- replaced, and only when that credential was revoked by the same rotation (same instant, never rotated before).
+CREATE TRIGGER IF NOT EXISTS transcript_feed_credentials_baseline BEFORE INSERT ON transcript_feed_credentials
+WHEN NEW.revoked_at_ms IS NOT NULL
+     OR (NEW.rotated_from_credential_id IS NULL
+         AND NEW.baseline_seq IS NOT (SELECT COALESCE(MAX(seq), 0) FROM transcript_feed_events))
+     OR (NEW.rotated_from_credential_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM transcript_feed_credentials AS p
+                         WHERE p.credential_id = NEW.rotated_from_credential_id AND p.baseline_seq = NEW.baseline_seq
+                               AND p.revoked_at_ms IS NOT NULL AND p.revoked_at_ms = NEW.created_at_ms))
+BEGIN SELECT RAISE(ABORT, 'a feed credential starts at the current feed head or inherits a rotated baseline'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_credentials_revoke_only BEFORE UPDATE ON transcript_feed_credentials
+WHEN OLD.revoked_at_ms IS NOT NULL OR NEW.revoked_at_ms IS NULL
+     OR NEW.id IS NOT OLD.id OR NEW.credential_id IS NOT OLD.credential_id OR NEW.name IS NOT OLD.name
+     OR NEW.token_sha256 IS NOT OLD.token_sha256 OR NEW.baseline_seq IS NOT OLD.baseline_seq
+     OR NEW.slot IS NOT OLD.slot OR NEW.created_at_ms IS NOT OLD.created_at_ms
+     OR NEW.rotated_from_credential_id IS NOT OLD.rotated_from_credential_id
+BEGIN SELECT RAISE(ABORT, 'a feed credential only changes by one revocation'); END;
+CREATE TRIGGER IF NOT EXISTS transcript_feed_credentials_no_delete BEFORE DELETE ON transcript_feed_credentials
+BEGIN SELECT RAISE(ABORT, 'feed credentials are revoked, never deleted'); END;
+"""
+
+SCHEMA += TRANSCRIPT_FEED_SCHEMA
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     # check_same_thread=False: FastAPI may open and close a request's connection on
@@ -1130,6 +1290,22 @@ def connect_existing(db_path: Path) -> sqlite3.Connection:
     return _configure(
         sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None, check_same_thread=False)
     )
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Opens an existing archive strictly read-only (SQLite mode=ro): no file is created and no write can succeed.
+
+    For read-only services such as the transcript feed (agentch.api.feed). Unlike connect(), it sets no
+    write-side pragma (no foreign_keys, no journal_mode): the writer processes own the schema and the WAL mode.
+    busy_timeout only lets a read wait for a writer's WAL recovery instead of failing at once. A read-only
+    connection can read a WAL archive while its -wal and -shm files exist or can be created next to it (SQLite
+    3.22+), which holds for the archive directory owned by the service user.
+    """
+    uri = f"{Path(db_path).absolute().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30.0, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 
 def _configure(conn: sqlite3.Connection) -> sqlite3.Connection:
@@ -1164,7 +1340,7 @@ def init_db(db_path: Path) -> None:
 
 
 def _migrate_existing(conn: sqlite3.Connection) -> None:
-    """Upgrades a version-1 to -18 database to 19 in place, one version step at a time, in one transaction.
+    """Upgrades a version-1 to -19 database to 20 in place, one version step at a time, in one transaction.
 
     Runs before SCHEMA so its CREATE IF NOT EXISTS is a no-op for existing tables.
     A table that does not exist yet is skipped; SCHEMA then creates it with the
@@ -1320,6 +1496,12 @@ def _migrate_steps(conn: sqlite3.Connection) -> None:
             # off) stays without commitments, so a later enrollment step must treat it as unattested.
             _execute_statements(conn, CHUNK_BLOCK_COMMITMENT_SCHEMA, "schema 19")
             version = 19
+        if version == 19:
+            # 19 -> 20 adds the transcript feed tables and triggers in this transaction. No existing row changes and
+            # nothing is backfilled: recordings transcribed before the upgrade get no feed event, so the opt-in feed
+            # only ever delivers completions after the upgrade (and after its credential was created).
+            _execute_statements(conn, TRANSCRIPT_FEED_SCHEMA, "schema 20")
+            version = 20
         if version != row["version"]:
             conn.execute("UPDATE schema_meta SET version = ?", (version,))
 

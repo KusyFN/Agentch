@@ -218,10 +218,46 @@ SCHEMA_19_TRIGGERS = (
 )
 
 
+SCHEMA_20_TRIGGERS = (
+    "transcript_feed_credentials_baseline", "transcript_feed_credentials_no_delete",
+    "transcript_feed_credentials_revoke_only", "transcript_feed_events_no_delete", "transcript_feed_events_no_update",
+    "transcript_feed_events_on_transcribed", "transcript_feed_meta_no_delete", "transcript_feed_meta_no_update",
+    "transcript_feed_source_versions_needs_event", "transcript_feed_source_versions_no_delete",
+    "transcript_feed_source_versions_replace_only", "transcript_feed_version_chunk_speaker_delete",
+    "transcript_feed_version_chunk_speaker_insert", "transcript_feed_version_person_link_delete",
+    "transcript_feed_version_person_link_insert", "transcript_feed_version_person_name",
+    "transcript_feed_version_recording", "transcript_feed_version_revision_delete",
+    "transcript_feed_version_revision_insert", "transcript_feed_version_segment_delete",
+    "transcript_feed_version_segment_erasure", "transcript_feed_version_segment_insert",
+    "transcript_feed_version_segment_speaker", "transcript_feed_version_speaker_delete",
+    "transcript_feed_version_speaker_insert", "transcript_feed_version_speaker_update",
+    "transcript_feed_version_transcript_erasure",
+)
+
+
+def drop_schema_20_objects(conn: sqlite3.Connection) -> None:
+    """Rewinds a current archive to before schema 20: no transcript feed tables or triggers (the completion and
+    source-version triggers sit on recordings, segments, revisions, erasures, speakers, people and person links).
+    Feed events and source versions hold ids, random values and times only and exist for every transcribed fixture
+    recording, so they are dropped with their tables; fails loudly if schema 20 changes or the fixture created a
+    feed credential."""
+    names = sorted(r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'transcript\\_feed\\_%' ESCAPE '\\'"
+    ))
+    assert tuple(names) == SCHEMA_20_TRIGGERS
+    for name in names:
+        conn.execute(f"DROP TRIGGER {name}")
+    assert conn.execute("SELECT COUNT(*) FROM transcript_feed_credentials").fetchone()[0] == 0
+    for table in ("transcript_feed_credentials", "transcript_feed_source_versions", "transcript_feed_events",
+                  "transcript_feed_meta"):
+        conn.execute(f"DROP TABLE {table}")  # drops their indexes too
+
+
 def drop_schema_19_objects(conn: sqlite3.Connection) -> None:
-    """Rewinds a current archive to before schema 19: no chunk block commitments or their triggers (several sit on
-    audio_files, recordings, transcript_erasures and segment_erasures). Fails loudly if schema 19 changes or the
-    fixture stored commitments (the capture is off by default)."""
+    """Rewinds a current archive to before schema 19 (and therefore 20): no chunk block commitments or their triggers
+    (several sit on audio_files, recordings, transcript_erasures and segment_erasures). Fails loudly if schema 19
+    changes or the fixture stored commitments (the capture is off by default)."""
+    drop_schema_20_objects(conn)
     names = sorted(r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'chunk\\_block\\_commitments\\_%' ESCAPE '\\'"
     ))

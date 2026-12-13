@@ -263,6 +263,52 @@ def list_segments(conn: sqlite3.Connection, recording_id: str, *, limit: int, of
     ).fetchall()
 
 
+def list_feed_segments(
+    conn: sqlite3.Connection,
+    recording_id: str,
+    *,
+    key: tuple[int, int] | None,
+    include_key: bool,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """One recording's live segments in (start_ms, id) order from the (start_ms, segment_id) ``key``.
+
+    For the transcript feed (agentch.transcript_feed). The rows are the same canonical segment rows as the read
+    API (_SEGMENT_SELECT: current text, revision, effective clock, chunk, slot, chunk-local speaker and confirmed
+    person), so the feed projects them with the same views. ``include_key`` also returns the segment at ``key``
+    itself (a text continuation resumes inside it); otherwise only later segments are returned. Erased segments
+    are absent from segments, so they are never returned.
+    """
+    params: list[object] = [recording_id]
+    key_clause = ""
+    if key is not None:
+        operator = ">=" if include_key else ">"
+        key_clause = f"AND (s.start_ms > ? OR (s.start_ms = ? AND s.id {operator} ?))"
+        params += [key[0], key[0], key[1]]
+    return conn.execute(
+        f"{_SEGMENT_SELECT} WHERE s.recording_id = ? {key_clause} ORDER BY s.start_ms ASC, s.id ASC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+
+
+def list_feed_speakers(conn: sqlite3.Connection, recording_id: str) -> list[sqlite3.Row]:
+    """A recording's speaker slots with the admin-confirmed person of exactly that slot (or NULL), by label.
+
+    Like _SEGMENT_SELECT, a link counts only when it binds the slot's current speaker_id. Person attributes,
+    revisions and link provenance are not selected.
+    """
+    return conn.execute(
+        """SELECT sp.label, sp.display_name, sp.speaker_id, sp.is_self,
+                  pp.person_id AS confirmed_person_id, pp.display_name AS confirmed_person_name
+           FROM recording_speakers AS sp
+           LEFT JOIN recording_speaker_people AS lp
+               ON lp.recording_id = sp.recording_id AND lp.label = sp.label AND lp.speaker_id = sp.speaker_id
+           LEFT JOIN people AS pp ON pp.person_id = lp.person_id
+           WHERE sp.recording_id = ? ORDER BY sp.label""",
+        (recording_id,),
+    ).fetchall()
+
+
 def get_segment(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> sqlite3.Row | None:
     return conn.execute(
         f"{_SEGMENT_SELECT} WHERE s.recording_id = ? AND s.id = ?", (recording_id, segment_id)

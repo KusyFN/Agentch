@@ -107,6 +107,7 @@ This starts a stdio MCP server with read-only tools for search, recording and tr
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions
 - [docs/api.md](docs/api.md): HTTP endpoints, scopes and the Auday candidate adapter
+- [Transcript feed](docs/transcript-feed.md): opt-in, loopback-only delivery of new transcripts and recording metadata
 - [docs/security.md](docs/security.md): threat model, secrets, data paths and untrusted transcripts
 - [docs/operations.md](docs/operations.md): configuration, tokens, retention and usage metering
 - [docs/validation-gaps.md](docs/validation-gaps.md): what has **not** been verified

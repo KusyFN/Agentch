@@ -107,6 +107,7 @@ AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
 
 - [アーキテクチャ](docs/architecture.md)：構成要素、データモデル、処理の流れ、設計判断
 - [API](docs/api.md)：HTTPエンドポイント、権限、Auday連携の候補となるエンドポイント
+- [新着文字起こしフィード](docs/transcript-feed.ja.md)：新しい文字起こしと録音情報を配信する、既定で無効のローカル専用API
 - [セキュリティ](docs/security.md)：脅威モデル、認証情報、データの経路、文字起こしの扱い
 - [運用](docs/operations.md)：設定、トークン、保存期間、利用量の記録
 - [未検証項目](docs/validation-gaps.md)：確認できていないこと
