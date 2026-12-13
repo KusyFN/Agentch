@@ -280,13 +280,27 @@ def _span_inside(start_ms: int) -> tuple[int, int]:
     return start_cs, start_cs + SPAN_CS
 
 
-def _ingest(session: AdminSession, settings: Settings, clock: Clock) -> dict[str, str]:
+def _synthetic_recordings(recordings: Mapping[str, bytes] | None) -> dict[str, bytes]:
+    """The upload bytes per key. Given bytes must be exactly the generated WAV of that key, so that a caller can hand
+    over bytes it has already checked (``voice_pilot_e2e_support.py``) without opening a door for any other audio."""
+    if recordings is None:
+        return {key: synthetic_wav(seed) for key, seed in RECORDING_SEEDS.items()}
+    recordings = dict(recordings)
+    if set(recordings) != set(RECORDING_SEEDS):
+        raise IntakeRefused("recordings_invalid", f"recordings must be given for exactly {sorted(RECORDING_SEEDS)}")
+    for key, seed in RECORDING_SEEDS.items():
+        if type(recordings[key]) is not bytes or recordings[key] != synthetic_wav(seed):
+            raise IntakeRefused("recordings_not_synthetic", f"{key}: only the generated synthetic WAV is accepted")
+    return recordings
+
+
+def _ingest(session: AdminSession, settings: Settings, clock: Clock, uploads: Mapping[str, bytes]) -> dict[str, str]:
     recorded_at = (clock() - timedelta(hours=1)).isoformat()
     recording_ids = {}
-    for key, seed in RECORDING_SEEDS.items():
+    for key in RECORDING_SEEDS:
         body = session.call("POST", "/v1/audio/transcriptions", "ingest", 202,
                             data={"model": "whisper-1", "recorded_at": recorded_at},
-                            files={"file": (f"synthetic-{key}.wav", synthetic_wav(seed), "audio/wav")})
+                            files={"file": (f"synthetic-{key}.wav", uploads[key], "audio/wav")})
         recording_ids[key] = body["agentch"]["recording_id"]
     check(len(set(recording_ids.values())) == len(RECORDING_SEEDS), "the three uploads must be distinct recordings")
     worker = _worker(settings, clock)
@@ -342,8 +356,13 @@ def _pilot_config(root: Path, embedding_model: tuple[str, str] | None) -> dict[s
 
 
 def prepare(raw_root: str, *, embedding_model: tuple[str, str] | None = None, clock: Clock = utc_now,
-            env: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """Creates the scratch root and prepares the synthetic archive, grants and pilot config. See the module doc."""
+            env: Mapping[str, str] | None = None, recordings: Mapping[str, bytes] | None = None) -> dict[str, Any]:
+    """Creates the scratch root and prepares the synthetic archive, grants and pilot config. See the module doc.
+
+    ``recordings`` (per key of RECORDING_SEEDS) are uploaded as given instead of generating them again; each must be
+    byte-equal to ``synthetic_wav`` of its key, otherwise IntakeRefused is raised before anything is created.
+    """
+    uploads = _synthetic_recordings(recordings)
     root = create_scratch_root(raw_root, os.environ if env is None else env)
     manifest_path = root / MANIFEST_NAME
     manifest: dict[str, Any] = {
@@ -358,7 +377,7 @@ def prepare(raw_root: str, *, embedding_model: tuple[str, str] | None = None, cl
     settings = intake_settings(root / ARCHIVE_DIR)
     init_db(settings.db_path)
     with _admin_session(settings, clock) as session:
-        recording_ids = _ingest(session, settings, clock)
+        recording_ids = _ingest(session, settings, clock, uploads)
         person_id, intents = _grant_references(session, settings, recording_ids)
     _, _, query_start_ms, _ = _slot_and_segment(settings, recording_ids["query"])
     query_start_cs, query_end_cs = _span_inside(query_start_ms)
