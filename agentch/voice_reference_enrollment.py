@@ -1,6 +1,7 @@
 """Bounded enrollment of one human-confirmed voice span into the encrypted reference store (Issue #66, library only).
 
-Nothing in the worker, API, MCP server, CLI or scheduler imports this module. It adds no setting, route, schema,
+Nothing in the worker, API, MCP server or scheduler imports this module; only the default-off operator pilot
+(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route, schema,
 default or dependency, and it needs the optional ``voice-references`` extra through the store. It never links,
 names or relabels a speaker.
 

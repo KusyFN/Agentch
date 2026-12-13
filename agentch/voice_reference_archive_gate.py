@@ -1,6 +1,7 @@
 """Archive intent check for retained voice references before a speaker candidate (Issue #66, library only).
 
-Nothing in the worker, API, MCP server, CLI or scheduler imports this module. It adds no setting, route, schema,
+Nothing in the worker, API, MCP server or scheduler imports this module; only the default-off operator pilot
+(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route, schema,
 default or dependency, it writes nothing, and it never opens a store, loads a key or picks a clock on its own.
 
 Why

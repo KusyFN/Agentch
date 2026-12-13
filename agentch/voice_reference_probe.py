@@ -1,6 +1,7 @@
 """Library-only probe: can the span of one active voice reference intent be embedded right now? (Issue #66)
 
-Nothing in the worker, API, MCP server, CLI or scheduler calls this module, and it adds no setting, migration,
+Nothing in the worker, API, MCP server or scheduler calls this module (the default-off operator pilot reaches it only
+through enrollment and agentch.voice_query_span, which reuses its chunk reader), and it adds no setting, migration,
 download or persistence. A caller (today: tests only) passes an open database connection, the settings, the exact
 ``intent_id`` of an intent granted under :mod:`agentch.voice_reference_intents`, an
 :class:`~agentch.voice_embedding.EmbeddingBackend` and a clock. The answer is a :class:`ProbeResult` that holds only
@@ -132,7 +133,8 @@ class _Refused(Exception):
 class _Binding:
     """Everything the probe read in one snapshot; compared whole before and after the extraction."""
 
-    intent: tuple[tuple[str, Any], ...] = field(repr=False)
+    # The rows that authorize this read: the intent row here, the query facts in agentch.voice_query_span.
+    authority: tuple[tuple[str, Any], ...] = field(repr=False)
     source: tuple[tuple[str, Any], ...] = field(repr=False)
     path_parts: tuple[str, ...] = field(repr=False)
     byte_size: int
@@ -204,7 +206,7 @@ def derive_reference_embedding(
         binding, embedding = _derive(conn, settings, intent_id, backend, clock)
     except _Refused as refused:
         return ProbeResult(succeeded=False, code=refused.code), None
-    intent = dict(binding.intent)
+    intent = dict(binding.authority)
     derived = DerivedReferenceEmbedding(person_id=intent["person_id"], recording_id=intent["recording_id"],
                                         audio_deadline_ms=intent["audio_expires_at_ms"], embedding=embedding)
     return ProbeResult(succeeded=True, code=SUCCEEDED), derived
@@ -221,12 +223,32 @@ def _derive(conn: sqlite3.Connection, settings: Settings, intent_id: str, backen
         raise _Refused("invalid_backend") from None
     if not isinstance(intent_id, str) or not re.fullmatch(intents.INTENT_ID_PATTERN, intent_id):
         raise _Refused("intent_not_found")
-    if any(not hasattr(os, flag) for flag in _REQUIRED_OPEN_FLAGS) or os.open not in os.supports_dir_fd:
-        raise _Refused("source_unavailable")  # this platform cannot open beneath a directory without links
+    _require_platform_support()
 
     with read_snapshot(conn):
         binding = _load_binding(conn, intent_id, now_ms=to_ms(clock()))
-    root = settings.audio_dir
+    embedding = _embed_bound_span(settings.audio_dir, binding, backend)
+
+    try:
+        with read_snapshot(conn):
+            after = _load_binding(conn, intent_id, now_ms=to_ms(clock()))
+    except _Refused:
+        raise _Refused("authorization_changed") from None
+    if after != binding:
+        raise _Refused("authorization_changed")
+    return binding, embedding
+
+
+def _require_platform_support() -> None:
+    if any(not hasattr(os, flag) for flag in _REQUIRED_OPEN_FLAGS) or os.open not in os.supports_dir_fd:
+        raise _Refused("source_unavailable")  # this platform cannot open beneath a directory without links
+
+
+def _embed_bound_span(root: os.PathLike[str] | str, binding: _Binding, backend: EmbeddingBackend) -> SpanEmbedding:
+    """Steps 5 to 7 up to the file identity check: opens, verifies, embeds and re-checks the bound chunk file.
+
+    Runs with no database transaction open. The caller re-reads its binding afterwards in a new snapshot.
+    """
     fd = _open_beneath(root, binding.path_parts)
     try:
         opened = _FileIdentity.of(os.fstat(fd))
@@ -248,15 +270,7 @@ def _derive(conn: sqlite3.Connection, settings: Settings, intent_id: str, backen
         _require_same_file(fd, root, binding.path_parts, opened)
     finally:
         os.close(fd)
-
-    try:
-        with read_snapshot(conn):
-            after = _load_binding(conn, intent_id, now_ms=to_ms(clock()))
-    except _Refused:
-        raise _Refused("authorization_changed") from None
-    if after != binding:
-        raise _Refused("authorization_changed")
-    return binding, embedding
+    return embedding
 
 
 # read_committed_span error code -> probe code. Any other code (an invalid span request, a file of another length
@@ -293,7 +307,23 @@ def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _
         raise _Refused("intent_not_found")
     if not intents.fresh_check(conn, row, now_ms=now_ms)["usable"]:
         raise _Refused("intent_not_usable")
-    recording_id = row["recording_id"]
+    return _load_chunk_source(
+        conn, authority=tuple(sorted(dict(row).items())), recording_id=row["recording_id"],
+        chunk_id=row["chunk_id"], chunk_audio_file_id=row["chunk_audio_file_id"],
+        audio_expires_at_ms=row["audio_expires_at_ms"], span_start_ms=row["start_cs"] * intents.MS_PER_CS,
+        span_end_ms=row["end_cs"] * intents.MS_PER_CS, now_ms=now_ms,
+    )
+
+
+def _load_chunk_source(
+    conn: sqlite3.Connection, *, authority: tuple[tuple[str, Any], ...], recording_id: str, chunk_id: int,
+    chunk_audio_file_id: int, audio_expires_at_ms: int, span_start_ms: int, span_end_ms: int, now_ms: int,
+) -> _Binding:
+    """Steps 2 to 4 for one already authorized span: the retained, canonical, attested chunk that holds it.
+
+    The caller has checked its own authority (an intent, or a query slot) in the same read snapshot and passes
+    those rows as ``authority`` so that the whole binding is compared before and after the extraction.
+    """
     source = conn.execute(
         """SELECT c.id AS chunk_id, c.recording_id AS chunk_recording_id, c.chunk_index, c.start_ms, c.end_ms,
                   c.audio_file_id, f.id AS file_id, f.recording_id AS file_recording_id, f.kind, f.relative_path,
@@ -301,22 +331,20 @@ def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _
            FROM chunks AS c JOIN audio_files AS f ON f.id = c.audio_file_id
                 LEFT JOIN jobs AS j ON j.recording_id = c.recording_id
            WHERE c.id = ?""",
-        (row["chunk_id"],),
+        (chunk_id,),
     ).fetchone()
     if (
         source is None
         or source["chunk_recording_id"] != recording_id
         or source["file_recording_id"] != recording_id
-        or source["file_id"] != row["chunk_audio_file_id"]
+        or source["file_id"] != chunk_audio_file_id
         or source["kind"] != "chunk"
         or source["deleted_at_ms"] is not None
-        or source["expires_at_ms"] != row["audio_expires_at_ms"]
+        or source["expires_at_ms"] != audio_expires_at_ms
         or source["lease_generation"] is None
     ):
         raise _Refused("source_not_canonical")
 
-    span_start_ms = row["start_cs"] * intents.MS_PER_CS
-    span_end_ms = row["end_cs"] * intents.MS_PER_CS
     if not source["start_ms"] <= span_start_ms < span_end_ms <= source["end_ms"]:
         raise _Refused("source_not_canonical")  # never clamped into the chunk
     relative_path = source["relative_path"]
@@ -328,7 +356,7 @@ def _load_binding(conn: sqlite3.Connection, intent_id: str, *, now_ms: int) -> _
         raise _Refused("source_size_mismatch")
     commitments = _load_attestation(conn, source, recording_id, chunk_samples, now_ms=now_ms)
     return _Binding(
-        intent=tuple(sorted(dict(row).items())),
+        authority=authority,
         source=tuple(sorted(dict(source).items())),
         path_parts=tuple(relative_path.split("/")),
         byte_size=source["byte_size"],

@@ -1,6 +1,7 @@
 """Opt-in human-review speaker-name candidate for one diarized slot (Issue #66, library only, not wired in).
 
-Nothing in the worker, API, MCP server, CLI, scheduler or diarizer imports this module. It adds no setting, route,
+Nothing in the worker, API, MCP server, scheduler or diarizer imports this module; only the default-off operator
+pilot (``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route,
 schema, default or dependency, it opens no database or file, and it writes nothing. :func:`propose_speaker_candidate`
 does nothing unless the caller passes ``enabled=True``.
 

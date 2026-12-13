@@ -12,8 +12,10 @@ human must still review that proposal.
 
 What this slice does **not** do:
 
-- Nothing in the worker, API, MCP server, CLI or scheduler calls it or the archive gate below. It adds no route, setting, schema change,
-  default or dependency. It needs the existing optional `voice-references` extra.
+- Nothing in the worker, API, MCP server or scheduler calls it or the archive gate below. It adds no route, setting,
+  schema change, default or dependency. It needs the existing optional `voice-references` extra. Since then, the
+  default-off [operator pilot](voice-reference-pilot.md) (`agentch voice-reference-pilot`) calls both from a local
+  CLI command.
 - It never links, names or relabels a speaker. A candidate is a proposal for an admin, as before.
 - It does not take the person from a transcript (for example a first-person sentence) or from a provider's slot
   label or chunk number. The intent names a confirmed person, a linked slot and an exact span that an admin chose.

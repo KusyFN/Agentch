@@ -37,15 +37,18 @@ from agentch.due_recheck import recheck_legacy_due_dates
 from agentch.retention import purge_expired_audio
 from agentch.segment_erasure import MAX_MANIFEST_BYTES, ManifestError, apply_manifest, export_manifest
 from agentch.storage import AudioStore
-from agentch.timeutil import iso_from_ms, to_ms, utc_now
+from agentch.timeutil import iso_from_ms, parse_aware_timestamp, to_ms, utc_now
 
 DEFAULT_API_URL = "http://127.0.0.1:8080"
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, voice_pilot_dependencies: object | None = None) -> int:
+    """``voice_pilot_dependencies`` (a ``agentch.voice_reference_pilot.PilotDependencies``) lets tests inject the
+    clock and the embedding backend of ``voice-reference-pilot``; every other command ignores it."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.voice_pilot_dependencies = voice_pilot_dependencies
     try:
         return args.handler(args)
     except ConfigError as exc:
@@ -190,7 +193,138 @@ def _build_parser() -> argparse.ArgumentParser:
 
     mcp = commands.add_parser("mcp", help="run the read-only MCP server on stdio")
     mcp.set_defaults(handler=_mcp)
+
+    _add_voice_reference_pilot(commands)
     return parser
+
+
+VOICE_PILOT_ID_PREFIXES = {"store": "vrs_", "consent": "vrc_", "reference": "vrr_", "stop": "vst_"}
+
+
+def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
+    pilot = commands.add_parser(
+        "voice-reference-pilot",
+        help="default-off local operator pilot for consented voice references (needs the voice-references extra)",
+        description=(
+            "Local, operator-run steps for retained voice references (Issue #66): init, authorize-retention, enroll, "
+            "candidate, revoke-consent, replay. Every step except new-id needs --config, a pilot config JSON owned "
+            "by you. init, authorize-retention, enroll and candidate also need \"enabled\": true in that config and "
+            "AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1. revoke-consent and replay are never blocked by those "
+            "switches. The key is read only from the config's key_file and is never printed. Nothing here links, "
+            "names or relabels a speaker, runs in the background, or uses the network. Prints one JSON object; "
+            "exit 0 if allowed, 1 if a policy refused (see 'code'), 2 for a refused config, path or input."
+        ),
+    )
+    actions = pilot.add_subparsers(required=True, metavar="action")
+    with_config = argparse.ArgumentParser(add_help=False)
+    with_config.add_argument("--config", type=Path, required=True, metavar="JSON", help="the pilot config file")
+
+    new_id = actions.add_parser("new-id", help="print a new random id (no config, touches nothing)")
+    new_id.add_argument("kind", choices=sorted(VOICE_PILOT_ID_PREFIXES))
+    new_id.set_defaults(handler=_voice_pilot_new_id)
+
+    init = actions.add_parser("init", parents=[with_config],
+                              help="create the private store, witness and key directories, then the witness and store")
+    init.add_argument("--create-key", action="store_true",
+                      help="also write a new random key to key_file (mode 0600; refused if it exists)")
+    init.set_defaults(handler=_voice_pilot, pilot_action="init")
+
+    authorize = actions.add_parser(
+        "authorize-retention", parents=[with_config],
+        help="register one retention consent for a person after naming and confirming one exact intent",
+    )
+    authorize.add_argument("--consent-id", required=True, help="vrc_ id chosen with 'new-id consent'")
+    authorize.add_argument("--person-id", required=True, help="per_ id of the confirmed person who consented")
+    authorize.add_argument("--intent", required=True, help="vri_ id of the granted source intent")
+    authorize.add_argument("--confirm-intent", required=True, help="the same vri_ id again")
+    authorize.add_argument("--expires-at", required=True, help="consent end, ISO 8601 with UTC offset")
+    authorize.add_argument("--purpose", action="append", required=True,
+                           choices=["retain_reference", "suggest_for_human_review"],
+                           help="a consented purpose; repeat for both (retain_reference is required)")
+    authorize.add_argument("--subject-consented", action="store_true",
+                           help="you confirm the subject explicitly agreed to these purposes until --expires-at")
+    authorize.set_defaults(handler=_voice_pilot, pilot_action="authorize-retention")
+
+    enroll = actions.add_parser("enroll", parents=[with_config],
+                                help="derive and seal one reference from a named, confirmed intent")
+    enroll.add_argument("--intent", required=True)
+    enroll.add_argument("--confirm-intent", required=True)
+    enroll.add_argument("--consent-id", required=True)
+    enroll.add_argument("--reference-id", required=True, help="vrr_ id; reuse the same id to retry safely")
+    enroll.set_defaults(handler=_voice_pilot, pilot_action="enroll")
+
+    candidate = actions.add_parser("candidate", parents=[with_config],
+                                   help="read-only: propose a person for one bounded query span, for human review")
+    candidate.add_argument("--recording-id", required=True)
+    candidate.add_argument("--label", required=True, help="slot letter of the span, e.g. A")
+    candidate.add_argument("--start-cs", type=int, required=True, help="span start, centiseconds")
+    candidate.add_argument("--end-cs", type=int, required=True, help="span end, centiseconds (3-15 s after start)")
+    candidate.set_defaults(handler=_voice_pilot, pilot_action="candidate")
+
+    revoke = actions.add_parser("revoke-consent", parents=[with_config],
+                                help="publish a consent stop to the witness and apply it to the store")
+    revoke.add_argument("--consent-id", required=True)
+    revoke.add_argument("--confirm-consent", required=True, help="the same vrc_ id again")
+    revoke.add_argument("--stop-id", required=True, help="vst_ id; reuse the same id to retry safely")
+    revoke.set_defaults(handler=_voice_pilot, pilot_action="revoke-consent")
+
+    replay = actions.add_parser("replay", parents=[with_config],
+                                help="apply every published stop the store lacks (after a restart or restore)")
+    replay.set_defaults(handler=_voice_pilot, pilot_action="replay")
+
+
+def _voice_pilot_new_id(args: argparse.Namespace) -> int:
+    print(json.dumps({"id": VOICE_PILOT_ID_PREFIXES[args.kind] + os.urandom(16).hex()}))
+    return 0
+
+
+def _voice_pilot(args: argparse.Namespace) -> int:
+    try:
+        from agentch import voice_reference_pilot as pilot
+    except ModuleNotFoundError as exc:
+        if not (exc.name or "").startswith("cryptography"):
+            raise
+        print("voice-reference-pilot: the optional 'voice-references' extra is not installed", file=sys.stderr)
+        return 2
+    from agentch.voice_query_span import QuerySpan, QuerySpanInputError
+    from agentch.voice_reference_eligibility import ReuseEligibilityInputError
+    from agentch.voice_reference_revocation_witness import WitnessError
+    from agentch.voice_reference_store import ReferenceStoreError
+
+    deps = args.voice_pilot_dependencies or pilot.PilotDependencies()
+    settings = Settings.from_env()
+    try:
+        config = pilot.load_pilot_config(args.config, settings)
+        action = args.pilot_action
+        if action == "init":
+            result = pilot.initialize(config, settings, deps, create_key=args.create_key)
+        elif action == "authorize-retention":
+            expires_at = parse_aware_timestamp(args.expires_at)
+            if expires_at is None:
+                raise pilot.PilotRefused("input_invalid", "--expires-at must be ISO 8601 with a UTC offset")
+            result = pilot.authorize_retention(
+                config, settings, deps, consent_id=args.consent_id, person_id=args.person_id, intent_id=args.intent,
+                confirm_intent_id=args.confirm_intent, expires_at_ms=to_ms(expires_at),
+                purposes=frozenset(args.purpose), subject_consented=args.subject_consented,
+            )
+        elif action == "enroll":
+            result = pilot.enroll(config, settings, deps, intent_id=args.intent, confirm_intent_id=args.confirm_intent,
+                                  consent_id=args.consent_id, reference_id=args.reference_id)
+        elif action == "candidate":
+            query = QuerySpan(args.recording_id, args.label, args.start_cs, args.end_cs)
+            result = pilot.candidate(config, settings, deps, query=query)
+        elif action == "revoke-consent":
+            result = pilot.revoke_consent(config, deps, consent_id=args.consent_id,
+                                          confirm_consent_id=args.confirm_consent, stop_id=args.stop_id)
+        else:
+            result = pilot.replay(config, deps)
+    except (pilot.PilotRefused, QuerySpanInputError, ReuseEligibilityInputError, WitnessError,
+            ReferenceStoreError) as exc:
+        # Fixed messages by contract: no key, path, vector or name.
+        print(f"voice-reference-pilot: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["ok"] else 1
 
 
 def _serve(args: argparse.Namespace) -> int:

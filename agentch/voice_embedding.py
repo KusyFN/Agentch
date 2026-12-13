@@ -1,6 +1,7 @@
 """Bounded, CPU-local speaker embedding of one explicitly selected short span (Issue #66, not wired in).
 
-Nothing in the worker, API, MCP server, database, CLI, scheduler or diarizer calls this module. It adds
+Nothing in the worker, API, MCP server, database, scheduler or diarizer calls this module; only the default-off
+operator pilot (``agentch voice-reference-pilot``) builds its sherpa-onnx backend from a local model. It adds
 no setting, default, download, persistence or enrollment. A caller (today: tests, and the library-only
 :mod:`agentch.voice_reference_probe` through :func:`embed_wav_span`) passes
 
