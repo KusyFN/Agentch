@@ -129,16 +129,39 @@ this target and then, with network `none`, uid 10001, a read-only root, no capab
 5. runs `init --create-key`, a second `init` (refused, key mounted read-only) and `replay`, each with separate archive,
    store, witness, key, model and config mounts;
 6. checks the key's size and mode, that the store and the witness are in their own directories, that the archive file
-   is byte-for-byte unchanged, and that no log contains the key.
+   is byte-for-byte unchanged, and that no log contains the key;
+7. builds a CI-only test layer from this image ([`ci/voice-chunk-hint-e2e/Dockerfile`](../ci/voice-chunk-hint-e2e/Dockerfile):
+   pytest plus a copy of `tests/`, in a temporary build context) and runs
+   [`tests/test_voice_chunk_hint_pilot.py`](../tests/test_voice_chunk_hint_pilot.py) in it with no bind mount at all;
+   the only writable place is a 512 MiB `/tmp` tmpfs, and memory is limited to 1 GiB.
 
 The containers of steps 4 and 5 are inspected for network `none`, no port binding, uid 10001, a read-only root, dropped capabilities,
-`no-new-privileges`, exactly the six mounts above and no added environment beyond the switch. The default `runtime`
-stage and the Compose files are checked statically, not built.
+`no-new-privileges`, exactly the six mounts above and no added environment beyond the switch. The step 7 container is
+inspected for the same restrictions, no host bind or volume, with only `/tmp` and read-only `/data` tmpfs mounts, and every collected test must pass (a skip
+fails the step). The test layer is tagged locally, never pushed, and deleted with the pilot image at the end. The
+default `runtime` stage and the Compose files are checked statically, not built.
+
+Step 7 runs the existing synthetic acceptance tests of the chunk-hint query on Linux x86_64:
+
+- Each person has two source recordings, each with a granted intent and an enrolled reference.
+- The query uses a third recording that no reference came from. Its two chunks put the speakers in swapped order.
+- Queries under the wrong chunk or ordinal, and spans across a speaker turn, are refused.
+- Results stay review-only: they carry `requires_human_confirmation: true` and `calibrated: false`, and no archive
+  row changes.
+- Segment erasure and whole-transcript erasure are checked.
+- After consent revocation, the revoked person is no longer proposed.
+
+Its inputs are synthetic: two sine tones
+stand in for voices, the OpenAI adapter runs on `httpx.MockTransport` with a fake key and an `.invalid` host, and a
+test-only backend maps each tone to a fixed direction with a deterministic hash jitter instead of a model. It shows
+that the packaged code works offline on Linux. It does not measure voice recognition accuracy. For that, see the
+[recognition measurement checklist](voice-recognition-measurement-checklist.md).
 
 ## Limits
 
 - The smoke does not download or load an embedding model. The model mount holds generated placeholder bytes that
-  `init` never opens. `enroll` and the candidate steps, which load the model, are not exercised in a container.
+  `init` never opens. `enroll` and the candidate steps run in a container only in step 7, with the test-only stand-in
+  backend; no real model is exercised in a container.
 - No real recording, real archive or long-running deployment is used. The smoke covers x86_64 only; other
   architectures depend on the availability of sherpa-onnx and cryptography wheels.
 - `cryptography` has only a lower bound, so a rebuild may install a newer compatible release. The build prints the
