@@ -65,8 +65,9 @@ The witness is authoritative only while it is never rolled back. The operator mu
    anyone who can write the witness directory can recompute every digest. Every account that can write the
    directory must be trusted.
 3. **A trusted clock.** Stamp freshness and stop times come from the injected clock.
-4. **Provisioning consults the witness.** A store recreated from nothing has no consent rows. Consent provisioning
-   is not implemented. When it is, it must refuse a consent for which `stop_for_consent` returns a stop.
+4. **Provisioning consults the witness.** A store recreated from nothing has no consent rows.
+   `ReferenceStore.register_consent` therefore refuses a consent for which `stop_for_consent` returns a stop, asking
+   inside its write transaction ([Voice reference enrollment](voice-reference-enrollment.md)).
 
 If the witness and the store are restored together to an older pair, nothing here detects it. A boundary test
 shows this case.

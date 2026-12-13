@@ -25,6 +25,8 @@ result = probe_reference_extraction(conn, settings, "vri_...", backend, clock=ut
 
 `backend` には、[voice-span-embedding.md](voice-span-embedding.md) の `EmbeddingBackend` を渡します。通常は、バージョンを固定し、ハッシュを確認した sherpa-onnx のバックエンドです。`conn` はトランザクションの外で渡します。結果に含まれるのは `succeeded` と `code` だけで、ベクトル、サンプル、パス、ID、時刻は含みません。
 
+`derive_reference_embedding` は同じ手順を実行し、すべての手順に通った場合にだけ、確認済みのベクトルも返します。呼び出し元は[声の参照の登録](voice-reference-enrollment.ja.md)のライブラリだけで、同じ処理の中でベクトルを暗号化保存先に保存します。
+
 ## 手順
 
 | 手順 | 確認すること | 失敗時のコード |

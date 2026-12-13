@@ -35,7 +35,7 @@
 
 ## 実装していないこと
 
-- 同意の登録と、同意の取り消し以外の停止の適用。テストでは、同意の行を管理された準備データとして SQL で直接書き込みます。同意の取り消しは、`ReferenceStore.apply_consent_revocation` が 1 件ずつ適用します。公開と再適用は[ローカルの停止記録ウィットネス](voice-reference-revocation-witness.ja.md)が担います。
+- 同意の取り消し以外の停止の適用。明示的な同意は、ウィットネスに確認したうえで `ReferenceStore.register_consent` が記録するようになりました（[声の参照の登録](voice-reference-enrollment.ja.md)）。既存のテストでは、引き続き同意の行を管理された準備データとして SQL で直接書き込みます。同意の取り消しは、`ReferenceStore.apply_consent_revocation` が 1 件ずつ適用します。公開と再適用は[ローカルの停止記録ウィットネス](voice-reference-revocation-witness.ja.md)が担います。
 - 消去、期限切れデータの掃除、鍵の管理、鍵の更新、ローカル以外の信頼できるチェックポイントの記録元。
 - 確実な削除。SQLite は古いページを残すことがあり、Python では返したデータをメモリから消去できません。
 
