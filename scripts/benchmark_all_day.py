@@ -1,4 +1,4 @@
-"""Offline 12–18h production-worker benchmark with generated tones only.
+"""Offline 1, 12 or 18 h production-worker benchmark with generated tones only.
 
 Run from the repository root: python -m scripts.benchmark_all_day --hours 18.
 Requires ffmpeg and the installed Agentch dependencies. Temporary data are
@@ -99,7 +99,7 @@ def run(hours: int, active_seconds: int) -> dict:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hours", choices=(12, 18), type=int, default=18)
+    parser.add_argument("--hours", choices=(1, 12, 18), type=int, default=18)
     parser.add_argument("--active-seconds", choices=(3, 90), type=int, default=90)
     args = parser.parse_args()
     print(json.dumps(run(args.hours, args.active_seconds), indent=2))

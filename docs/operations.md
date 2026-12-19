@@ -304,6 +304,13 @@ Sample macOS run (local FFmpeg and fake provider, not production numbers):
 The test covers a long stream and preserved offsets, not actual speech or API
 latency. It measures child peak RSS reported by the OS, not summed memory across processes.
 
+For a comparison of 1, 12 and 18 hours, see the [restart measurements](worker-restart-benchmark.md).
+They include an interruption during WAV writing, a committed response, an uncertain response,
+one-hour uploads and a quiet-tone check on the actual output WAVs. To prioritize faint sounds,
+set `AGENTCH_VAD_MODE=preserve` for new jobs after sizing the disk and provider budget.
+The same quiet fixture can generate twice as many requests. Revert to `energy` for future
+preprocessing if needed. Do not requeue an uncertain request to change modes.
+
 ### Temporary files
 
 No tmpfs is mounted, on purpose:
