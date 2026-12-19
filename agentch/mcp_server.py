@@ -116,7 +116,8 @@ TOOLS = (
         description=(
             "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Use view=brief without "
             "q or offset to sample the whole day. Use the default timeline to page or pass topic terms for "
-            "related speech with adjacent context. Variant names, related actions and context are leads only. "
+            "related speech with adjacent context. A later_item quote names the planned item. A later_unspecified "
+            "quote names none. Neither confirms the same actor, item or store. Variants and context are leads only. "
             "Use the returned ISO day for paging. Omits unknown times and counts ambiguous midnight segments."
         ),
         input_schema={

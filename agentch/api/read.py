@@ -35,7 +35,7 @@ from agentch.db import read_snapshot
 from agentch.follow_up_evidence import evidence_key
 from agentch.task_extraction import still_matches_deadline
 from agentch.textutil import (
-    MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, distinct_terms, normalize_for_search, search_terms,
+    MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, normalize_for_search, search_terms,
 )
 from agentch.timeutil import Clock, iso_from_ms, local_day_bounds_ms, to_ms
 
@@ -93,7 +93,7 @@ def recall_day(
     except ValueError:
         raise api_error(422, "invalid_day", "Use 今日, 昨日 or a valid YYYY-MM-DD date.") from None
     start, end = local_day_bounds_ms(calendar_day, daily_recall.JST)
-    terms = distinct_terms(q) if q is not None else []
+    terms = daily_recall.recall_terms(q) if q is not None else []
     if q is not None and not terms:
         raise api_error(422, "empty_query", "q must contain visible text.")
     if len(terms) > MAX_SEARCH_TERMS:

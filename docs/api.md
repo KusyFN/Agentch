@@ -107,10 +107,19 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   It returns selected quotes in order of the containing chunk's start. An hour may lose
   details or be omitted entirely. Neither a missing quote nor an isolated plan proves an outcome.
 - With `q` (1–200 characters, up to eight distinct whitespace-separated terms), each term needs
-  a literal match or an expansion. `variant` allows kana folding and one kana edit for 4–24 kana.
+  a literal match or an expansion for a direct hit. A simple question like `ソラマートで牛乳買った？`
+  also splits into shop, item and purchase verb. Keep the date in `day`. See the returned `terms`.
+  `variant` allows kana folding and one kana edit for 4–24 kana.
   `related` expands a limited set of purchase expressions including negative reports.
   `context` adds at most one adjacent segment per side within five minutes in that recording.
   These leads do not confirm a store name, a specific purchase or semantic equivalence.
+- A matching Japanese plan with an explicit item can surface later statements without the
+  store name. `later_item` repeats the item's wording and can report success or failure.
+  `later_unspecified` is a short remark without an item. Never use it to assign a purchase
+  to a specific item, speaker or shop. These leads require the later window to start at
+  or after the plan window ends. They stay within the requested day and recording scope
+  and do not add neighboring excerpts. The patterns skip marked playback and quotations
+  but cannot recognize every question, change of topic or reported statement.
 - Page with `limit` (1–100, default 40) and `offset` (default 0). Follow `next_offset` to null.
   Pin the explicit date after midnight. Each response reads one snapshot. When combining pages,
   revalidate the first page after the walk and restart on change. No snapshot spans HTTP calls.

@@ -66,6 +66,28 @@ The saved path includes local MCP request handling. No network or model response
 This is a fixture for checking time coverage. It cannot predict which details matter to a user.
 The brief omits 12 segments and always needs a fresh text search for a specific question here.
 
+### Following a shopping plan across recordings
+
+Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_purchase_follow_up.py -k before_and_after`.
+For the baseline copy that test file alone to a disposable checkout of `6a9666e` and use
+`AGENTCH_RECALL_BENCHMARK=legacy`. A single MCP call searches for `ソラマード 牛乳 買いに行く`.
+The required excerpts are the plan, the sold-out report and a purchase at a different shop.
+The short unidentified “bought it” remark is a separate lead, never a required answer.
+The previous day and unknown dates stay excluded. Each column uses the same local TestClient,
+30 rounds after warm-up, macOS arm64 and Python 3.12.13.
+
+| Strategy | Reads | Searches | Missing / 3 | Unspecified leads | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prior live | 1 | 1 | 2 | 0 | 2.14 | 2.49 |
+| Prior saved | 1 | 0 | 2 | 0 | 1.96 | 2.45 |
+| New live | 1 | 1 | 0 | 1 | 2.31 | 2.89 |
+| New saved | 1 | 0 | 0 | 1 | 2.13 | 2.79 |
+
+Search counts here are HTTP searches. A live search for a possible shopping plan makes an
+additional database pass for mentions within that day to handle overlapping recordings.
+The saved case filters a complete in-memory brief after one remote version check.
+No network or model latency is included.
+
 ### Other search and task limits
 
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.
