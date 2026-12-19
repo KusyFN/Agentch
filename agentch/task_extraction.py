@@ -109,10 +109,18 @@ def _guards(normalized: str) -> _Guards:
     return _Guards(negative_or_done, bool(_CHANGE.search(normalized)), ambiguous)
 _SENTENCE_BREAK = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+|\n+")
 
-_ISO_DATE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
-_MONTH_DAY = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})日")
-_SLASH_DATE = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
-_RELATIVE_DAY = re.compile(r"明後日|あさって|明日|あした|今日|本日|\btomorrow\b|\btoday\b", re.IGNORECASE)
+# Match a complete stated year first. Even an invalid full date must not be retried
+# as a shorter month/day with a guessed year.
+_CALENDAR_EXPRESSION = re.compile(
+    r"(?P<explicit>(?<!\d)\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日"
+    r"|(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d)|(?<![\d/])\d{4}/\d{1,2}/\d{1,2}(?![\d/]))"
+    r"|(?P<month_day>(?<!\d)\d{1,2}月\d{1,2}日|(?<![\d/])\d{1,2}/\d{1,2}(?![\d/]))"
+    r"|(?P<relative>明後日|あさって|明日|あした|今日|本日|\btomorrow\b|\btoday\b)",
+    re.IGNORECASE,
+)
+_DUE_AFTER = re.compile(r"\s*(?:まで|(?:が|を|は)?(?:締め切り|締切|期限))")
+_DUE_BEFORE = re.compile(r"(?:締め切り|締切|期限)(?:は|が|を|:)?\s*$")
+_TOPIC_DATE = re.compile(r"\s*の(?:会議|打ち合わせ|打合せ|資料|議事録|録音|動画|見積書|請求書|注文|イベント)")
 _RELATIVE_DAY_OFFSETS = {"明後日": 2, "あさって": 2, "明日": 1, "あした": 1, "今日": 0, "本日": 0, "tomorrow": 1, "today": 0}
 _VAGUE_DUE = re.compile(
     r"[月火水木金土日]曜日?|来週|今週|週末|月末|来月|今月中|"
@@ -302,27 +310,53 @@ def _classify_sentence(
     )
 
 
+def _deadline_expression(text: str) -> re.Match[str] | None:
+    """Prefer a single explicit deadline over dates mentioned as context."""
+    candidates = []
+    marked = []
+    previous_end = 0
+    for match in _CALENDAR_EXPRESSION.finditer(text):
+        # Each prefix is scanned once even in a long transcript containing many dates.
+        preceded_by_deadline = _DUE_BEFORE.search(text, previous_end, match.start())
+        previous_end = match.end()
+        if _TOPIC_DATE.match(text, match.end()):
+            continue
+        candidates.append(match)
+        if _DUE_AFTER.match(text, match.end()) or preceded_by_deadline:
+            marked.append(match)
+    possible = marked or candidates
+    return possible[0] if len(possible) == 1 else None
+
+
+def still_matches_deadline(sentence: str, stored_expression: str | None) -> bool:
+    """A personal reminder cannot rely on a date the current extractor would not choose."""
+    match = _deadline_expression(unicodedata.normalize("NFKC", sentence))
+    return match is not None and match.group() == stored_expression
+
+
 def find_due(normalized_text: str, reference: ReferenceDate) -> DueInfo:
-    """Finds the first due expression.
+    """Find a single due expression, leaving competing dates unresolved.
 
     Dates that depend on the recording time are resolved only from a trusted chunk that
     lies within one local day; otherwise date and basis stay None and only text is kept.
     """
     reference_date = reference.date
 
-    if match := _ISO_DATE.search(normalized_text):
-        return DueInfo(match.group(0), _safe_date(*map(int, match.groups())), "explicit_date")
+    match = _deadline_expression(normalized_text)
+    if match and match.lastgroup == "explicit":
+        year, month, day = map(int, re.findall(r"\d+", match.group()))
+        return DueInfo(match.group(), _safe_date(year, month, day), "explicit_date")
 
-    if match := (_MONTH_DAY.search(normalized_text) or _SLASH_DATE.search(normalized_text)):
+    if match and match.lastgroup == "month_day":
         if reference_date is None:
             return DueInfo(match.group(0), None, None, reference.reference)
-        month, day = int(match.group(1)), int(match.group(2))
+        month, day = map(int, re.findall(r"\d+", match.group()))
         inferred = _infer_year(month, day, reference_date)
         return DueInfo(
             match.group(0), inferred, "month_day_year_inferred" if inferred else None, reference.reference
         )
 
-    if match := _RELATIVE_DAY.search(normalized_text):
+    if match and match.lastgroup == "relative":
         if reference_date is None:
             return DueInfo(match.group(0), None, None, reference.reference)
         offset = _RELATIVE_DAY_OFFSETS[match.group(0).lower()]

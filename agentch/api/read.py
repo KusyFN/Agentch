@@ -32,6 +32,7 @@ from agentch.api.views import (
 from agentch.config import Settings
 from agentch.db import read_snapshot
 from agentch.follow_up_evidence import evidence_key
+from agentch.task_extraction import still_matches_deadline
 from agentch.textutil import (
     MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, distinct_terms, normalize_for_search, search_terms,
 )
@@ -451,6 +452,8 @@ def list_my_tasks(
     for row in rows[:limit]:
         item = open_task_view(row)
         item["source"]["recorded_at"] = iso_from_ms(trusted_start_ms(row))
+        if item["due"]["date"] and not still_matches_deadline(row["text"], row["due_text"]):
+            item["due"].update(date=None, date_status="withheld", withheld_reason="expression_changed")
         # Neither the date hidden by the trust gate nor a pre-feed source may form a reminder.
         item["reminder"] = None
         if row["review_state"] == "accepted":

@@ -44,7 +44,7 @@ CLOCK_COLUMNS = f"""{EFFECTIVE_START_SQL} AS occurred_at_ms, {EFFECTIVE_TRUSTED_
        r.recorded_at_basis AS ingest_recorded_at_basis"""
 
 # A task's due date depends on the recording clock when it was resolved (or left unresolved)
-# from the recording date. Explicit ISO dates, vague phrases and no due date do not.
+# from the recording date. Explicit dates, vague phrases and no due date do not.
 CLOCK_DEPENDENT_BASES = ("relative_to_recording_time", "month_day_year_inferred")
 # NULL-safe: a task without a due basis (NULL) must evaluate to 0, not NULL, or NOT(...) would
 # also be NULL and silently drop the task from follow-ups.
