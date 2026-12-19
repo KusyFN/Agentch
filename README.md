@@ -117,6 +117,8 @@ Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. On
 
 The optional [private reader](docs/transcript-feed.md) saves full transcripts and its position together. It rechecks edits and deletions even when there are no new completions. Raw Watch marks are unavailable. Scheduling and notifications belong to the connector. Protect the local plaintext copies.
 
+Run [`agentch sync-once`](docs/operations.md#one-shot-sync-check) on the loopback host to check for new completions, upload shortfalls, work in progress, processing failures and sync failures. Supply an expected count only when known. Use [`intake_status`](docs/api.md#intake-status) in MCP to check receipts and processing separately.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions
