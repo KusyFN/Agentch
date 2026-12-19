@@ -113,6 +113,10 @@ The MCP server keeps up to seven overview pages in memory and validates the save
 
 Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation. A playback cue can exclude a whole segment. Unmarked video speech can still be mistaken for a personal promise. The read itself never sends a notification.
 
+### Hourly reads
+
+The optional [private reader](docs/transcript-feed.md) saves full transcripts and its position together. It rechecks edits and deletions even when there are no new completions. Raw Watch marks are unavailable. Scheduling and notifications belong to the connector. Protect the local plaintext copies.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions

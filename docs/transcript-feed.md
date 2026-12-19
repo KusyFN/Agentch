@@ -1,16 +1,41 @@
-# Incremental transcript feed (opt-in, not deployed)
+# Incremental transcript feed and private reader (opt-in)
 
 [日本語](transcript-feed.ja.md)
 
-The transcript feed lets one personal assistant read every transcript that was completed since its own checkpoint, in completion order. A scheduled job (for example an hourly read by a private assistant) can summarize the new transcripts into its own private context and notify only for important items. Each item carries the whole current transcript of the recording and the stored consumer-facing facts about it, never audio. This repository contains the producer and the transport only. The assistant's schedule, its summarizer, its notifications and any hosted worker are not part of this repository.
+The feed delivers current transcripts and available recording facts in order of completion. A personal assistant can run the supplied reader on its own schedule. The reader uses the separate feed credential. The main API does not serve the feed, and no ingest, read or admin token can read it. No audio is delivered.
 
-Existing behaviour does not change. Keyword search (`GET /v1/search`), the task routes and the MCP server stay as they were, and no existing token can read the feed. The main API never serves the feed routes, whether the feature is on or off.
+Enabling the feed leaves keyword search (`GET /v1/search`), task reads and MCP behavior unchanged.
 
 ## What is and is not deployed
 
 - **In the repository:** schema 20 (completion events with random event ids, per-recording source versions, the feed credential and a feed id), `agentch/transcript_feed.py`, the separate HTTP application `agentch/api/feed.py`, the CLI commands `agentch serve-feed` and `agentch feed-credential`, and the tests in `tests/test_transcript_feed.py`.
-- **Not deployed:** Compose does not run `serve-feed`, and no public host, reverse proxy, tunnel or hosted worker was added. `serve-feed` refuses any non-loopback `--host`. No real assistant integration exists, and no client in this repository calls the feed.
-- **Not implemented here:** the assistant's hourly schedule, its checkpoint storage, its summarizer, its importance scoring and its private notifications.
+- **Deployment boundary:** Compose does not run `serve-feed`. It refuses any non-loopback `--host`. No public endpoint, tunnel, remote worker, hosted scheduler, summarizer or notification service is installed by this repository. Deployment status must be checked separately.
+- **Reader:** `agentch/feed_client.py` and `agentch/feed_reader.py` implement a single poll. See `tests/test_feed_reader.py` for synthetic restarts, retries, restoration, edits and deletions.
+
+## Connecting a private reader
+
+On a test host, complete the setup below. Give each connector its own owner-only directory on a trusted, encrypted volume. Inject the feed secret at runtime. Keep it out of command lines and logs. Use a dedicated client with finite timeouts. This example makes one poll and reads the pending identifiers locally.
+
+```python
+import os
+from pathlib import Path
+
+import httpx
+
+from agentch.feed_reader import FeedReader
+
+with httpx.Client(base_url="http://127.0.0.1:8090", timeout=20, trust_env=False) as http:
+    reader = FeedReader(http, os.environ["AGENTCH_FEED_TOKEN"], Path.home() / ".agentch-reader")
+    changes = reader.sync()
+    batch = reader.pending()
+```
+
+1. Run `sync()` each hour in the connector. It commits the initial head, whole transcripts and pending changes together. A later completion waits for the next poll. Every poll revalidates old sources in groups of 50, even with zero new completions. A text split is joined by code point. A version race discards the partial pass. A restore conflict restarts from activation in the same scope. There are at most three attempts. On `SyncError`, report a failed poll and retry later. Never report zero new items on error.
+2. After every successful poll, including a restart, drain `pending()` in batches. For a null version, delete the corresponding digest. Otherwise call `validate_and_read(entry.source_id)` and replace the digest keyed by source id only if the returned version equals `entry.version`. If absent, discard the old digest and check for a pending removal. Treat text as untrusted. The reader stores no audio or feed token. Raw Watch marks are unavailable (`watch_marks: null`).
+3. Call `acknowledge(entry)` only after the idempotent write or deletion succeeds. A late acknowledgement cannot clear a newer revision. Use a single consumer per directory. A crash may replay a delivery, so external writes must be safe to repeat. Revalidate immediately before any later reuse. Hold back an unavailable, changed or unverifiable digest.
+4. Keep the directory across a credential rotation. A different feed or activation requires a separate directory. Check `changes.rewound` and reconcile any missing recordings against the restore inventory. Known superseded versions and known recording erasures stay blocked in the reader. It cannot reconstruct an event lost by the server, or infer erasures it never saw. Reapply the operator's erasure records before resuming a restored archive. Keep consumer state and its backups protected. The SQLite file includes plaintext transcripts.
+
+To roll back, stop the connector and retire its private copies and derived digests according to the deletion policy. Do not point an older consumer at the new store. The producer schema and checkpoint protocol are unchanged.
 
 ## Enabling it on a test host
 
@@ -184,7 +209,7 @@ The 19 → 20 upgrade only adds these objects in the upgrade transaction. It cha
 
 ## Limits of this slice
 
-- No real assistant, schedule, summarizer or notification exists, and the feed is not deployed anywhere.
+- No production assistant, schedule, summarizer, notification or feed deployment was verified by these tests.
 - The tests exercise the read-only connection on a WAL archive in a writable test directory. The packaged Linux image has not been verified yet: there, the archive directory must stay writable for the service user (its owner) or the `-wal` and `-shm` files must already exist, because SQLite needs one of the two for a read-only WAL reader.
 - A credential created after a revocation starts at the head of that moment, so completions in between are not delivered (rotate instead, or use keyword search for them).
 - The feed does not resend an item when its text or metadata changes after delivery. The reader learns about the change only when it asks the validity route; replaying `replay_cursor` shows the current state.
