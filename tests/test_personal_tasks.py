@@ -54,6 +54,20 @@ def mine(harness: Harness, **params):
     "司会者：私が明日までに提出します。",
     "明日までに送りますと話していた。",
     "明日までに提出しますとのことです。",
+    "明日の午前中に田中が資料を送ります。",
+    "さっきの件はアキラが明日までに提出します。",
+    "鈴木さんによると明日までに資料を共有します。",
+    "明日までに提出しますって。",
+    "明日までに連絡しますと先方から返事が来た。",
+    "動画内で明日までに送ります。",
+    "さっきの配信の切り抜きです。私が明日までに送ります。",
+    "ここからは動画の音です。私が明日までに送ります。",
+    "明日までに送ります。と、田中さんが話していました。",
+    "田中さん：私が明日までに連絡します。",
+    "僕たちが明日までに対応します。",
+    "私たちで明日までに資料を送ります。",
+    "私が明日までに共有します。これは動画のセリフです。",
+    "動画の音声を聞いてみて。私が明日までに提出します。",
 ])
 def test_reported_or_questioned_promises_cannot_be_assigned_to_the_owner(harness: Harness, text: str) -> None:
     rid = record(harness, text)
@@ -93,6 +107,46 @@ def test_personal_tasks_split_review_state_keep_citations_and_exclude_other_spea
     assert not mine(harness)["needs_review"]
 
 
+@pytest.mark.parametrize(("first", "second", "speaker"), [
+    ("これから動画を再生します。", "私が明日までに提出します。", "B"),
+    ("テレビの音声です。", "明日までに連絡します。", "B"),
+    ("友人のメッセージを読みます。", "明日までに資料を送ります。", "B"),
+    ("先方の返事は「了解です。", "私が明日までに用意しておきます。", "B"),
+    ("私が明日までに資料を送ります。", "と田中さんが言っていました。", "A"),
+    ("明日までに提出します。", "とのことです。", "A"),
+    ("明日までに提出します。", "これが動画のセリフです。", "A"),
+])
+def test_adjacent_attribution_survives_reassignment_and_review(harness, first, second, speaker):
+    rid = record(harness, first, second)
+    mark(harness, rid, speaker)
+    task, = harness.get("/v1/tasks").json()["tasks"]
+    assert (task["commitment"], task["owner"]) == ("uncertain", None)
+    sid = task["source"]["segment_id"]
+    _admin(harness, "PUT", f"/v1/admin/recordings/{rid}/segments/{sid}/speaker", json={"label": speaker})
+    assert harness.get("/v1/tasks").json()["tasks"][0]["owner"] is None
+    accept(harness, task["task_id"])
+    assert not mine(harness)["confirmed"]
+
+
+@pytest.mark.parametrize("text", [
+    "田中さんに明日までに動画を送ります。",
+    "私が来週の会議の資料を明日までに提出します。",
+    "動画の編集は私が明日までにやります。",
+    "明日、自分が連絡します。",
+    "資料は当方が明日までに送ります。",
+    "動画の音量を明日までに確認します。",
+    "動画の音声を明日までに送ります。",
+    "明日までに動画の切り抜きを送ります。",
+    "明日までにちゃんと連絡します。",
+    "明日、鈴木さんと話してから連絡します。",
+])
+def test_a_recipient_or_video_as_object_does_not_override_a_personal_promise(harness, text):
+    rid = record(harness, "予定を確認しましょう。", text)
+    mark(harness, rid, "B")
+    task, = mine(harness)["needs_review"]
+    assert task["text"] == text
+
+
 def test_read_time_recheck_includes_preexisting_tasks_and_precedes_paging(harness: Harness) -> None:
     rid = record(harness, "テレビでは明日までに送ります。", seed=813)
     mark(harness, rid)
@@ -107,6 +161,19 @@ def test_read_time_recheck_includes_preexisting_tasks_and_precedes_paging(harnes
     page = mine(harness, limit=1)
     assert not page["confirmed"] and page["next_after_id"] is None
     assert page["needs_review"][0]["source"]["recording_id"] == other
+
+
+def test_historical_flag_cannot_override_hedging_or_other_attribution(harness):
+    rid = record(harness, "たぶん明日までに送ります。", "明日までに資料を提出します。")
+    mark(harness, rid, "A")
+    conn = connect(harness.settings.db_path)
+    try:
+        conn.execute("UPDATE task_candidates SET commitment='explicit', review_state='accepted'")
+    finally:
+        conn.close()
+    assert not mine(harness)["confirmed"]
+    mark(harness, rid, "B")
+    assert len(mine(harness)["confirmed"]) == 1
 
 
 def test_unknown_date_does_not_turn_into_receipt_and_holds_apply_at_each_read(harness: Harness) -> None:

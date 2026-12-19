@@ -276,10 +276,18 @@ citation. An undated recording has null clock fields even when a task has an exp
 
 Both lists require an explicit, open, active commitment, a current source, a matching owner and
 source speaker slot, and that slot's admin-set self marker. The current sentence rules also run
-on old candidates before pagination. A playback cue anywhere in a segment conservatively holds
-the whole segment. First-person words, a speaker candidate or a name alone cannot establish
-ownership. Cues are lexical: unmarked playback and quotes across segments can still fool them,
-and valid promises in the same segment as a video can be missed. No external action is taken.
+on old candidates before pagination. A playback or reading-aloud cue can hold the whole segment.
+Extraction, speaker reassignment and this read check the previous segment for an introduction or
+an open quote, and the following one for a reporting clause. Only the immediate neighbors in the
+same recording qualify, with at most 10 seconds between transcription chunks. The gap is a
+conservative local rule, not a measured speaker boundary. Reassignments and personal reads use
+the latest neighboring corrections without returning their text. They do not rewrite old task
+classifications. Use this route for owner-only reminders, not the general follow-up list.
+
+For example, a video introduction followed by a promise can withhold the promise even after
+review. A promise to send a video to someone can still qualify. First-person words, a speaker
+candidate or a name alone cannot establish ownership. Unmarked playback, long quotes or erased
+context can still cause errors, and genuine promises near a quote can be missed. No external action is taken.
 
 The two arrays share `limit` (1–100, default 50). Pass `next_after_id` back as `after_id` until
 null. Recheck an individual promise with `task_id` and no cursor. Each poll starts from the first

@@ -139,7 +139,9 @@ With that directory, `recall_day` also rejects quotes whose version IDs appear i
 
 ### What do I need to do?
 
-Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation. A playback cue can exclude a whole segment. Unmarked video speech can still be mistaken for a personal promise. The read itself never sends a notification.
+Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation.
+
+Playback or reported speech can exclude a whole segment. The check also uses the immediately preceding and following segments in the same recording when the gap between chunks is at most 10 seconds. This can hide a genuine promise or miss an unmarked quote. The read itself never sends a notification.
 
 ### Hourly reads
 
