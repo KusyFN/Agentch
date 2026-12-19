@@ -14,6 +14,7 @@ reference steps by hand. It connects the existing library gates. It does not add
 | `chunk-hint-candidate` | `agentch.voice_chunk_hint_span`, then `propose_chunk_hint_candidate` with the same source (see 6b) |
 | `review-recording` | Verify and screen short windows of a later recording using local models, then check their candidates together (see 6c). |
 | `revoke-consent` | `RevocationWitness.publish_consent_revocation`, then `replay_stops` |
+| `purge-references` | Checks deadlines and optional archive evidence, then publishes and replays individual ends only with `--apply`. |
 | `replay` | `replay_stops` |
 
 What it does **not** do:
@@ -24,7 +25,7 @@ What it does **not** do:
   confirms through the existing link operation.
 - It sends nothing over the network. Audio, vectors and the key stay on the host.
 - It does not change any production default. Without a pilot config that says `"enabled": true` and
-  `AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1`, every step except `revoke-consent`, `replay` and `new-id` refuses
+  `AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1`, every step except `revoke-consent`, `purge-references`, `replay` and `new-id` refuses
   before it touches a file.
 
 ## Before you start
@@ -226,24 +227,47 @@ the store: a restored older store refuses every access until replay re-applies t
 Revoking consent does not end the archive intent. To end it, revoke the intent through the admin API. The
 candidate step then refuses every set that still contains that reference.
 
+## 7b. Remove expired or ended references
+
+```sh
+agentch voice-reference-pilot purge-references --config pilot.json
+agentch voice-reference-pilot purge-references --config pilot.json --include-ended
+```
+
+Both previews show counts only. The earlier of the audio and retention consent deadlines applies, including
+the exact deadline. No key, model or audio is read. The first command works without the archive. The second
+also reads one archive snapshot for terminal intents (including corrections and reassignments) and whole
+transcript erasures. An explicit source end takes precedence over an expiry in the reason counts.
+
+Without an archive check, `missing_intents` is null. A missing intent alone could mean a restored archive.
+If a segment or person was erased, verify the exact intent id in your independent registration record before
+adding `--confirm-erased-intent vri_...` to the second command. This confirms only that missing intent.
+Other missing rows still count as unresolved and block a candidate for any set that includes them. Deadlines still apply.
+
+To commit, repeat the chosen command with `--apply`. It selects again at execution time and applies **all**
+matching stops. Use `selected`, `applied` and `reasons` to check the counts. This is a separate operation from
+the archive edit. Run it after edits and at expiry even if the pilot is disabled. No scheduler is installed.
+After interruption or restore, run `replay` before previewing again. The first committed individual end extends
+the [witness](voice-reference-revocation-witness.md#compatibility-and-recovery). Older readers refuse it.
+Disable the pilot to roll back and keep the latest witness. Manage backups and residual pages separately.
+
 ## Output and exit codes
 
-Each step prints one JSON object with ids and fixed codes only, never a key, vector, path or name.
+Successful steps print JSON with fixed codes, counts or review metadata. They never print a key, vector, path or name.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | Allowed (`ok: true`) |
 | 1 | A policy refused; see `code` |
-| 2 | Refused config, path, key file, input, or a disabled pilot. The refused step changed nothing, except the `revoke-consent` case under Known gaps. |
+| 2 | Refused config, path, key file, input, disabled pilot or storage failure. A stop may already be committed. See Known gaps. |
 
 ## Known gaps
 
 - `init` can leave newly created empty directories or a new key file behind if a later step fails. Delete them or
   run `init` again without `--create-key`.
-- If `revoke-consent` publishes the stop but cannot open the store, the stop stays published and every store access
-  is refused until `replay` succeeds.
-- Revoking an intent is not yet routed to the witness. The store keeps the reference until its consent is revoked;
-  the archive gate only blocks candidates in the meantime.
+- After a published stop, a failed write can leave the store behind. Run `replay` before using the store.
+- Archive edits block candidates immediately. Publish individual stops before restoring an older archive.
+  A restore that hides an edit before publication can evade this check.
 - The original `candidate` and `chunk-hint-candidate` commands rely on the operator to choose
   clean, single-speaker spans. Only `review-recording` checks the signal and local turns.
 - For `chunk-hint-candidate`, the span is chosen by the provider's unverified grouping and time stamps. A provider

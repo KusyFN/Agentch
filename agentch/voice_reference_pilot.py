@@ -12,6 +12,7 @@ gates into operator steps on one host; it does not re-implement any policy:
   usable now and belongs to the named person. ``subject_consented`` must be exactly True.
 * ``enroll``: :func:`agentch.voice_reference_enrollment.enroll_reference` for one named, confirmed intent.
 * ``revoke_consent``: publishes one ``consent_revoked`` stop to the witness, then replays it into the store.
+* ``purge_references``: previews or applies individual expirations and explicit source ends, without a key.
 * ``replay``: applies every witness stop the store lacks (after a restart or a restore of the store).
 * ``candidate``: read-only. Embeds one attested query span (``agentch.voice_query_span``) and runs
   :func:`agentch.voice_speaker_candidate.propose_speaker_candidate` with the archive-checked store source.
@@ -25,7 +26,7 @@ Every step needs a pilot config (JSON, schema :data:`CONFIG_FORMAT`) that the cu
 write. ``initialize``, ``authorize_retention``, ``enroll``, ``candidate`` and ``chunk_hint_candidate`` also need
 ``"enabled": true`` in that config AND ``AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED`` on; otherwise they refuse before
 touching any file.
-``revoke_consent`` and ``replay`` only need a valid config: stopping retention must never wait for a switch.
+``revoke_consent``, ``purge_references`` and ``replay`` work with both switches off.
 
 The config must name the archive data directory of the running settings (``archive_data_dir``), so a config can never
 be used against another archive. The store directory, the witness directory, the key file's directory and the
@@ -46,6 +47,7 @@ import os
 import re
 import sqlite3
 import stat
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -68,6 +70,8 @@ from agentch.voice_reference_eligibility import (
     CONSENT_ID_PATTERN,
     PURPOSE_RETAIN_REFERENCE,
     REFERENCE_ID_PATTERN,
+    EndedReason,
+    ReferenceBinding,
     ReuseConsent,
 )
 from agentch.voice_reference_enrollment import enroll_reference
@@ -88,6 +92,7 @@ from agentch.voice_reference_store import (
     REGISTRABLE_CONSENT_PURPOSES,
     STORE_ID_PATTERN,
     ReferenceStore,
+    RetentionInventory,
     initialize_reference_store,
     open_reference_store,
 )
@@ -362,7 +367,11 @@ def _open_archive(settings: Settings, *, readonly: bool = False) -> sqlite3.Conn
     if not stat.S_ISREG(info.st_mode):
         raise PilotRefused("archive_missing", "the archive database is not a regular file")
     conn = connect_readonly(settings.db_path) if readonly else connect_existing(settings.db_path)
-    row = conn.execute("SELECT version FROM schema_meta").fetchone()
+    try:
+        row = conn.execute("SELECT version FROM schema_meta").fetchone()
+    except BaseException:
+        conn.close()
+        raise
     if row is None or row[0] != SCHEMA_VERSION:
         conn.close()
         raise PilotRefused("archive_schema", "unexpected archive schema version")
@@ -513,6 +522,92 @@ def revoke_consent(
     with _open_store(config, deps, replay=False) as (witness, store):
         applied = _replay_all(witness, store)
     return {"ok": True, "code": "consent_revoked", "witness_sequence": record.sequence, "applied": applied}
+
+
+def purge_references(
+    config: PilotConfig, settings: Settings, deps: PilotDependencies, *, apply: bool, include_ended: bool,
+    confirm_erased_intent: str | None,
+) -> dict[str, Any]:
+    """Count or stop expired and optionally archive-ended references. Never read a key, audio or vector.
+
+    Selected ids are permanent and never reused. The default preview does not replay outstanding stops.
+    After an interrupted publication, replay first and recompute from the remaining live inventory.
+    """
+    if confirm_erased_intent is not None:
+        _check_pattern("intent", confirm_erased_intent, intents.INTENT_ID_PATTERN)
+        if not include_ended:
+            raise PilotRefused("input_invalid", "--confirm-erased-intent requires --include-ended")
+    with _open_store(config, deps, replay=False) as (witness, store):
+        inventory = store.retention_inventory()
+        ends = _expired_references(inventory)
+        missing = None
+        if include_ended:
+            with closing(_open_archive(settings, readonly=True)) as archive, read_snapshot(archive):
+                terminal, missing = _ended_sources(archive, inventory, confirm_erased_intent)
+            # An explicit source stop is stronger evidence than a routine deadline.
+            ends.update(terminal)
+        if apply is True and ends:
+            witness.publish_reference_ends(tuple(sorted(ends.items())), expected_head=inventory.checkpoint,
+                                           not_before_ms=inventory.observed_at_ms)
+            _replay_all(witness, store)
+    return {"ok": True, "code": "purge_applied" if apply is True else "purge_preview",
+            "selected": len(ends), "applied": len(ends) if apply is True else 0,
+            "missing_intents": missing, "reasons": dict(Counter(ends.values()))}
+
+
+def _expired_references(inventory: RetentionInventory) -> dict[str, EndedReason]:
+    ends: dict[str, EndedReason] = {}
+    for binding, consent_deadline in inventory.entries:
+        if min(binding.audio_deadline_ms, consent_deadline) <= inventory.observed_at_ms:
+            reason = "audio_expired" if binding.audio_deadline_ms <= consent_deadline else "consent_expired"
+            ends[binding.reference_id] = reason
+    return ends
+
+
+def _ended_sources(
+    archive: sqlite3.Connection, inventory: RetentionInventory, confirmed_erasure: str | None,
+) -> tuple[dict[str, EndedReason], int]:
+    """A missing row alone could also be an older archive. Count it separately unless erasure is known."""
+    ends: dict[str, EndedReason] = {}
+    confirmed = False
+    missing = 0
+    for binding, _ in inventory.entries:
+        row = intents.get(archive, binding.source_intent_id)
+        if row is None:
+            if binding.source_intent_id == confirmed_erasure:
+                confirmed = True
+            elif not archive.execute("SELECT 1 FROM transcript_erasures WHERE recording_id = ?",
+                                     (binding.source_recording_id,)).fetchone():
+                missing += 1
+                continue
+            ends[binding.reference_id] = "erased"
+        else:
+            reason = _intent_end_reason(row, binding)
+            if reason is not None:
+                ends[binding.reference_id] = reason
+    if confirmed_erasure is not None and not confirmed:
+        raise PilotRefused("input_invalid", "the confirmed id must identify a missing source intent")
+    return ends, missing
+
+
+def _intent_end_reason(row: sqlite3.Row, binding: ReferenceBinding) -> EndedReason | None:
+    if not {"person_id", "recording_id", "audio_expires_at_ms", "ended_reason"}.issubset(row.keys()):
+        raise PilotRefused("source_invalid", "incomplete source intent metadata")
+    if (row["person_id"] != binding.person_id or row["recording_id"] != binding.source_recording_id
+            or row["audio_expires_at_ms"] != binding.audio_deadline_ms):
+        raise PilotRefused("source_mismatch", "source intent differs from the retained reference")
+    reason = row["ended_reason"]
+    if reason is None:
+        return None
+    if reason not in intents.ENDED_REASONS:
+        raise PilotRefused("source_invalid", "unrecognized source end reason")
+    if reason == "audio_deleted":
+        return "erased"
+    if reason == "link_removed":
+        return "unlinked"
+    if reason == "segment_speaker_changed":
+        return "reassigned"
+    return "intent_ended"
 
 
 def replay(config: PilotConfig, deps: PilotDependencies) -> dict[str, Any]:

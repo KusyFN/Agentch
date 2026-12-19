@@ -212,6 +212,15 @@ class TrustedCheckpointSource(Protocol):
     def read_stamp(self, store_id: str) -> TrustedCheckpointStamp: ...
 
 
+@dataclass(frozen=True)
+class RetentionInventory:
+    """Live bindings and consent deadlines (UTC ms), read without opening or selecting any envelope."""
+
+    checkpoint: LedgerCheckpoint
+    observed_at_ms: int
+    entries: tuple[tuple[ReferenceBinding, int], ...] = field(repr=False)
+
+
 # A caller's check of a snapshot's whole allowed set before decryption. True only if every binding may be opened.
 BindingGate = Callable[[tuple[ReferenceBinding, ...]], bool]
 
@@ -623,6 +632,38 @@ class ReferenceStore:
         return ReferenceLookup(EligibilityDecision(allowed=True, code=ALLOWED), binding, ended, intent_used_by_other)
 
     # --- applying published stops --------------------------------------------------------------------------------
+
+    def retention_inventory(self) -> RetentionInventory:
+        """Read all live ids and deadlines under one snapshot, bracketed by current witness stamps.
+
+        Never infer expiry from invalid metadata. A caller publishing ends must compare the returned
+        checkpoint and time with the witness again, since the witness has its own write transaction.
+        """
+        self._conn.execute("BEGIN DEFERRED")
+        try:
+            first, _ = self._stamp_matching_applied()
+            _tombstoned_ids(self._tombstones())
+            entries = []
+            for binding in self._live_bindings():
+                _check_reference("binding", binding)
+                consent = self._consent(binding.consent_id)
+                if (consent is None or not _consent_is_well_formed(consent)
+                        or consent.subject_person_id != binding.person_id or consent.revoked_at_ms is not None
+                        or PURPOSE_RETAIN_REFERENCE not in consent.purposes):
+                    raise ReferenceStoreError("invalid retention consent metadata")
+                entries.append((binding, consent.expires_at_ms))
+            last, _ = self._stamp_matching_applied()
+            if last.observed_at_ms < first.observed_at_ms:
+                raise ReferenceStoreError("witness clock moved backwards during inventory")
+            return RetentionInventory(last.checkpoint, last.observed_at_ms, tuple(entries))
+        except _Denied as denied:
+            if denied.code == "store_behind_authority":
+                raise ReferenceStoreError("store behind witness; run 'replay' first") from None
+            raise ReferenceStoreError("cannot read current retention metadata") from None
+        except ReuseEligibilityInputError:
+            raise ReferenceStoreError("invalid retention metadata") from None
+        finally:
+            self._conn.execute("ROLLBACK")
 
     def applied_checkpoint(self) -> LedgerCheckpoint:
         """This file's applied checkpoint, read in its own transaction. Raises StopNotApplicable if malformed."""

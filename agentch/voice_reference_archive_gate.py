@@ -36,7 +36,7 @@ What it does not guarantee
 --------------------------
 The two checks narrow the race with archive writes but do not make the store and the main database atomic. An
 intent that ends after the last check is not seen by a caller that already holds the candidate. A refused reference
-keeps blocking every candidate until it is ended in the store; no such stop for intents exists yet.
+keeps blocking every candidate until the operator stops it in the store (see ``purge-references``).
 """
 
 from __future__ import annotations

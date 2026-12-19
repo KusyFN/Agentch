@@ -346,6 +346,16 @@ def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
     revoke.add_argument("--stop-id", required=True, help="vst_ id; reuse the same id to retry safely")
     revoke.set_defaults(handler=_voice_pilot, pilot_action="revoke-consent")
 
+    purge = actions.add_parser("purge-references", parents=[with_config], allow_abbrev=False,
+                               help="preview expired references by count; --apply permanently stops them")
+    purge.add_argument("--include-ended", action="store_true",
+                       help="also check terminal source intents and whole transcript erasures in the archive")
+    purge.add_argument("--confirm-erased-intent", metavar="vri_ID",
+                       help="with --include-ended, attest that this missing source intent was erased")
+    purge.add_argument("--apply", action="store_true",
+                       help="publish individual stops and remove affected encrypted references")
+    purge.set_defaults(handler=_voice_pilot, pilot_action="purge-references")
+
     replay = actions.add_parser("replay", parents=[with_config],
                                 help="apply every published stop the store lacks (after a restart or restore)")
     replay.set_defaults(handler=_voice_pilot, pilot_action="replay")
@@ -401,12 +411,20 @@ def _voice_pilot(args: argparse.Namespace) -> int:
         elif action == "revoke-consent":
             result = pilot.revoke_consent(config, deps, consent_id=args.consent_id,
                                           confirm_consent_id=args.confirm_consent, stop_id=args.stop_id)
+        elif action == "purge-references":
+            result = pilot.purge_references(config, settings, deps, apply=args.apply, include_ended=args.include_ended,
+                                            confirm_erased_intent=args.confirm_erased_intent)
         else:
             result = pilot.replay(config, deps)
     except (pilot.PilotRefused, QuerySpanInputError, ChunkHintInputError, ReuseEligibilityInputError, WitnessError,
             ReferenceStoreError) as exc:
         # Fixed messages by contract: no key, path, vector or name.
         print(f"voice-reference-pilot: {exc}", file=sys.stderr)
+        return 2
+    except (sqlite3.DatabaseError, OSError):
+        # A published stop survives a failed store write. Never echo a database error or a private file path.
+        print(f"voice-reference-pilot {args.pilot_action}: storage unavailable; verify storage and run 'replay' "
+              "before retrying", file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0 if result["ok"] else 1
