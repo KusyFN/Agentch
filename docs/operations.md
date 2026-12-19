@@ -132,9 +132,11 @@ no saved entry. No scheduler is installed.
   credential. Do not copy a cache across archives. On restore stop both clients,
   reconcile corrections and erasures on the server and refresh from the surviving
   independent reader before resuming. An old archive can hold old source versions.
-- To roll back, omit both options and remove the dedicated summaries subdirectory and
-  any copies under your local retention policy. Keep the feed reader checkpoint and
-  mock delivery receipts. No change to the Agentch archive is needed.
+- To stop reusing briefs, omit the summary options and remove only the private
+  `summaries.sqlite3` file and its copies under your local retention policy. The
+  same directory can contain [task history](#checking-task-history) still in use
+  by previews. Keep the feed checkpoint, task history and mock delivery receipts.
+  No change to the Agentch archive is needed.
 
 `tests/test_saved_briefs.py` exercises this contract with synthetic text. A separate
 local run started both HTTP servers and a fresh stdio MCP process for each request.
@@ -195,6 +197,34 @@ not change the transcript version. Metadata tools, raw API calls and RAM-only
 clients do not consult this local index. Check task status and operator correction
 and deletion records independently before serving any restored archive or rolling
 back the client.
+
+### Checking task history
+
+Upgrade the API first. Both `sync-once --refresh-summaries` and
+`sync-once --preview-reminders` poll [task progress](api.md#task-changes-after-a-restore)
+even when no new transcript arrived. Using both options reads this metadata once.
+The client stores opaque task keys, two counters and state IDs in the private
+`summaries/task-progress.sqlite3` file. A preview without summary refresh does
+not save any daily quotes. Standalone library previews keep an independent file
+beside their mock receipts. Keep the same directory on every retry.
+
+- Each validated page commits independently. Later page failure keeps earlier
+  observations. Retry the full poll. A failed requested summary refresh also holds
+  the preview when both options are selected. The transcript checkpoint remains
+  independent. A successful feed commit does not imply a successful preview.
+- With `--summary-dir`, task reads, including `answer_question` and `agentch ask`,
+  compare the live counters with the surviving file. The preview checks each page
+  and the final individual read. If a counter decreased or equal counters have
+  conflicting decisions, stop task reads and previews. Reconcile the authoritative
+  completion, cancellation and review history, then repeat the poll. A legitimate
+  reopen or explicit restore advances the relevant counter. Never erase the file
+  to clear a conflict. A past promise can still be quoted as speech without being
+  listed as an open task.
+- This guard covers previously observed changes only. It cannot reconstruct lost
+  edits, prove ancestry of a newer divergent archive or protect a reader rolled back
+  alongside the server. Before downgrading, suspend these clients and reconcile
+  independently. Older clients do not check this file. Keep it and the mock receipts
+  until all retries and recovery checks end, then follow the private-copy policy.
 
 ## One-shot sync check
 

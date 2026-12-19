@@ -18,6 +18,7 @@ import httpx
 
 from agentch.daily_recall import JST
 from agentch.feed_reader import FeedReader, SyncError, private_connection
+from agentch.task_history import check_task_page, refresh_task_history
 from agentch.timeutil import Clock, utc_now
 
 Json = dict[str, Any]
@@ -29,10 +30,10 @@ class Preview:
     duplicates: int
 
 
-def _tasks(client: httpx.Client, token: str, **params: int) -> Json:
+def _tasks(client: httpx.Client, token: str, history: Path, **params: int) -> Json:
     try:
         response = client.get(
-            "/v1/tasks/mine", params=params, follow_redirects=False,
+            "/v1/tasks/mine", params={**params, "include_task_progress": True}, follow_redirects=False,
             headers={"Authorization": f"Bearer {token}"},
         )
         if response.status_code != 200:
@@ -40,15 +41,16 @@ def _tasks(client: httpx.Client, token: str, **params: int) -> Json:
         body = response.json()
         if not isinstance(body["confirmed"], list) or not isinstance(body["needs_review"], list):
             raise SyncError("invalid task page")
+        check_task_page(history, body, ("confirmed", "needs_review"))
         return body
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         raise SyncError("task read failed") from None
 
 
-def _scan(client: httpx.Client, token: str, limit: int) -> Iterator[Json]:
+def _scan(client: httpx.Client, token: str, history: Path, limit: int) -> Iterator[Json]:
     after = 0
     while True:
-        page = _tasks(client, token, after_id=after, limit=limit)
+        page = _tasks(client, token, history, after_id=after, limit=limit)
         ids = [t["task_id"] for t in page["confirmed"] + page["needs_review"]]
         if (len(ids) > limit or len(ids) != len(set(ids))
                 or any(type(i) is not int or i <= after for i in ids)):
@@ -101,23 +103,28 @@ def _receive(conn: sqlite3.Connection, key: str) -> bool:
 
 def preview(
     client: httpx.Client, token: str, reader: FeedReader, recipient: Path, *,
-    clock: Clock = utc_now, limit: int = 50,
+    clock: Clock = utc_now, limit: int = 50, prepared_history: Path | None = None,
 ) -> Preview:
     """Rehearse one poll, in Japan time, on a separate local recipient after a successful sync.
 
     The caller supplies a dedicated read-scope client with a fixed base URL and finite timeouts.
+    Supply prepared_history only after refreshing that directory in this poll. Standalone
+    callers maintain the same checks in a separate file beside the mock receipts.
     A failed pass may have committed earlier receipts. Retry with the same recipient directory.
     """
     if not 1 <= limit <= 100:
         raise ValueError("invalid task page size")
     today = clock().astimezone(JST).date()
     recorded = duplicates = 0
+    history = prepared_history if prepared_history is not None else recipient
+    if prepared_history is None:
+        refresh_task_history(history, client, token)
     with private_connection(recipient, "receipts.sqlite3") as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if tables - {"receipts"}:
             raise SyncError("not a mock recipient database")
         conn.execute("CREATE TABLE IF NOT EXISTS receipts (key TEXT PRIMARY KEY)")
-        for task in _scan(client, token, limit):
+        for task in _scan(client, token, history, limit):
             if not _eligible(task, today):
                 continue
             recording = reader.validate_version(task["reminder"]["source_version"])
@@ -125,7 +132,7 @@ def preview(
                 continue
             # A completion, cancellation or reopen can change eligibility without a new
             # transcript version. Compare the full reread, including its evidence generation.
-            latest = _tasks(client, token, task_id=task["task_id"])
+            latest = _tasks(client, token, history, task_id=task["task_id"])
             if latest["confirmed"] != [task] or not _eligible(task, clock().astimezone(JST).date()):
                 continue
             # The random source id distinguishes a reused task id after a server restore.

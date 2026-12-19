@@ -539,18 +539,26 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         except SyncError as exc:
             print(f"sync failed: {exc}", file=sys.stderr)
             changes = None
+        history = args.reader_dir / "summaries"
         if args.refresh_summaries and changes is not None:
             from agentch.saved_briefs import SavedBriefs
 
             try:
-                summaries = SavedBriefs(args.reader_dir / "summaries", api, read_token).refresh(reader)
+                summaries = SavedBriefs(history, api, read_token).refresh(reader)
             except SyncError as exc:
                 print(f"summary refresh failed: {exc}", file=sys.stderr)
-        if args.preview_reminders and changes is not None and intake is not None:
+        # Both opt-in modes use the same task observations across restarts. A failed
+        # requested refresh cannot be bypassed by also asking for a reminder preview.
+        refreshed = not args.refresh_summaries or summaries is not None
+        if args.preview_reminders and changes is not None and intake is not None and refreshed:
             from agentch.reminder_preview import preview
+            from agentch.task_history import refresh_task_history
 
             try:
-                result = preview(api, read_token, reader, args.reader_dir / "preview", clock=utc_now)
+                if not args.refresh_summaries:
+                    refresh_task_history(history, api, read_token)
+                result = preview(api, read_token, reader, args.reader_dir / "preview",
+                                 prepared_history=history, clock=utc_now)
                 preview_status = {"recorded": result.recorded, "duplicates": result.duplicates}
             except SyncError as exc:
                 print(f"reminder preview failed: {exc}", file=sys.stderr)

@@ -434,11 +434,11 @@ TOOLS = (
     ),
 )
 _TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
-_QUOTED_PAGES = {
-    "search_transcripts": ("results",), "search_confirmed_person": ("results",),
+_TASK_PAGES = {
     "list_my_tasks": ("confirmed", "needs_review"), "list_task_candidates": ("tasks",),
     "list_confirmed_open_tasks": ("tasks",), "list_follow_ups": ("follow_ups",),
 }
+_QUOTED_PAGES = {**_TASK_PAGES, "search_transcripts": ("results",), "search_confirmed_person": ("results",)}
 _SINGLE_RECORDING = {"get_transcript", "get_segment_context", "get_segment_revision"}
 
 
@@ -471,6 +471,9 @@ def _checked_page(
         if not isinstance(versions, dict) or versions.keys() != ids:
             raise ValueError("unverified recording versions")
         reader.check_sources(versions)
+        if name in _TASK_PAGES:
+            reader.check_tasks(payload, _TASK_PAGES[name])
+            del payload["task_progress"]
     except (KeyError, TypeError, AttributeError):
         raise ValueError("missing recording versions") from None
     return payload
@@ -551,7 +554,10 @@ class McpServer:
         if name == "recall_day":
             return self._daily_memory.recall(fetch, query)
         if isinstance(self._daily_memory, SavedBriefs) and (name in _QUOTED_PAGES or name in _SINGLE_RECORDING):
-            page = fetch({**query, "include_source_versions": True})
+            query["include_source_versions"] = True
+            if name in _TASK_PAGES:
+                query["include_task_progress"] = True
+            page = fetch(query)
             return _checked_page(self._daily_memory, name, page, arguments.get("recording_id"))
         return fetch(query)
 
