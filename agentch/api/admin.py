@@ -58,7 +58,7 @@ from agentch.db import read_snapshot, transaction
 from agentch.diarization import new_speaker_id
 from agentch.retention import purge_expired_audio
 from agentch.storage import AudioStore
-from agentch.task_extraction import speaker_owns_sentence
+from agentch.task_extraction import has_playback_cue, speaker_owns_sentence
 from agentch.textutil import clean_text, normalize_for_search
 from agentch.timeutil import Clock, from_ms, iso_from_ms, to_ms
 from agentch.usage_report import MAX_REPORT_DAYS, AudioMinuteRate, build_usage_report
@@ -376,7 +376,7 @@ def assign_segment_speaker(
     """
     with transaction(conn):
         segment = conn.execute(
-            "SELECT id FROM segments WHERE id = ? AND recording_id = ?", (segment_id, recording_id)
+            "SELECT id, text FROM segments WHERE id = ? AND recording_id = ?", (segment_id, recording_id)
         ).fetchone()
         if segment is None:
             raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
@@ -387,9 +387,11 @@ def assign_segment_speaker(
             )
         conn.execute("UPDATE segments SET speaker_label = ? WHERE id = ?", (body.label, segment_id))
         tasks = conn.execute("SELECT id, text FROM task_candidates WHERE segment_id = ?", (segment_id,)).fetchall()
+        playback = has_playback_cue(segment["text"])
         for task in tasks:
-            if speaker_owns_sentence(task["text"]):
-                conn.execute("UPDATE task_candidates SET owner_label = ? WHERE id = ?", (body.label, task["id"]))
+            owner = body.label if not playback and speaker_owns_sentence(task["text"]) else None
+            conn.execute("UPDATE task_candidates SET owner_label = ? WHERE id = ? AND owner_label IS NOT ?",
+                         (owner, task["id"], owner))
         speaker = speaker_view(None, None)
         if body.label is not None:
             speaker = _speaker_response(conn, recording_id, body.label)

@@ -21,12 +21,13 @@ from agentch.api.deps import (
 )
 from agentch.api.views import (
     citation_view,
-    confirmed_open_task_view,
     follow_up_view,
+    open_task_view,
     recording_view,
     revision_view,
     segment_view,
     task_view,
+    trusted_start_ms,
 )
 from agentch.config import Settings
 from agentch.db import read_snapshot
@@ -406,6 +407,33 @@ def list_tasks(
     }
 
 
+@router.get("/v1/tasks/mine")
+def list_my_tasks(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    after_id: int = Query(default=0, ge=0, le=2**63 - 1),
+    task_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Separate reviewed promises from suggestions. A targeted reread applies the same gates."""
+    response.headers["Cache-Control"] = "private, no-store"
+    if task_id is not None and after_id:
+        raise api_error(422, "invalid_task_page", "Use task_id or after_id, not both.")
+    rows = queries.personal_tasks(conn, limit=limit + 1, after_id=after_id, task_id=task_id)
+    confirmed, needs_review = [], []
+    for row in rows[:limit]:
+        item = open_task_view(row)
+        item["source"]["recorded_at"] = iso_from_ms(trusted_start_ms(row))
+        if row["review_state"] == "accepted":
+            confirmed.append(item)
+        else:
+            needs_review.append(item)
+    return {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE, "confirmed": confirmed, "needs_review": needs_review,
+        "next_after_id": rows[limit - 1]["id"] if len(rows) > limit else None,
+    }
+
+
 # Cap the number of rows a client can ask to skip. This is not a database scan bound.
 CONFIRMED_OPEN_MAX_OFFSET = 10_000
 
@@ -419,7 +447,7 @@ def list_confirmed_open_tasks(
     """Admin-accepted, open, not canceled tasks whose source evidence is usable (fixed gates, no filters).
 
     Read-only: no notification, no follow-up ledger entry, no write of any kind. Tasks without a
-    trusted due date are included; their computed date is withheld (see confirmed_open_task_view).
+    trusted due date are included; their computed date is withheld (see open_task_view).
     owner_relation 'unknown' tasks are included and must not be treated as the user's.
     """
     rows = queries.list_confirmed_open_tasks(conn, limit=limit + 1, offset=offset)
@@ -427,7 +455,7 @@ def list_confirmed_open_tasks(
     capped = next_offset is not None and next_offset > CONFIRMED_OPEN_MAX_OFFSET
     return {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
-        "tasks": [confirmed_open_task_view(row) for row in rows],
+        "tasks": [open_task_view(row) for row in rows],
         "next_offset": None if capped else next_offset,
         "pagination_limit_reached": capped,
     }

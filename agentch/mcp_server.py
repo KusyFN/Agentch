@@ -345,6 +345,25 @@ TOOLS = (
         to_request=lambda a: ("/v1/follow-ups", _pick(a, "due_within_days", "overdue_days", "cursor", "limit")),
     ),
     ToolSpec(
+        name="list_my_tasks",
+        description=(
+            "For 自分がやることは？ List explicit open promises by the marked recording owner. "
+            "Only confirmed entries are accepted. Show needs_review separately as suggestions, never as assigned "
+            "tasks. Follow next_after_id. Cite source.ref, recorded_at and spoken_within. Never guess a null "
+            "date. Empty results do not establish that the user has nothing to do. Sends no notifications."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "after_id": {"type": "integer", "minimum": 0},
+                "task_id": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": False,
+        },
+        to_request=lambda a: ("/v1/tasks/mine", _pick(a, "limit", "after_id", "task_id")),
+    ),
+    ToolSpec(
         name="list_confirmed_open_tasks",
         description=(
             "List confirmed open todos: tasks an admin accepted that are not completed, not canceled and whose source "
