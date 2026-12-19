@@ -1,0 +1,122 @@
+"""Client-side reuse of cited daily extracts. The server remains authoritative on every call."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, MutableMapping
+from itertools import groupby
+from typing import Any
+
+from agentch.daily_recall import Matcher, with_context
+from agentch.textutil import MAX_SEARCH_TERMS, distinct_terms
+
+Page = dict[str, Any]
+Fetch = Callable[[dict[str, Any]], Page]
+_MAX_OVERVIEWS = 7
+
+
+class InvalidOverview(ValueError):
+    """The response cannot confirm the saved evidence. Never include excerpts in this error."""
+
+
+def _cited(hit: Page) -> bool:
+    """A source version cannot repair fields missing from the connector's own copy."""
+    citation = hit["citation"]
+    window = hit["spoken_within"]
+    transcript = hit["transcript"]
+    return bool(
+        hit["recorded_at"] and window["start"] and window["end"] and hit["snippet"]
+        and citation["recording_id"] and citation["segment_id"] and citation["ref"]
+        and citation["end_ms"] > citation["start_ms"] >= 0
+        and transcript["source"] == "current"
+        and (transcript["kind"] == "machine_transcript" or transcript["evidence_ref"])
+    )
+
+
+def _topic(saved: Page, q: str) -> Page | None:
+    """Only a complete set of unabridged quotes can stand in for a new topic search."""
+    terms = distinct_terms(q)
+    if not (1 <= len(q) <= 200 and 1 <= len(terms) <= MAX_SEARCH_TERMS):
+        return None
+    if saved["next_offset"] is not None or any(hit["snippet_truncated"] for hit in saved["results"]):
+        return None
+    matches = []
+    matcher = Matcher(terms)
+    for _, group in groupby(saved["results"], key=lambda h: h["citation"]["recording_id"]):
+        rows = ({"text": hit["snippet"], "item": hit, **hit["citation"]} for hit in group)
+        for row, match in with_context(rows, matcher):
+            matches.append({**row["item"], "match": match.kind})
+    if not matches:
+        return None
+    return {**saved, "terms": terms, "results": matches, "version": None}
+
+
+class DailyMemory:
+    """One reader's first-page summaries. Pass only a dedicated, trusted, insertion-ordered store.
+
+    By default the last seven entries live in RAM until the MCP process exits. A connector can
+    supply its own private string mapping for persistence. A key is a lookup hint only: 今日 and
+    昨日 are always resolved anew by the server. The serialized value cannot contain a read token.
+    """
+
+    def __init__(self, saved: MutableMapping[str, str] | None = None) -> None:
+        self._saved = saved if saved is not None else {}
+
+    def _remember(self, key: str, page: Page) -> None:
+        self._saved.pop(key, None)
+        if page.get("version"):
+            self._saved[key] = json.dumps(page, ensure_ascii=False)
+        while len(self._saved) > _MAX_OVERVIEWS:
+            del self._saved[next(iter(self._saved))]
+
+    @staticmethod
+    def _page(body: Page, *, topic: bool) -> Page:
+        if (not isinstance(body, dict) or body.get("unchanged") is not False
+                or not isinstance(body.get("results"), list) or not isinstance(body.get("day"), str)):
+            raise InvalidOverview
+        return {**body, "retrieval": "search" if topic else "overview"}
+
+    def _lookup(self, key: str, q: str | None) -> tuple[Page, Page] | None:
+        raw = self._saved.get(key)
+        if raw is None:
+            return None
+        try:
+            saved = self._page(json.loads(raw), topic=False)
+            if not saved.get("version") or saved.get("terms") != [] or not all(map(_cited, saved["results"])):
+                raise InvalidOverview
+            candidate = saved if q is None else _topic(saved, q)
+        except (KeyError, TypeError, ValueError):
+            # A damaged private copy has no authority. Discard it and read the live source.
+            self._saved.pop(key, None)
+            return None
+        return (saved, candidate) if candidate is not None else None
+
+    def recall(self, fetch: Fetch, params: dict[str, Any]) -> Page:
+        """Fetch must authenticate each read and raise on HTTP or transport failure."""
+        q = params.get("q")
+        if q is not None and not isinstance(q, str):
+            raise InvalidOverview
+        if params.get("offset", 0) != 0:
+            return self._page(fetch(params), topic=q is not None)
+        key = json.dumps([params.get("day", "今日"), params.get("recording_id"), params.get("limit", 40)])
+        entry = self._lookup(key, q)
+        if entry is None:
+            page = self._page(fetch(params), topic=q is not None)
+            if q is None:
+                self._remember(key, page)
+            return page
+
+        saved, candidate = entry
+        scope = {k: v for k, v in params.items() if k != "q"}
+        current = fetch({**scope, "known_version": saved["version"]})
+        if isinstance(current, dict) and current.get("unchanged") is True:
+            if current.get("version") != saved["version"] or current.get("day") != saved["day"]:
+                raise InvalidOverview
+            return {**candidate, "retrieval": "saved"}
+
+        page = self._page(current, topic=False)
+        self._remember(key, page)
+        if q is None:
+            return page
+        # The validation and a targeted read can straddle midnight. Pin the server's day.
+        return self._page(fetch({**params, "day": page["day"]}), topic=True)

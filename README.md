@@ -107,7 +107,7 @@ This starts a stdio MCP server with read-only tools for search, recording and tr
 
 Use the read-only MCP tool `recall_day` or [`GET /v1/recall`](docs/api.md#daily-recall). Set `day` to `今日`, `昨日` or a date such as `2026-12-01` in Japan time. For a particular conversation, pass its `recording_id`. Add `q` to find a topic. Similar kana spellings, related purchase expressions and neighboring quotes are leads. Check who spoke and distinguish a plan from a purchase or a failed attempt. Cite the recording start, speech window, segment reference and any correction reference. A segment crossing midnight has no definite day. Receipt time never supplies a missing recording time.
 
-An assistant that saves a daily overview must validate its `version` before reuse. If the text or citation is insufficient, use a targeted lookup and then `get_segment_context`. This repository does not configure Dot or Duet.
+The MCP server keeps up to seven overview pages in memory and validates the saved `version` before reuse. If the evidence is insufficient, it searches the current text. Use `get_segment_context` for omitted details. Follow the [connector instructions](docs/operations.md#daily-reads-for-dot-and-duet) to use a private store across restarts. Live Dot and Duet connections have not been tested here.
 
 ## Documentation
 

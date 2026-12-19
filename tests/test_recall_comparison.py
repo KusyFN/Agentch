@@ -77,21 +77,36 @@ def test_synthetic_request_comparison(harness: Harness) -> None:
     harness.drain(worker)
 
     mode = os.environ.get("AGENTCH_RECALL_BENCHMARK")
-    plans = ["legacy"] if mode == "legacy" else ["legacy", "daily", "validated"]
+    plans = ["legacy"] if mode == "legacy" else ["legacy", "daily", "validated", "memory"]
     for plan in plans:
         saved = Calls(harness).read("/v1/recall") if plan == "validated" else None
+        if plan == "memory":
+            # Keep the legacy-only comparison runnable on an unmodified pre-recall checkout.
+            from agentch.daily_memory import DailyMemory
+
+            reader = DailyMemory()
+            reader.recall(lambda p: Calls(harness).read("/v1/recall", **p), {})
         durations = []
         for _ in range(31 if mode else 1):
             calls = Calls(harness)
             misses = 0
             start = perf_counter()
             for question, required in REQUIRED.items():
-                quotes = calls.old_plan(question) if plan == "legacy" else calls.new_plan(question, saved)
+                if plan == "memory":
+                    params = {} if question == "今日何をした？" else {"q": question}
+                    response = reader.recall(lambda p: calls.read("/v1/recall", **p), params)
+                    assert response["retrieval"] == "saved"
+                    quotes = [s["snippet"] for s in response["results"]]
+                elif plan == "legacy":
+                    quotes = calls.old_plan(question)
+                else:
+                    quotes = calls.new_plan(question, saved)
                 assert all("対象外" not in q for q in quotes)
                 misses += len(required.difference(quotes))
             durations.append((perf_counter() - start) * 1000)
             assert misses == (2 if plan == "legacy" else 0)
             assert calls.reads == (8 if plan == "legacy" else 3)
+            assert calls.searches == {"legacy": 2, "daily": 3, "validated": 2, "memory": 0}[plan]
         if mode:
             samples = durations[1:]  # discard one warm-up round
             print(f"{plan}: reads={calls.reads} searches={calls.searches} misses={misses}/11 "

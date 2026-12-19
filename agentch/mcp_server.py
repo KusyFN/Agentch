@@ -19,6 +19,7 @@ from typing import Any, TextIO
 import httpx
 
 from agentch import __version__
+from agentch.daily_memory import DailyMemory
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -110,7 +111,8 @@ TOOLS = (
     ToolSpec(
         name="recall_day",
         description=(
-            "Cited daily excerpts in Japan time. Start without q for a day overview, or pass topic terms for "
+            "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Start without q for "
+            "a day overview, or pass topic terms for "
             "related speech with adjacent context. Variant names, related actions and context are leads only. "
             "Use the returned ISO day for paging. Omits unknown times and counts ambiguous midnight segments."
         ),
@@ -374,6 +376,7 @@ class McpServer:
     def __init__(self, client: httpx.Client, read_token: str) -> None:
         self._client = client
         self._read_token = read_token
+        self._daily_memory = DailyMemory()
 
     def serve(self, input_stream: TextIO, output_stream: TextIO) -> None:
         for line in input_stream:
@@ -431,13 +434,22 @@ class McpServer:
             path, query = tool.to_request(arguments)
         except ValueError as exc:
             return _tool_error(str(exc))
+
+        def fetch(params: dict[str, Any]) -> dict[str, Any]:
+            response = self._client.get(path, params=params, headers={"Authorization": f"Bearer {self._read_token}"})
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("expected a JSON response")
+            return response.json()
+
         try:
-            response = self._client.get(path, params=query, headers={"Authorization": f"Bearer {self._read_token}"})
+            payload = self._daily_memory.recall(fetch, query) if tool.name == "recall_day" else fetch(query)
+        except httpx.HTTPStatusError as exc:
+            return _tool_error(f"Agentch API returned HTTP {exc.response.status_code}: {_error_code(exc.response)}")
         except httpx.HTTPError as exc:
             return _tool_error(f"Agentch API request failed ({type(exc).__name__})")
-        if response.status_code != 200:
-            return _tool_error(f"Agentch API returned HTTP {response.status_code}: {_error_code(response)}")
-        payload = response.json()
+        except ValueError:
+            return _tool_error("Invalid Agentch response. Saved quotes cannot be used.")
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
 
 
@@ -452,7 +464,8 @@ def _tool_descriptor(tool: ToolSpec) -> dict[str, Any]:
 
 def _error_code(response: httpx.Response) -> str:
     try:
-        detail = response.json().get("detail")
+        payload = response.json()
+        detail = payload.get("detail") if isinstance(payload, dict) else None
     except ValueError:
         return "unknown_error"
     if isinstance(detail, dict) and isinstance(detail.get("code"), str):
