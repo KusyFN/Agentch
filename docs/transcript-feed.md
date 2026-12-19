@@ -35,7 +35,11 @@ with httpx.Client(base_url="http://127.0.0.1:8090", timeout=20, trust_env=False)
 3. Call `acknowledge(entry)` only after the idempotent write or deletion succeeds. A late acknowledgement cannot clear a newer revision. Use a single consumer per directory. A crash may replay a delivery, so external writes must be safe to repeat. Revalidate immediately before any later reuse. Hold back an unavailable, changed or unverifiable digest.
 4. Keep the directory across a credential rotation. A different feed or activation requires a separate directory. Check `changes.rewound` and reconcile any missing recordings against the restore inventory. Known superseded versions and known recording erasures stay blocked in the reader. It cannot reconstruct an event lost by the server, or infer erasures it never saw. Reapply the operator's erasure records before resuming a restored archive. Keep consumer state and its backups protected. The SQLite file includes plaintext transcripts.
 
-To roll back, stop the connector and retire its private copies and derived digests according to the deletion policy. Do not point an older consumer at the new store. The producer schema and checkpoint protocol are unchanged.
+The reader keeps a one-way tag of the random recording ID for each completion. After a whole transcript is erased, that tag blocks every version of the same recording, even if a restored server issues a new completion ID. A first delivery that is already erased still has a pending removal. No text or audio goes into the tag. It cannot identify a new upload with a different recording ID.
+
+On upgrade, run `sync()` before draining pending changes. The first poll adds recording tags to the private replica. For an older row without a payload it must re-read the same source at the saved position. If the source no longer matches, stop and reconcile the deletion records before continuing. Do not reset the database to bypass this check.
+
+To roll back, stop the connector. Keep its withdrawal records until you have reconciled the archive. Retire private copies and derived digests according to the deletion policy. Do not point an older consumer at the new store. The producer schema and checkpoint protocol are unchanged.
 
 ## Enabling it on a test host
 

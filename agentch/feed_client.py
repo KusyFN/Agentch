@@ -93,6 +93,7 @@ def _segment(part: Json) -> Json:
 @dataclass(frozen=True)
 class Completion:
     source_id: str
+    recording_id: str = field(repr=False)
     version: str | None
     state: str
     replay_cursor: str
@@ -162,13 +163,14 @@ class FeedClient:
             _require(isinstance(position, str) and bool(position) and position == page["next_cursor"])
             _require(position not in seen and item["replay_cursor"] == start)
             _require(item["continued"] is (cursor != start) and type(item["complete"]) is bool)
+            _require(bool(re.fullmatch(r"rec_[0-9a-f]{32}", item["recording_id"])))
             current = item["source_id"], item["source_version"], item["recording_id"], item["state"]
             if identity is not None and current != identity:
                 raise SourceChanged("source changed during pagination")
             identity = current
             if item["state"] != "available":
                 _require(item["complete"] and not item["segments"] and item["state"] != "unknown")
-                return Completion(item["source_id"], None, item["state"], start, position, None)
+                return Completion(item["source_id"], item["recording_id"], None, item["state"], start, position, None)
             page_bytes = 0
             for part in item["segments"]:
                 segment = _segment(part)
@@ -206,4 +208,5 @@ class FeedClient:
             "watch_marks": None,  # No raw Watch marks are stored in the archive.
             "content_notice": UNTRUSTED_CONTENT_NOTICE,
         }
-        return Completion(item["source_id"], item["source_version"], item["state"], start, position, payload)
+        return Completion(item["source_id"], item["recording_id"], item["source_version"], item["state"],
+                          start, position, payload)

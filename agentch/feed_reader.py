@@ -6,11 +6,14 @@ to the client, never the Agentch archive. Its text is sensitive and untrusted.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 from typing import Iterator
@@ -33,6 +36,9 @@ _SCHEMA = (
          CHECK((version IS NULL) = (payload IS NULL)))""",
     # Remember ids only. Restoring an older server must not resurrect a known superseded revision.
     "CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS source_recordings (
+         source_id TEXT PRIMARY KEY, recording_key TEXT NOT NULL)""",
+    "CREATE INDEX IF NOT EXISTS sources_by_recording ON source_recordings(recording_key)",
     "CREATE UNIQUE INDEX IF NOT EXISTS source_by_version ON sources(version) WHERE version IS NOT NULL",
 )
 
@@ -71,15 +77,22 @@ def private_connection(directory: Path, filename: str, *, read_only: bool = Fals
 
 
 @contextmanager
-def _store(directory: Path) -> Iterator[sqlite3.Connection]:
+def _store(
+    directory: Path, *, upgrade: Callable[[sqlite3.Connection], None] | None = None,
+) -> Iterator[sqlite3.Connection]:
     # One writer at a time, including across overlapping hourly invocations. A remote
     # failure rolls the whole pass back. No lock is held on the producer's archive.
     with private_connection(directory, "transcripts.sqlite3") as conn, transaction(conn):
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if tables and tables != {"reader", "sources", "retired"}:
+        previous = {"reader", "sources", "retired"}
+        if tables == previous and upgrade is None:
+            raise SyncError("sync before using an older reader database")
+        if tables and tables != previous and tables != previous | {"source_recordings"}:
             raise SyncError("not a reader database")
         for sql in _SCHEMA:
             conn.execute(sql)
+        if tables == previous and upgrade is not None:
+            upgrade(conn)
         yield conn
 
 
@@ -101,24 +114,60 @@ class SyncChanges:
     rewound: bool
 
 
+def recording_key(recording_id: str) -> str:
+    """Only a one-way tag of the archive's random recording ID survives a whole erasure."""
+    if not isinstance(recording_id, str) or not re.fullmatch(r"rec_[0-9a-f]{32}", recording_id):
+        raise SyncError("invalid recording identity")
+    return hashlib.sha256(f"agentch:recording:{recording_id}".encode("ascii")).hexdigest()
+
+
+def _bind_recording(conn: sqlite3.Connection, source_id: str, recording_id: str) -> str:
+    key = recording_key(recording_id)
+    conn.execute("INSERT OR IGNORE INTO source_recordings VALUES (?,?)", (source_id, key))
+    saved = conn.execute("SELECT recording_key FROM source_recordings WHERE source_id=?", (source_id,)).fetchone()
+    if saved[0] != key:
+        raise SyncError("source changed recording identity")
+    return key
+
+
+def _erase_recording(conn: sqlite3.Connection, key: str) -> None:
+    # A server restored before completion can issue another random event id for
+    # the same recording. All of its completions share a single permanent stop.
+    same = "SELECT source_id FROM source_recordings WHERE recording_key=?"
+    conn.execute(f"""INSERT OR IGNORE INTO retired SELECT version FROM sources
+                     WHERE version IS NOT NULL AND source_id IN ({same})""", (key,))
+    conn.execute(f"""UPDATE sources SET pending=1, version=NULL, payload=NULL, erased=1
+                     WHERE erased=0 AND source_id IN ({same})""", (key,))
+
+
 def _invalidate(conn: sqlite3.Connection, source_id: str, state: str, version: str | None) -> bool:
     """Drop invalid text. True means the caller may retrieve a fresh version for this source."""
-    row = conn.execute("SELECT version, erased FROM sources WHERE source_id=?", (source_id,)).fetchone()
-    blocked = row["erased"] or conn.execute("SELECT 1 FROM retired WHERE version=?", (version,)).fetchone()
+    row = conn.execute("""SELECT version, erased, recording_key FROM sources
+                          JOIN source_recordings USING (source_id) WHERE source_id=?""", (source_id,)).fetchone()
+    if row is None:
+        raise SyncError("missing source recording")
+    if row["erased"]:
+        return False
+    if state == "erased":
+        _erase_recording(conn, row["recording_key"])
+        return False
+    blocked = conn.execute("SELECT 1 FROM retired WHERE version=?", (version,)).fetchone()
     if row["version"] == version and not blocked and state == "available":
         return False
-    if row["version"] and not blocked and state in {"available", "erased"}:
+    if row["version"] and not blocked and state == "available":
         conn.execute("INSERT OR IGNORE INTO retired VALUES (?)", (row["version"],))
-    if row["version"] or (state == "erased" and not row["erased"]):
-        conn.execute(
-            """UPDATE sources SET pending=1, version=NULL, payload=NULL, erased=max(erased, ?)
-               WHERE source_id=?""", (state == "erased", source_id),
-        )
+    if row["version"]:
+        conn.execute("UPDATE sources SET pending=1, version=NULL, payload=NULL WHERE source_id=?", (source_id,))
     return not blocked and state == "available"
 
 
 def _save(conn: sqlite3.Connection, event: Completion) -> None:
     conn.execute("INSERT OR IGNORE INTO sources(source_id,replay) VALUES (?,?)", (event.source_id, event.replay_cursor))
+    key = _bind_recording(conn, event.source_id, event.recording_id)
+    if conn.execute("""SELECT 1 FROM source_recordings JOIN sources USING (source_id)
+                       WHERE recording_key=? AND erased=1 LIMIT 1""", (key,)).fetchone():
+        _erase_recording(conn, key)
+        return
     if _invalidate(conn, event.source_id, event.state, event.version):
         conn.execute(
             "UPDATE sources SET pending=1, replay=?, version=?, payload=? WHERE source_id=?",
@@ -150,7 +199,7 @@ class FeedReader:
         rewind = False
         for _ in range(_MAX_ATTEMPTS):
             try:
-                with _store(self._directory) as conn:
+                with _store(self._directory, upgrade=self._upgrade_recordings) as conn:
                     return self._poll(conn, rewind)
             except CursorLost:
                 # Only the two explicit restore conflicts permit a rewind, in the *same* scope.
@@ -194,6 +243,38 @@ class FeedReader:
                     _save(conn, event)
         conn.execute("UPDATE reader SET checkpoint=?", (target,))
         return _changes(conn, rewind)
+
+    def _upgrade_recordings(self, conn: sqlite3.Connection) -> None:
+        """Upgrade the old replica in its own scope. Deleted payloads require an exact replay."""
+        meta = conn.execute("SELECT feed_id FROM reader").fetchone()
+        for row in conn.execute("SELECT source_id, replay, payload FROM sources"):
+            if meta is None:
+                raise SyncError("missing feed scope")
+            if row["payload"] is not None:
+                payload = json.loads(row["payload"])
+                if payload["source_id"] != row["source_id"]:
+                    raise SyncError("stored source identity mismatch")
+                rid = payload["recording_id"]
+            else:
+                event = self._feed.completion(meta["feed_id"], row["replay"])
+                if event.source_id != row["source_id"]:
+                    raise SyncError("cannot recover original recording identity")
+                rid = event.recording_id
+            _bind_recording(conn, row["source_id"], rid)
+        # Bind every event first: an older reader may already have downloaded
+        # a second completion for the same recording after a server restore.
+        stopped = conn.execute("""SELECT DISTINCT recording_key FROM source_recordings
+                                  JOIN sources USING (source_id) WHERE erased=1""").fetchall()
+        for row in stopped:
+            _erase_recording(conn, row["recording_key"])
+
+    def erased_recordings(self) -> Iterator[str]:
+        """Block all versions of an erased recording, including versions never observed here."""
+        with private_connection(self._directory, "transcripts.sqlite3", read_only=True) as conn:
+            rows = conn.execute("""SELECT DISTINCT recording_key FROM source_recordings
+                                   JOIN sources USING (source_id) WHERE erased=1""")
+            for row in rows:
+                yield row[0]
 
     def retired_versions(self) -> Iterator[str]:
         """Stream previously invalidated version IDs only, without opening the feed or returning text."""

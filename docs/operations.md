@@ -175,10 +175,20 @@ the next poll and stopped returning erased text. This does not test a hosted ass
 
 Upgrade the server and run `sync-once --refresh-summaries` before enabling the new
 MCP client. Each successful feed poll with that option first copies the reader's
-retired version IDs to a local index in the summaries directory. This commit
+retired version IDs and the recording tags of erased transcripts to a local index
+in the summaries directory. This commit
 survives a failure to refresh either day. The index contains no transcript text.
 Keep both private client stores separate from server backups. Refresh from the
 reader again if either step fails or the process stops between commits.
+
+Upgrade the [private reader](transcript-feed.md#connecting-a-private-reader) and the
+summary reader together. The first poll adds local tables to both stores. For a whole
+transcript erasure, the recording tag blocks even an unseen version or a new completion
+after a restore. The tag covers only that recording ID. It does not identify a new upload
+or extend to every past version of a single corrected or erased segment. The old reader
+cannot open the new stores. On rollback, stop answering, retain the deletion records
+separately and reconcile the archive before using another client. Never discard the
+tables to work around a restore warning.
 
 With `--summary-dir`, `recall_day` checks all returned quotes against this index
 after server validation, including targeted searches and cached results.

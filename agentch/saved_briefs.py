@@ -20,7 +20,7 @@ import httpx
 
 from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
 from agentch.db import transaction
-from agentch.feed_reader import FeedReader, SyncError, private_connection
+from agentch.feed_reader import FeedReader, SyncError, private_connection, recording_key
 from agentch.task_history import TaskConflict, check_task_page, refresh_task_history
 
 _DB = "summaries.sqlite3"
@@ -65,18 +65,28 @@ def _check_page(page: Page) -> date:
 
 def _check_retirements(conn: sqlite3.Connection, page: Page) -> None:
     """A restored server can attest to an old version. Never quote a known withdrawn source."""
-    _check_versions(conn, (item["source_version"] for item in page["results"]), allow_unversioned=page["version"] is None)
+    pairs = ((item["citation"]["recording_id"], item["source_version"]) for item in page["results"])
+    _check_versions(conn, pairs, allow_unversioned=page["version"] is None)
 
 
-def _check_versions(conn: sqlite3.Connection, values: Iterable[str | None], *, allow_unversioned: bool) -> None:
+def _check_versions(
+    conn: sqlite3.Connection, sources: Iterable[tuple[str, str | None]], *, allow_unversioned: bool,
+) -> None:
     versions = set()
-    for version in values:
+    recordings = set()
+    for rid, version in sources:
+        recordings.add(recording_key(rid))
         if version is None and allow_unversioned:
             # A recording completed before feed support has no comparable version. Never cache it.
             continue
         if not isinstance(version, str) or not re.fullmatch(r"tfv_[0-9a-f]{32}", version):
             raise InvalidOverview
         versions.add(version)
+    if recordings:
+        placeholders = ",".join("?" for _ in recordings)
+        if conn.execute(f"SELECT 1 FROM erased_recordings WHERE key IN ({placeholders}) LIMIT 1",
+                        tuple(recordings)).fetchone():
+            raise InvalidOverview
     if versions:
         placeholders = ",".join("?" for _ in versions)
         if conn.execute(f"SELECT 1 FROM retired WHERE version IN ({placeholders}) LIMIT 1", tuple(versions)).fetchone():
@@ -87,8 +97,9 @@ def _check_versions(conn: sqlite3.Connection, values: Iterable[str | None], *, a
 def _open(directory: Path, *, read_only: bool) -> Iterator[sqlite3.Connection]:
     with private_connection(directory, _DB, read_only=read_only) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        can_initialize = not read_only and (not tables or tables == {"snapshot"})
-        if tables != {"snapshot", "retired"} and not can_initialize:
+        expected = {"snapshot", "retired", "erased_recordings"}
+        can_initialize = not read_only and tables <= expected and (not tables or "snapshot" in tables)
+        if tables != expected and not can_initialize:
             raise SyncError("not a daily summary database")
         yield conn
 
@@ -133,7 +144,10 @@ class SavedBriefs:
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 conn.execute(_SCHEMA)
                 conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
+                conn.execute("CREATE TABLE IF NOT EXISTS erased_recordings (key TEXT PRIMARY KEY)")
                 conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
+                conn.executemany("INSERT OR IGNORE INTO erased_recordings VALUES (?)",
+                                 ((k,) for k in reader.erased_recordings()))
             refresh_task_history(self._directory, self._api, self._token)
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 try:
@@ -173,7 +187,7 @@ class SavedBriefs:
         try:
             with _open(self._directory, read_only=True) as conn:
                 self._load(conn)
-                _check_versions(conn, sources.values(), allow_unversioned=True)
+                _check_versions(conn, sources.items(), allow_unversioned=True)
         except SyncError:
             raise InvalidOverview from None
 
