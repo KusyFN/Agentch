@@ -78,6 +78,49 @@ an active Dot or Duet session. In the [request comparison](validation-gaps.md), 
 saved fixture needed three validations and zero searches for three questions (30 samples,
 median 6.05 ms, p95 6.90 ms, 0/11 required quotes missed). Large days can require fresh reads.
 
+## Private briefs across restarts
+
+This optional handoff is for a connector with a private local reader directory and the
+[loopback setup](#one-shot-sync-check) below. Run one poll on the host with the feed and
+API. Start MCP with the same read token and API base URL. Do not give the MCP process
+the feed token. Keep the directory private to this account and archive.
+
+```sh
+agentch sync-once --reader-dir "$HOME/.agentch-reader" --refresh-summaries
+env -u AGENTCH_FEED_TOKEN AGENTCH_API_URL=http://127.0.0.1:8080 \
+  agentch mcp --summary-dir "$HOME/.agentch-reader/summaries"
+```
+
+Only the poll writes `summaries/summaries.sqlite3`. Like the transcript replica, it
+contains **plaintext**. A local integrity tag binds both days to the API URL and read
+credential. It does not encrypt them. Only the default 40-excerpt briefs for 今日 and
+昨日 can persist. No queries, custom recording views or bearer tokens are saved.
+The poll checks both days even without new completions, retries the pair once if
+midnight intervenes and commits them together. It replaces unversioned days with
+no saved entry. No scheduler is installed.
+
+- Check `summaries.saved`, `validated` and `uncacheable`. The last counts days that need
+  a fresh read every time. `summaries=null` with the flag set means refresh did not
+  succeed. Check intake and sync separately. Retry the poll without resetting the
+  transcript checkpoint. A failed refresh leaves the last committed pair on disk.
+- In MCP use `recall_day` with `{"day":"今日","view":"brief"}`. After a restart the first
+  call should return `retrieval=saved` if the server validates the same version. For
+  follow-ups use the returned date with `q`. A partial or truncated brief still triggers
+  a live search. The same MCP process sees later refreshes.
+- An unreadable, tampered or wrong-credential cache cannot answer questions. After
+  credential rotation run a fresh authorized poll, then restart MCP with the new
+  credential. Do not copy a cache across archives. On restore stop both clients,
+  reconcile corrections and erasures on the server and discard the old cache before
+  resuming. An old archive can hold old source versions.
+- To roll back, omit both options and remove the dedicated summaries subdirectory and
+  any copies under your local retention policy. Keep the feed reader checkpoint and
+  mock delivery receipts. No change to the Agentch archive is needed.
+
+`tests/test_saved_briefs.py` exercises this contract with synthetic text. A separate
+local run started both HTTP servers and a fresh stdio MCP process for each request.
+It checked initial sync, an unchanged poll, a correction and erasure against a
+disposable archive. This does not verify a hosted connector or a device.
+
 ## One-shot sync check
 
 Use a test archive with the [opt-in feed](transcript-feed.md) and main API on the same
@@ -104,8 +147,8 @@ connector may call the [status API](api.md#intake-status) and the reader library
 | `sync=sync_failed` | The completion count is unknown. Keep the checkpoint, check the feed, credentials and private directory, then retry. |
 | `intake=null` | Receipt status is unavailable. A successful feed commit remains valid. Check the read API separately. |
 
-Exit code 0 means both reads succeeded, even if the worker reports failed recordings.
-Code 1 signals a failed read and 2 a usage or configuration error. The two HTTP reads
+Exit code 0 means both reads and any requested local steps succeeded, even if the worker reports failed recordings.
+Code 1 signals a failed read or local step and 2 a usage or configuration error. The two HTTP reads
 are separate snapshots; a completion between them may appear in the next check.
 To roll back, stop calling the command and follow the reader's private-copy and digest
 cleanup instructions. No deployment, service configuration or scheduler is installed.

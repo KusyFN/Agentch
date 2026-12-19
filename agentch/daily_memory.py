@@ -92,12 +92,16 @@ class DailyMemory:
                 raise InvalidOverview
         return {**body, "retrieval": "search" if topic else "overview"}
 
-    def _lookup(self, key: str, q: str | None, view: str) -> tuple[Page, Page] | None:
+    def _lookup(
+        self, key: str, q: str | None, view: str, *, exact_day: str | None = None,
+    ) -> tuple[Page, Page] | None:
         raw = self._saved.get(key)
         if raw is None:
             return None
         try:
             saved = self._page(json.loads(raw), topic=False, view=view)
+            if exact_day is not None and saved["day"] != exact_day:
+                return None
             if not saved.get("version") or saved.get("terms") != [] or not all(map(_cited, saved["results"])):
                 raise InvalidOverview
             candidate = saved if q is None else _topic(saved, q)
@@ -106,6 +110,24 @@ class DailyMemory:
             self._saved.pop(key, None)
             return None
         return (saved, candidate) if candidate is not None else None
+
+    def _find(
+        self, params: Page, q: str | None, view: str,
+    ) -> tuple[str, tuple[Page, Page] | None]:
+        """An explicit follow-up may reuse a relative request only for its server-resolved day."""
+        day = params.get("day", "今日")
+        scope = [params.get("recording_id"), params.get("limit", 40)]
+        if view == "brief":
+            scope.append("brief")
+        key = json.dumps([day, *scope])
+        entry = self._lookup(key, q, view)
+        if entry is None and day not in ("今日", "昨日"):
+            for relative in ("今日", "昨日"):
+                alias = json.dumps([relative, *scope])
+                entry = self._lookup(alias, q, view, exact_day=day)
+                if entry is not None:
+                    return alias, entry
+        return key, entry
 
     def recall(self, fetch: Fetch, params: dict[str, Any]) -> Page:
         """Fetch must authenticate each read and raise on HTTP or transport failure."""
@@ -117,12 +139,9 @@ class DailyMemory:
             raise InvalidOverview
         if params.get("offset", 0) != 0:
             return self._page(fetch(params), topic=q is not None)
-        base = [params.get("day", "今日"), params.get("recording_id"), params.get("limit", 40)]
-        key = json.dumps(base + (["brief"] if view == "brief" else []))
-        entry = self._lookup(key, q, view)
+        key, entry = self._find(params, q, view)
         if q is not None and entry is None:
-            key = json.dumps([*base, "brief"])
-            entry = self._lookup(key, q, "brief")
+            key, entry = self._find(params, q, "brief")
         if entry is None:
             page = self._page(fetch(params), topic=q is not None, view=view)
             if q is None:
