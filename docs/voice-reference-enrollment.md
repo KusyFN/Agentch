@@ -1,4 +1,4 @@
-# Voice reference enrollment (Issue #66, library only, not wired in)
+# Voice reference enrollment (Issue #66, local pilot)
 
 [日本語](voice-reference-enrollment.ja.md)
 
@@ -13,7 +13,7 @@ human must still review that proposal.
 What this slice does **not** do:
 
 - Nothing in the worker, API, MCP server or scheduler calls it or the archive gate below. It adds no route, setting,
-  schema change, default or dependency. It needs the existing optional `voice-references` extra. Since then, the
+  archive schema change, default or dependency. It needs the existing optional `voice-references` extra. The
   default-off [operator pilot](voice-reference-pilot.md) (`agentch voice-reference-pilot`) calls both from a local
   CLI command.
 - It never links, names or relabels a speaker. A candidate is a proposal for an admin, as before.
@@ -64,7 +64,7 @@ A malformed consent raises `ReuseEligibilityInputError`. A lookup for another st
 | 4 | `preflight_retain` runs the retain policy read-only, so consent, deadline and bound problems refuse before any audio is read. | `reuse_consent_missing`, `reuse_consent_revoked`, `reuse_consent_expired`, `audio_expired`, `source_recording_already_used`, `person_reference_limit`, `total_reference_limit`, stamp codes |
 | 5 | `derive_reference_embedding` runs every probe step and returns the vector only after the file and the intent were checked again. The derived person, recording, deadline and extractor must equal the binding. | the probe's codes, `authorization_changed` |
 | 6 | The vector and span quality are encoded as payload version 1. | `payload_refused` |
-| 7 | `retain` seals and commits, deciding twice with fresh stamps. A consent revoked while the backend ran is refused here. | the retain codes above |
+| 7 | Under the archive lock, recheck authority and reserve the binding in the witness. Then `retain` seals and commits with two fresh stamps. | the retain codes above, a conflicting reservation or an unavailable witness |
 
 The result is `EnrollmentResult(enrolled, changed, code)` and nothing else. `enrolled` with `changed` true is
 `enrolled`, and `enrolled` with `changed` false is `already_enrolled`. It holds no vector, id, path, name or key.
@@ -72,7 +72,8 @@ The result is `EnrollmentResult(enrolled, changed, code)` and nothing else. `enr
 ## Identity, retries and no resurrection
 
 - The caller chooses `reference_id` (`vrr_` plus 32 random hex digits) and reuses it for a retry. A retry after
-  a lost reply or a restart returns `already_enrolled`, and the backend is not called again.
+  commit returns `already_enrolled` without running the backend again. If only the reservation committed,
+  retry the same binding to derive the reference again with fresh checks.
 - The same id with another binding is `reference_id_conflict`. A tombstoned id is `reference_ended`.
 - One intent yields at most one reference. After a stop, a new consent does not let the same intent enroll again
   (`intent_already_used`). A new reference needs a new grant, a new derivation, a valid consent and a new id, as
@@ -116,8 +117,9 @@ to preview the affected references before applying stops.
 
 - Archive edits and individual stops are separate operations. An operator must publish the stop before restoring
   an older archive. The witness still enforces revocations of retention consent independently.
-- **Intent reuse is detected only from this store's rows.** A store rebuilt from nothing has no rows. The old
-  consent stays stopped through the witness, but a new consent could then enroll the old intent again.
+- New enrollments check the separate [reservation record](voice-reference-revocation-witness.md#compatibility-and-recovery)
+  before derivation and before committing. This also works against a rebuilt store. Older enrollments are not
+  backfilled. If a restore loses their metadata, require a new intent and a new reference id.
 - No production caller, setting or opt-in flow. Wiring this into the service needs its own review and its own
   default-off persistence setting, as the reuse policy requires.
 - The maximum period of consent B is still an open question, so only an expiry in the future is required.

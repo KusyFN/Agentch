@@ -36,13 +36,19 @@ or deployment step, and it never reads the main Agentch database, a recording ar
 
 ### Compatibility and recovery
 
-Opening an existing file or revoking consent leaves the original schema intact. The first explicit reference
-end adds `wtn_reference_ends` and its triggers in the same transaction as the stops. Older readers refuse this
-extended schema. To roll back, disable the pilot and keep the latest witness separate. Use a compatible reader
-to replay stops before resuming. Never drop the extension or replace the witness with an older copy.
+Opening an existing file or revoking consent leaves the original schema intact. The first new enrollment
+adds `wtn_reservations` before the store commit. The first explicit individual end adds `wtn_reference_ends`
+and its triggers in the same transaction as the stops. Older readers refuse unknown extensions. To roll back,
+disable the pilot and keep the latest witness separate. Use a compatible reader to replay stops before resuming.
+Never drop an extension or replace the witness with an older copy.
+
+The separate append-only reservations hold a position, digests of the intent id, reference id and complete
+binding metadata, and a chain digest. They hold no plaintext id, audio, vector, text or key. Treat the digests
+as private. At 100,000 reservations new bindings are refused. Retries of the same binding and consent
+revocation remain possible. Reservations do not advance the stop checkpoint or grant consent.
 
 After an uncertain publication, replay first, then select again from live references. When rebuilding a store
-from scratch against an extended witness, replay starts at genesis so a missing id cannot be reused. This
+from scratch against a witness containing individual ends, replay starts at genesis so a missing id cannot be reused. This
 removes active envelopes logically. Old SQLite pages, backups and copies need separate retention controls.
 
 Every witness operation runs in one short SQLite transaction with the rollback journal (WAL is refused) and

@@ -93,7 +93,9 @@ docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --b
 
 合成音声で同じ架空の人物の見本を別々の録音2本から登録し、[`voice-reference-pilot review-recording`](docs/voice-reference-pilot.ja.md#6c-話者や時刻を指定せずに次の録音を調べる) で次の録音を調べます。長い録音の話者ラベルのない発話も最長15秒に区切り、元の録音での位置と、候補があれば人物IDを返します。文字起こしは再実行しません。試験後はコマンドの利用を止め、試験用の同意を取り消して見本を削除します。実際の会話では未検証です。
 
-[`voice-reference-pilot purge-references`](docs/voice-reference-pilot.ja.md#7b-期限が切れた見本や利用を停止した見本を削除する) で、音声か同意の期限が切れた見本の件数を確認できます。`--include-ended` を付けると訂正や削除も確認します。見本ごとの利用停止を記録し、暗号化した見本を削除するには、手動で `--apply` を指定します。旧版は拡張後の停止記録を開けません。
+登録前に[停止記録の互換性](docs/voice-reference-revocation-witness.ja.md#互換性と復旧)を確認してください。新しい見本の登録か見本ごとの利用停止を初めて行うと、記録用のファイルを拡張します。旧版では開けません。保存先を復元しても、同じ許可で別の見本を登録できないよう、登録の履歴を別に残します。
+
+[`voice-reference-pilot purge-references`](docs/voice-reference-pilot.ja.md#7b-期限が切れた見本や利用を停止した見本を削除する) で、音声か同意の期限が切れた見本の件数を確認できます。`--include-ended` を付けると訂正や削除も確認します。見本ごとの利用停止を記録し、暗号化した見本を削除するには、手動で `--apply` を指定します。
 
 ### 発話保持VADモード（オプトイン、実験的）
 

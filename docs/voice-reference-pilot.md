@@ -115,8 +115,13 @@ agentch voice-reference-pilot enroll --config pilot.json \
   --intent vri_... --confirm-intent vri_... --consent-id vrc_... --reference-id vrr_...
 ```
 
-To retry after an error or a lost reply, run the same command with the same `--reference-id`: the answer is
-`already_enrolled`. One intent yields at most one reference. Each step replays missing witness stops before it writes.
+One intent yields at most one reference. Enrollment checks the [witness](voice-reference-revocation-witness.md#compatibility-and-recovery)
+before reading audio. The first new enrollment extends the witness. Check compatibility and recovery before
+enrolling because older versions will refuse this file.
+
+After an error or lost reply, run the same command with the same `--reference-id`. An existing reference returns
+`already_enrolled`. If the reservation committed but the store write failed, only the same binding can retry.
+Derivation still requires current authorization and consent. Enrollment replays missing stops first.
 
 ## 6. Ask for a candidate (read-only)
 

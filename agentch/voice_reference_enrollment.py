@@ -1,7 +1,7 @@
 """Bounded enrollment of one human-confirmed voice span into the encrypted reference store (Issue #66, library only).
 
 Nothing in the worker, API, MCP server or scheduler imports this module; only the default-off operator pilot
-(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route, schema,
+(``agentch voice-reference-pilot``, agentch/voice_reference_pilot.py) does. It adds no setting, route, archive schema,
 default or dependency, and it needs the optional ``voice-references`` extra through the store. It never links,
 names or relabels a speaker.
 
@@ -24,8 +24,10 @@ under ONE explicitly named, already registered consent B (``vrc_``):
    is read.
 5. :func:`agentch.voice_reference_probe.derive_reference_embedding` derives the vector from the writer-attested span
    and re-checks the intent and the file afterwards.
-6. The vector and the span quality are encoded as payload version 1 and :meth:`ReferenceStore.retain` seals and
-   commits them, deciding twice with fresh stamps. A consent revoked while the backend ran is refused here.
+6. The vector and the span quality are encoded as payload version 1. Under the archive lock the caller rechecks
+   eligibility, reserves the binding in the independent witness, and calls :meth:`ReferenceStore.retain`.
+   It seals and commits the payload, deciding twice with fresh stamps. A failed store commit leaves the
+   reservation in place. A retry still needs fresh authorization, a valid consent and the same binding.
 
 The result holds only ``enrolled``, ``changed`` and one fixed code. It never carries a vector, id, path, name or key.
 Only database errors, store open errors and interrupts propagate; malformed caller input raises before anything is
@@ -153,6 +155,9 @@ def _enroll(
 
     if _already_enrolled(store, binding):
         return EnrollmentResult(enrolled=True, changed=False, code=ALREADY_ENROLLED)
+    conflict = store.enrollment_witness.enrollment_conflict(binding)
+    if conflict:
+        raise _Refused(conflict)
     preflight = store.preflight_retain(binding)
     if not preflight.allowed:
         raise _Refused(preflight.code)
@@ -178,6 +183,15 @@ def _enroll(
             raise _Refused("authorization_changed")
         if _already_enrolled(store, binding):
             return EnrollmentResult(enrolled=True, changed=False, code=ALREADY_ENROLLED)
+        # A restored store can predate the original enrollment. Reserve the binding in the independent
+        # witness before the store commit. A crash in between permits only a retry of this exact binding.
+        head = store.applied_checkpoint()
+        preflight = store.preflight_retain(binding)
+        if not preflight.allowed:
+            raise _Refused(preflight.code)
+        conflict = store.enrollment_witness.reserve_enrollment(binding, expected_head=head)
+        if conflict:
+            raise _Refused(conflict)
         decision = store.retain(binding, payload, key=key, key_id=key_id)
     del payload
     if decision.allowed:

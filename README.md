@@ -93,7 +93,9 @@ An [operator pilot](docs/voice-reference-pilot.md) can keep encrypted voice refe
 
 For generated fixtures, run [`voice-reference-pilot review-recording`](docs/voice-reference-pilot.md#6c-review-a-later-recording-without-choosing-a-speaker-or-time-range) after enrolling two recordings of the same synthetic person. The command checks a later recording in windows of up to 15 s, including unlabelled segments of long recordings. It returns the exact original offsets and a provisional person ID when available. It never repeats transcription. Stop running the command and revoke test consent to remove the examples. Real conversations remain unverified.
 
-Use [`voice-reference-pilot purge-references`](docs/voice-reference-pilot.md#7b-remove-expired-or-ended-references) to count references past the audio or consent deadline. Add `--include-ended` to check corrections and erasures. Only `--apply` records individual stops and deletes encrypted references. This is a manual step. Older versions cannot open the extended witness.
+Before enrolling, check [witness compatibility](docs/voice-reference-revocation-witness.md#compatibility-and-recovery). The first new enrollment or individual stop extends the file. Older versions cannot open it. A separate record prevents reusing one grant for a different reference after restoring the store.
+
+Use [`voice-reference-pilot purge-references`](docs/voice-reference-pilot.md#7b-remove-expired-or-ended-references) to count references past the audio or consent deadline. Add `--include-ended` to check corrections and erasures. Only `--apply` records individual stops and deletes encrypted references. This is a manual step.
 
 ### Speech-preserving VAD mode (opt-in, experimental)
 

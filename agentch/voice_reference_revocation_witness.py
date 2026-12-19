@@ -9,7 +9,8 @@ What it is
 One SQLite file, :data:`WITNESS_FILENAME`, in a directory the caller names explicitly. The directory must be a real
 directory (not a symbolic link) owned by the current user, not writable by group or others, and disjoint from the
 reference store's directory: neither may contain the other. The file holds the store id, a random witness nonce
-and an append-only chain of published stops for whole consents or individual references.
+and an append-only chain of published stops for whole consents or individual references. A separate
+append-only set of enrollment reservations prevents reuse of an intent lost from an older store backup.
 
 * :func:`initialize_revocation_witness` creates the file once. :func:`open_revocation_witness` opens it read-write,
   never creates or repairs it, and verifies the schema, the store id and the whole chain.
@@ -53,6 +54,8 @@ from agentch.voice_reference_eligibility import (
     REFERENCE_ID_PATTERN,
     EndedReason,
     LedgerCheckpoint,
+    ReferenceBinding,
+    _check_reference,
     _checkpoint_is_well_formed,
     _is_ms,
 )
@@ -72,6 +75,7 @@ STOP_KIND_CONSENT_REVOKED = "consent_revoked"
 STOP_KIND_REFERENCE_ENDED = "reference_ended"
 # Proposed bounds, not decided for production: total stops one witness accepts, and stops one read returns.
 MAX_WITNESS_STOPS = 100_000
+MAX_ENROLLMENT_RESERVATIONS = 100_000
 MAX_STOPS_PER_READ = 1_000
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 MAX_BUSY_TIMEOUT_MS = 60_000
@@ -139,6 +143,23 @@ _MIXED_JOURNAL = (
     + " UNION ALL SELECT sequence, NULL, 'reference_ended', NULL, published_at_ms, previous_digest, digest,"
     " reference_id, reason FROM wtn_reference_ends"
 )
+
+# Reservations do not consume stop sequence numbers or modify the store's applied checkpoint.
+# No plaintext identifier, voice feature or audio is required to check a repeated binding.
+_RESERVATION_OBJECTS = (
+    ("table", "wtn_reservations",
+     "CREATE TABLE wtn_reservations (position INTEGER PRIMARY KEY CHECK (position >= 1),"
+     " intent_tag TEXT NOT NULL UNIQUE, reference_tag TEXT NOT NULL UNIQUE,"
+     " binding_tag TEXT NOT NULL, digest TEXT NOT NULL UNIQUE)"),
+    ("trigger", "wtn_reservations_no_update",
+     "CREATE TRIGGER wtn_reservations_no_update BEFORE UPDATE ON wtn_reservations"
+     " BEGIN SELECT RAISE(ABORT, 'enrollment reservations are append-only'); END"),
+    ("trigger", "wtn_reservations_no_delete",
+     "CREATE TRIGGER wtn_reservations_no_delete BEFORE DELETE ON wtn_reservations"
+     " BEGIN SELECT RAISE(ABORT, 'enrollment reservations are append-only'); END"),
+)
+_RESERVATION_SCHEMA = frozenset(_RESERVATION_OBJECTS)
+_HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class WitnessError(RuntimeError):
@@ -267,6 +288,7 @@ class RevocationWitness:
         self._meta: tuple | None = None          # the identity row seen at open; must never change
         self._verified: _ChainPoint | None = None  # the newest head this handle has verified
         self._journal = _CONSENT_JOURNAL  # selected anew from the exact schema inside each transaction
+        self._reservation_head: tuple[int, str] | None = None
 
     @property
     def store_id(self) -> str:
@@ -337,6 +359,75 @@ class RevocationWitness:
         with self._transaction("BEGIN DEFERRED"):
             self._verify()
             return self._find("consent_id", consent_id)
+
+    # --- one-use derivation intents --------------------------------------------------------------------------------
+
+    def enrollment_conflict(self, binding: ReferenceBinding) -> str | None:
+        """Return a conflict code before derivation, or None for a new or identical binding."""
+        _check_reference("binding", binding)
+        with self._transaction("BEGIN DEFERRED"):
+            self._verify()
+            conflict, _ = self._reservation_status(self._reservation_tags(binding))
+            return conflict
+
+    def reserve_enrollment(self, binding: ReferenceBinding, *, expected_head: LedgerCheckpoint) -> str | None:
+        """Bind an intent and reference permanently. Returns a conflict code or None on success or exact retry.
+
+        Called under the enrollment writer's archive lock only after derivation and fresh authorization checks.
+        The reservation survives a later failed store write. It never grants permission to retain a reference.
+        """
+        if not _checkpoint_is_well_formed(expected_head):
+            raise ValueError("expected_head must be a well-formed LedgerCheckpoint")
+        _check_reference("binding", binding)
+        tags = self._reservation_tags(binding)
+        with self._transaction("BEGIN IMMEDIATE"):
+            head = self._verify()
+            current = LedgerCheckpoint(head.sequence, head.digest)
+            if current != expected_head:
+                raise StaleWitnessHead(current)
+            conflict, reserved = self._reservation_status(tags)
+            if conflict or reserved:
+                return conflict
+            if self._reservation_head is None:
+                for _, _, statement in _RESERVATION_OBJECTS:
+                    self._conn.execute(statement)
+                previous = (0, self._point_at(0).digest)
+            else:
+                previous = self._reservation_head
+            position = previous[0] + 1
+            if position > MAX_ENROLLMENT_RESERVATIONS:
+                raise WitnessError("witness holds the maximum number of enrollment reservations")
+            digest = _reservation_digest(position, tags, previous[1])
+            self._conn.execute("INSERT INTO wtn_reservations VALUES (?, ?, ?, ?, ?)", (position, *tags, digest))
+        self._reservation_head = position, digest
+        return None
+
+    def _reservation_tags(self, binding: ReferenceBinding) -> tuple[str, str, str]:
+        def tag(kind: str, value: object) -> str:
+            return _digest({"kind": kind, "store_id": self._store_id, "value": value})
+
+        # Explicit fields keep the on-disk representation stable if the Python dataclass gains fields.
+        metadata = {
+            "version": 1, "intent": binding.source_intent_id, "reference": binding.reference_id,
+            "person": binding.person_id, "consent": binding.consent_id, "recording": binding.source_recording_id,
+            "deadline_ms": binding.audio_deadline_ms, "extractor": binding.extractor.namespace,
+            "fingerprint": binding.extractor.fingerprint, "dimension": binding.extractor.dimension,
+        }
+        return tag("intent", binding.source_intent_id), tag("reference", binding.reference_id), tag("binding", metadata)
+
+    def _reservation_status(self, tags: tuple[str, str, str]) -> tuple[str | None, bool]:
+        if self._reservation_head is None:
+            return None, False
+        intent, reference, binding = tags
+        row = self._conn.execute("SELECT intent_tag, binding_tag FROM wtn_reservations WHERE reference_tag = ?",
+                                 (reference,)).fetchone()
+        if row is not None:
+            if row != (intent, binding):
+                return "reference_id_conflict", False
+            return None, True
+        if self._conn.execute("SELECT 1 FROM wtn_reservations WHERE intent_tag = ?", (intent,)).fetchone():
+            return "intent_already_used", False
+        return None, False
 
     # --- publication ----------------------------------------------------------------------------------------------
 
@@ -466,6 +557,11 @@ class RevocationWitness:
         """
         objects = set(self._conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
+        reservations = _RESERVATION_SCHEMA <= objects
+        if reservations:
+            objects -= _RESERVATION_SCHEMA
+        elif self._reservation_head is not None:
+            raise WitnessError("witness lost enrollment reservations while open")
         if objects == _EXTENDED_OBJECTS:
             self._journal = _MIXED_JOURNAL
         elif objects == _EXPECTED_OBJECTS:
@@ -483,6 +579,8 @@ class RevocationWitness:
             raise WitnessError("witness genesis is malformed")
         if self._meta is not None and meta[0] != self._meta:
             raise WitnessError("witness was replaced while open")
+        if reservations:
+            self._verify_reservations(genesis)
         start = self._verified or _ChainPoint(0, genesis, initialized_at_ms)
         last = self._conn.execute("SELECT max(sequence) FROM wtn_stops").fetchone()[0] or 0
         if self._journal == _MIXED_JOURNAL:
@@ -508,6 +606,24 @@ class RevocationWitness:
             raise WitnessError("witness stop chain is malformed")
         self._meta, self._verified = meta[0], point
         return point
+
+    def _verify_reservations(self, genesis: str) -> None:
+        position, previous = self._reservation_head or (0, genesis)
+        last = self._conn.execute("SELECT max(position) FROM wtn_reservations").fetchone()[0]
+        if last is None or last < position or last > MAX_ENROLLMENT_RESERVATIONS:
+            raise WitnessError("invalid enrollment reservation count")
+        if position:
+            row = self._conn.execute("SELECT digest FROM wtn_reservations WHERE position = ?", (position,)).fetchone()
+            if row != (previous,):
+                raise WitnessError("enrollment reservations were replaced while open")
+        for row in self._conn.execute("SELECT position, intent_tag, reference_tag, binding_tag, digest"
+                                      " FROM wtn_reservations WHERE position > ? ORDER BY position", (position,)):
+            tags = row[1:4]
+            if (row[0] != position + 1 or not all(isinstance(t, str) and _HEX_DIGEST.fullmatch(t) for t in tags)
+                    or row[4] != _reservation_digest(row[0], tags, previous)):
+                raise WitnessError("invalid enrollment reservation chain")
+            position, previous = row[0], row[4]
+        self._reservation_head = position, previous
 
     def _point_at(self, sequence: int) -> _ChainPoint:
         """The chain point at a sequence the caller has just verified to be at or below the head."""
@@ -676,6 +792,10 @@ def _end_digest(store_id: str, sequence: int, reference_id: str, reason: str, pu
     return _digest({"kind": STOP_KIND_REFERENCE_ENDED, "store_id": store_id, "sequence": sequence,
                     "reference_id": reference_id, "reason": reason, "published_at_ms": published_at_ms,
                     "previous_digest": previous_digest})
+
+
+def _reservation_digest(position: int, tags: tuple[str, str, str], previous: str) -> str:
+    return _digest({"kind": "enrollment", "position": position, "tags": tags, "previous_digest": previous})
 
 
 def _read_clock(clock_ms: Callable[[], int]) -> int:
