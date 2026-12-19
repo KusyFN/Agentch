@@ -1,10 +1,7 @@
-"""Offline voice-match *preview* against human-confirmed people (Issue #66 building block, not wired in).
+"""Offline voice-match *preview* against human-confirmed people (Issue #66).
 
-Pure in-process function. Nothing in the worker, API, MCP server, database, CLI or diarizer calls
-it; it adds no flag, config, model, download or persistence, and it changes no default behaviour.
-It never computes an embedding: the caller passes already-extracted, fixed-length feature vectors
-(in tests: hand-made synthetic vectors). Whether a real extractor and enrollment flow will exist is
-a separate, human-reviewed decision (see docs/voice-match-preview.md).
+Pure in-process functions. The operator pilot passes already-extracted feature vectors.
+Neither preview writes links, labels, profiles or task assignments.
 
 Inputs
 ------
@@ -165,6 +162,7 @@ Reason = Literal[
     "below_similarity_threshold",
     "insufficient_support",
     "margin_below_threshold",
+    "outside_reference_agreement",
 ]
 
 
@@ -280,6 +278,45 @@ def preview_voice_match(
     for an unusable query vector. Bad templates are excluded and counted instead, so one broken
     stored sample cannot block every other comparison. Has no side effects.
     """
+    return _preview(query, templates, thresholds, require_agreement=False)
+
+
+def preview_recording_match(
+    query: QueryVoice, templates: Sequence[ConfirmedVoiceTemplate],
+) -> VoiceMatchPreview:
+    """For automatically selected spans, abstain outside the winner's observed agreement.
+
+    The caller must first screen the query audio and verify the full reference set.
+    This heuristic intentionally misses genuine matches. It cannot identify a person
+    or rule out an unregistered speaker, even if the result is a candidate.
+    """
+    return _preview(query, templates, None, require_agreement=True)
+
+
+def _reference_agreement(recordings: dict[str, np.ndarray]) -> float:
+    """Mean cosine of all pairs of usable recording directions, in linear space and time."""
+    total = None
+    count = 0
+    for recording_id in sorted(recordings):
+        direction = recordings[recording_id]
+        norm = float(np.linalg.norm(direction))
+        if norm >= MIN_VECTOR_NORM:
+            unit = direction / norm
+            total = unit if total is None else total + unit
+            count += 1
+    if total is None or count < 2:
+        return 0.0
+    # Squared norm of the sum = n unit self-products + n*(n-1) cross-products.
+    return _score((np.dot(total, total) - count) / (count * (count - 1)))
+
+
+def _preview(
+    query: QueryVoice,
+    templates: Sequence[ConfirmedVoiceTemplate],
+    thresholds: MatchThresholds | None,
+    *,
+    require_agreement: bool,
+) -> VoiceMatchPreview:
     thresholds = MatchThresholds() if thresholds is None else thresholds
     if not isinstance(thresholds, MatchThresholds):
         raise VoiceMatchInputError("thresholds must be MatchThresholds")
@@ -417,4 +454,8 @@ def preview_voice_match(
         return result("unknown", "insufficient_support", margin=margin)
     if margin <= 0.0 or margin < thresholds.min_margin:
         return result("unknown", "margin_below_threshold", margin=margin)
+    if require_agreement:
+        agreement = _reference_agreement(sums[top_person])
+        if agreement < thresholds.min_similarity or top_score < agreement:
+            return result("unknown", "outside_reference_agreement", margin=margin)
     return result("candidate", "passed_all_gates", top_person, margin)

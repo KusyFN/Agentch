@@ -420,3 +420,43 @@ def test_conflicting_vector_for_the_same_sample_never_depends_on_order():
     assert forward == backward
     assert forward.reason == "insufficient_support"
     assert dict(forward.excluded) == {"conflicting_sample": 2}
+
+
+def test_automatic_review_withholds_a_lookalike_when_only_the_wrong_person_is_enrolled():
+    from agentch.voice_match_preview import preview_recording_match
+
+    references = two_people()[:2]
+    similar_voice = query(axis(0.94, 0.34))
+    assert preview_voice_match(similar_voice, references).candidate_person_id == ALPHA
+    result = preview_recording_match(similar_voice, references)
+    assert (result.candidate_person_id, result.reason) == (None, "outside_reference_agreement")
+
+
+def test_automatic_review_never_uses_inconsistent_examples_to_lower_the_similarity_bar():
+    from agentch.voice_match_preview import preview_recording_match
+
+    references = [
+        template(ALPHA, "rec_1", axis(0.8, 0.6), "first"),
+        template(ALPHA, "rec_2", axis(0.8, -0.6), "second"),
+    ]
+    assert preview_voice_match(query(axis(1)), references).candidate_person_id == ALPHA
+    result = preview_recording_match(query(axis(1)), references)
+    assert result.outcome == "unknown" and result.reason == "outside_reference_agreement"
+
+
+def test_automatic_review_uses_one_direction_per_recording_and_keeps_other_people_in_competition():
+    from agentch.voice_match_preview import preview_recording_match
+
+    references = [
+        template(ALPHA, "rec_1", axis(0.8, 0.6), "first"),
+        template(ALPHA, "rec_1", axis(0.8, -0.6), "second"),
+        template(ALPHA, "rec_2", axis(1, 0.1), "third"),
+        template(ALPHA, "rec_3", axis(1, -0.1), "fourth"),
+    ]
+    result = preview_recording_match(query(axis(1)), references)
+    assert result.candidate_person_id == ALPHA
+    assert result.top_support_recordings == 3 and result.requires_human_confirmation
+    assert result == preview_recording_match(query(axis(1)), references[::-1])
+    assert preview_recording_match(query(axis(0.95, 0.31)), references).outcome == "unknown"
+    references.append(template(BETA, "rec_4", axis(1, 0.2), "rival"))
+    assert preview_recording_match(query(axis(1)), references).reason == "margin_below_threshold"
