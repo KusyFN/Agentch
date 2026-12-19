@@ -77,7 +77,9 @@ def _request(args: Page) -> tuple[str, Page] | None:
             raise ValueError("conflicting topics")
         # A dated, specific question is passed to the same literal/variant matcher.
         topic = question if "買" in phrase or "購入" in phrase else phrase
-    return "recall_day", {**scope, "day": day, **({"q": topic} if topic else {})}
+    if topic:
+        return "recall_day", {**scope, "day": day, "q": topic, "view": "highlights", "limit": _MAX_QUOTES}
+    return "recall_day", {**scope, "day": day}
 
 
 def _moment(value: str) -> datetime:
@@ -234,12 +236,13 @@ def _compose(name: str, params: Page, page: Page) -> Page:
             day = _validate_day(page, params)
             heading = f"{day}（日本時間）の発言"
             pinned = {**params, "day": day}
-            if params.get("view") == "brief":
-                items = _short_day(page)
+            if params.get("view") in ("brief", "highlights"):
+                items = _short_day(page) if params["view"] == "brief" else page["results"]
                 omitted = page["eligible_segments"] - len(items)
                 if omitted:
                     notes.append(f"ほかに{omitted}区間を省略しました。")
                     del pinned["view"]
+                    pinned.pop("limit", None)
                     more = {"name": name, "arguments": pinned}
             else:
                 items = page["results"][:_MAX_QUOTES]

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import re
 import sqlite3
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
@@ -105,6 +106,65 @@ class Match:
     anchor: str = ""
 
 
+@dataclass(frozen=True, order=True)
+class Highlight:
+    spoken_ms: int
+    segment_id: int
+    match: Match = field(compare=False)
+
+
+class TopicHighlights:
+    """Bounded selection across the whole day, shared by live queries and complete saved pages.
+
+    Compare absolute speech windows because overlapping recordings need not arrive in
+    chronological order. Keep only ids and anchors, never an unbounded list of quotations.
+    """
+
+    def __init__(self, limit: int, terms: list[str]) -> None:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid highlight limit")
+        self.limit = limit
+        self.eligible = 0
+        self._purchase = any(_PURCHASE.fullmatch(term) for term in terms)
+        self._first: dict[str, Highlight] = {}
+        self._last: dict[str, Highlight] = {}
+        self._recent: list[tuple[bool, Highlight]] = []
+
+    def consider(self, segment_id: int, spoken_ms: int, match: Match, text: str) -> None:
+        self.eligible += 1
+        entry = Highlight(spoken_ms, segment_id, match)
+        group = match.kind if match.kind in {"context", "later_item", "later_unspecified"} else "direct"
+        self._first[group] = min(self._first.get(group, entry), entry)
+        self._last[group] = max(self._last.get(group, entry), entry)
+        if self._purchase and group == "direct" and re.search(_OUTCOME, text):
+            self._last["outcome"] = max(self._last.get("outcome", entry), entry)
+        if self._purchase and group == "context" and _BARE_REPORT.fullmatch(normalize_for_search(text).strip()):
+            # This may precede the plan or concern something else. Preserve the
+            # context label rather than treating it as a linked follow-up.
+            self._last["remark"] = max(self._last.get("remark", entry), entry)
+        # Plain neighbors fill spare slots only after the actual matches.
+        candidate = (group != "context", entry)
+        if len(self._recent) < self.limit:
+            heapq.heappush(self._recent, candidate)
+        else:
+            heapq.heappushpop(self._recent, candidate)
+
+    def selected(self) -> list[Highlight]:
+        # Keep the first direct evidence alongside the last named report. A bare
+        # report must never push a named one out of the answer.
+        priority = [
+            self._last.get("later_item"),
+            self._last.get("outcome"),
+            self._first.get("direct") if "later_item" in self._last or "outcome" in self._last else None,
+            self._last.get("direct"), self._first.get("direct"),
+            self._first.get("later_item"), self._last.get("later_unspecified"),
+            self._last.get("remark"),
+        ]
+        priority.extend(item for _, item in sorted(self._recent, reverse=True))
+        distinct = dict.fromkeys(item for item in priority if item is not None)
+        return sorted(list(distinct)[:self.limit])
+
+
 class Matcher:
     def __init__(self, terms: list[str]) -> None:
         self.terms = [(term, _kana_variant(term)) for term in terms]
@@ -182,7 +242,11 @@ def with_context(rows: Iterable[_Row], matcher: Matcher) -> Iterator[tuple[_Row,
         close = previous is not None and row["start_ms"] - previous["end_ms"] <= MAX_GAP_MS
         if hit and close and previous is not None and not emitted:
             yield previous, Match("context")
-        selected = hit or (Match("context") if previous_hit and close else matcher.later_report(row))
+        selected = hit or matcher.later_report(row)
+        if previous_hit and close and (not selected or selected.kind == "later_unspecified"):
+            # Preserve the neighbor label for a bare remark, but do not discard
+            # the stronger link of a report explicitly naming the planned item.
+            selected = Match("context")
         emitted = selected is not None
         if selected:
             yield row, selected

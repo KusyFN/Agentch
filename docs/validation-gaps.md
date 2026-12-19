@@ -118,10 +118,10 @@ Each strategy ran 30 times after one warm-up on macOS arm64 with Python 3.12.13.
 
 | Method on the same build | Reads | Searches | Missing / 11 | Median ms | p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Original request sequence | 8 | 2 | 2 | 16.27 | 17.37 |
-| Daily recall, no saved overview | 3 | 3 | 0 | 6.22 | 7.29 |
-| Validated in-memory excerpts | 3 | 0 | 0 | 5.59 | 6.83 |
-| Japanese answers with validated excerpts | 3 | 0 | 0 | 6.04 | 6.34 |
+| Original request sequence | 8 | 2 | 2 | 16.95 | 18.00 |
+| Daily recall, no saved overview | 3 | 3 | 0 | 6.37 | 6.77 |
+| Validated in-memory excerpts | 3 | 0 | 0 | 5.68 | 6.57 |
+| Japanese answers with validated excerpts | 3 | 0 | 0 | 6.06 | 7.16 |
 
 As a control, putting the same test file on a clean export of `40629be` and setting
 `AGENTCH_RECALL_BENCHMARK=legacy` yielded 8 reads, 2 searches, 2/11 missing, median
@@ -130,6 +130,26 @@ They exclude process startup,
 transport, remote assistants and model latency. Timing is descriptive only. The separate
 `tests/test_japanese_answers.py` checks speaker attribution, overnight recordings, open
 promises, omissions, bad evidence and server restoration.
+
+### Finding later reports in a busy topic
+
+Run `AGENTCH_HIGHLIGHT_BENCHMARK=all python -m pytest -qs tests/test_topic_highlights.py -k compare_short`.
+For the control, copy that test file to a clean export of `a993e92` and use `legacy` in place of
+`all`. The question is `今日ソラマードで牛乳買った？`. The three required quotes are a plan, a
+failed attempt and a later report naming milk. An unspecified remark counts as none of them.
+Both versions answer with at most eight quotes. The same TestClient setup and 30 measured
+rounds as above include MCP serialization. Each round makes one read. The 16-hit case validates
+a complete saved brief. The 46-hit case needs one search because the saved brief omits quotes.
+
+| Hits | Selection | Searches | Missing / 3 | Median ms | p95 ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | First eight | 0 | 2 | 2.32 | 3.11 |
+| 16 | Highlights | 0 | 0 | 2.33 | 2.93 |
+| 46 | First eight | 1 | 2 | 3.56 | 3.80 |
+| 46 | Highlights | 1 | 0 | 3.40 | 3.82 |
+
+The gain here is coverage in one read. Timing differences are too small to claim a speedup.
+The selection can still omit intermediate decisions. Follow `more` to review all matching sources.
 
 ### Other search and task limits
 
