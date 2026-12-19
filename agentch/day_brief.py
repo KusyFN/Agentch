@@ -37,21 +37,21 @@ class DayBrief:
 
     def consider(self, row: sqlite3.Row) -> None:
         spoken_ms = row["occurred_at_ms"] + row["chunk_start_ms"]
+        self.consider_quote(row["segment_id"], spoken_ms, row["text"], is_self=bool(row["speaker_is_self"]))
+
+    def consider_quote(self, segment_id: int, spoken_ms: int, text: str, *, is_self: bool) -> None:
+        """Use the same hourly selection for a shorter display of already validated excerpts."""
         hour = (spoken_ms - self.start_ms) // _HOUR_MS
         self.eligible += 1
         choices = self._hours.setdefault(hour, [])
-        priority = (
-            not has_playback_cue(row["text"]),
-            bool(_ACTIVITY.search(row["text"])),
-            bool(row["speaker_is_self"]),
-        )
-        choice = _Choice(priority, spoken_ms, row["segment_id"])
+        priority = (not has_playback_cue(text), bool(_ACTIVITY.search(text)), is_self)
+        choice = _Choice(priority, spoken_ms, segment_id)
         if len(choices) < self.limit:
             heapq.heappush(choices, choice)
         else:
             heapq.heappushpop(choices, choice)
 
-    def _selected(self) -> list[_Choice]:
+    def selected_ids(self) -> list[int]:
         """One slot per active hour per round. Spread a partial round across the remaining hours."""
         queues = [sorted(self._hours[hour]) for hour in sorted(self._hours)]
         chosen = []
@@ -68,14 +68,14 @@ class DayBrief:
                     index = round(step * (len(queues) - 1) / (left - 1))
                     chosen.append(queues[index].pop())
             break
-        return sorted(chosen, key=lambda c: (c.spoken_ms, c.segment_id))
+        return [c.segment_id for c in sorted(chosen, key=lambda c: (c.spoken_ms, c.segment_id))]
 
     def excerpts(self, conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, str]]:
-        chosen = self._selected()
-        rows = queries.selected_segments(conn, [c.segment_id for c in chosen])
+        chosen = self.selected_ids()
+        rows = queries.selected_segments(conn, chosen)
         excerpts = []
-        for choice in chosen:
-            row = rows[choice.segment_id]
+        for segment_id in chosen:
+            row = rows[segment_id]
             cue = _ACTIVITY.search(row["text"])
             excerpts.append((row, cue.group() if cue else ""))
         return excerpts
