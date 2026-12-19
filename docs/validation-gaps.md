@@ -47,6 +47,27 @@ This page lists what has **not** been verified. The automated (offline) test sui
 
 ## Japanese text processing
 
+### Checking an overview on a busy day
+
+Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_day_brief.py -k comparison`.
+The 52 eligible segments include 44 early morning remarks. Four later facts of interest are
+the shopping plan, budget decision, reported purchase and document submission. Exclude
+both an undated and a previous-day recording. TestClient on macOS arm64 with Python 3.12.13,
+30 rounds after warm-up, limit 40. A read includes a version check. A search scans text.
+The saved path includes local MCP request handling. No network or model response is timed.
+
+| Read strategy | Reads | Searches | Missing / 4 | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Timeline first page | 1 | 1 | 4 | 2.77 | 3.08 |
+| Timeline both pages | 2 | 2 | 0 | 5.25 | 6.98 |
+| Fresh brief | 1 | 1 | 0 | 3.06 | 3.34 |
+| Validate saved brief | 1 | 0 | 0 | 2.26 | 2.64 |
+
+This is a fixture for checking time coverage. It cannot predict which details matter to a user.
+The brief omits 12 segments and always needs a fresh text search for a specific question here.
+
+### Other search and task limits
+
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.
 - Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_recall_comparison.py`. Three scripted questions cover a day, a plan followed by a purchase in a later recording and a one-kana store error. Four recordings on that day plus two distractors, 11 required quotations across questions. Each sample measures all three questions through in-process TestClient on macOS arm64 with Python 3.12, excluding setup and one warm-up, 30 samples. The old plan lists recordings then reads their segments, or searches literally then fetches neighbors. On `40629be` it made 8 reads (2 searches), missed 2/11, median 16.64 ms, p95 21.48 ms. Daily recall made 3 reads (3 searches), missed 0/11, median 6.23 ms, p95 6.71 ms. With the overview previously saved, 1 validation plus 2 searches missed 0/11, median 5.95 ms, p95 7.41 ms. These selected regression cases measure required quote recall. They do not measure irrelevant hits, model answers, network latency or a live assistant.
 - Task extraction uses fixed Japanese and English patterns. It will miss many phrasings and will produce some false positives. Year inference for dates like "12月15日" is a heuristic, and its basis is reported.

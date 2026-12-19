@@ -30,6 +30,7 @@ from agentch.api.views import (
     trusted_start_ms,
 )
 from agentch.config import Settings
+from agentch.day_brief import DayBrief
 from agentch.db import read_snapshot
 from agentch.follow_up_evidence import evidence_key
 from agentch.task_extraction import still_matches_deadline
@@ -57,10 +58,23 @@ def _page(items: list[Any], limit: int, offset: int) -> tuple[list[Any], int | N
     return items[:limit], (offset + limit if has_more else None)
 
 
+def _recall_excerpt(row: sqlite3.Row, hit: daily_recall.Match) -> dict[str, Any]:
+    item = segment_view(row, [hit.anchor] if hit.anchor else [])
+    if item["snippet_truncated"]:
+        extra = daily_recall.related_snippet(row["text"], item["snippet"])
+        if extra:
+            item["related_snippet"] = extra
+    item["match"] = hit.kind
+    item["recorded_at"] = iso_from_ms(row["occurred_at_ms"])
+    item["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
+    return item
+
+
 @router.get("/v1/recall")
 def recall_day(
     response: Response,
     day: str = Query(default="今日", max_length=10),
+    view: Literal["timeline", "brief"] = Query(default="timeline"),
     q: str | None = Query(default=None, min_length=1, max_length=200),
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
     limit: int = Query(default=40, ge=1, le=100),
@@ -83,35 +97,39 @@ def recall_day(
         raise api_error(422, "too_many_terms", f"Specify at most {MAX_SEARCH_TERMS} terms.")
     if known_version and (offset or terms):
         raise api_error(422, "invalid_version_scope", "Only the first overview page supports validation.")
+    if view == "brief" and (offset or terms):
+        raise api_error(422, "invalid_brief_scope", "Use the timeline for paging or topic searches.")
     body: dict[str, Any] = {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "day": calendar_day.isoformat(), "timezone": daily_recall.JST.key,
         "start": iso_from_ms(start), "end_exclusive": iso_from_ms(end), "terms": terms,
     }
     scan = daily_recall.DayScan(start, end)
+    brief = DayBrief(start, limit) if view == "brief" else None
+    if brief is not None:
+        body["view"] = view
     results = []
     matched = 0
     with read_snapshot(conn):
         sources = queries.day_sources(conn, start, end, recording_id).fetchall()
         version = None
         if not terms and offset == 0:
-            version = daily_recall.overview_version(calendar_day, recording_id, limit, sources)
+            version = daily_recall.overview_version(calendar_day, recording_id, limit, sources, brief=brief is not None)
             if version is not None and version == known_version:
                 return {**body, "version": version, "unchanged": True}
 
         for row, hit in scan.matches(conn, sources, terms):
+            if brief is not None:
+                brief.consider(row)
+                continue
             matched += 1
             if not offset < matched <= offset + limit:
                 continue
-            item = segment_view(row, [hit.anchor] if hit.anchor else [])
-            if item["snippet_truncated"]:
-                extra = daily_recall.related_snippet(row["text"], item["snippet"])
-                if extra:
-                    item["related_snippet"] = extra
-            item["match"] = hit.kind
-            item["recorded_at"] = iso_from_ms(row["occurred_at_ms"])
-            item["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
-            results.append(item)
+            results.append(_recall_excerpt(row, hit))
+        if brief is not None:
+            results = [_recall_excerpt(row, daily_recall.Match("overview", cue)) for row, cue in brief.excerpts(conn)]
+            body["eligible_segments"] = brief.eligible
+            body["omitted_segments"] = brief.eligible - len(results)
     return {
         **body, "version": version, "unchanged": False, "results": results,
         "ambiguous_segments": scan.ambiguous_segments, "next_offset": offset + limit if matched > offset + limit else None,

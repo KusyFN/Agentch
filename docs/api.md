@@ -74,7 +74,8 @@ keeps its outcome independent of these receipt counts.
 ### Daily recall
 
 `GET /v1/recall` requires a read token. MCP exposes `recall_day` with the same arguments except
-`known_version`. Start with `{"day":"昨日"}` and narrow with `q` using the **returned** ISO day.
+`known_version`. For a whole day, start with `{"day":"昨日","view":"brief"}` and narrow with `q`
+using the **returned** ISO day and the default timeline.
 Optional `recording_id` scopes a conversation. `day` defaults to `今日` and uses Asia/Tokyo,
 independently of the setting used by `/v1/search`. The UTC window is [`start`, `end_exclusive`).
 Only completed recordings with a trusted effective start qualify. Chunks crossing either boundary
@@ -88,7 +89,19 @@ A second `related_snippet` can show a later purchase or refusal within one long 
 Resolve a truncated quote through `get_segment_context`. A plan alone does not establish
 completion. Distinguish the speaker, any confirmed identity and the person acting.
 
-- With no `q`, `match=overview` provides an extractive summary in recording then segment order.
+- With no `q`, the default `view=timeline` returns excerpts in recording then segment order.
+- `view=brief` takes a single sample of up to `limit` excerpts across the day. It accepts neither
+  `q` nor nonzero `offset`. Require `view=brief` in the response, since earlier servers ignore
+  unknown options. The count `eligible_segments` covers the requested day and recording scope.
+  `omitted_segments` counts the eligible segments outside the sample. Even when `next_offset`
+  is null, a positive omitted count means the sample is incomplete. Use the timeline for detail.
+  Both views use `match=overview` and carry identical source fields.
+- The brief takes one quote per active JST hour per round. If only a few slots remain it
+  spreads them across the remaining hours, using the latest active hour for a single slot.
+  Within an hour it favors segments without playback cues, then Japanese activity words,
+  owner-marked speakers and later speech. Selection order does not imply truth or ownership.
+  It returns selected quotes in order of the containing chunk's start. An hour may lose
+  details or be omitted entirely. Neither a missing quote nor an isolated plan proves an outcome.
 - With `q` (1–200 characters, up to eight distinct whitespace-separated terms), each term needs
   a literal match or an expansion. `variant` allows kana folding and one kana edit for 4–24 kana.
   `related` expands a limited set of purchase expressions including negative reports.
@@ -98,7 +111,7 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   Pin the explicit date after midnight. Each response reads one snapshot. When combining pages,
   revalidate the first page after the walk and restart on change. No snapshot spans HTTP calls.
 - To reuse a saved first overview page, send its non-null `version` as `known_version` with the
-  same date, recording scope and limit, without a query or offset. Only `unchanged=true` with
+  same date, view, recording scope and limit, without a query or offset. Only `unchanged=true` with
   that version permits reuse. Otherwise replace the page from the response, even an empty result.
   A changed source, newly completed recording, erasure or clock move invalidates the version.
   Days with unversioned pre-feed sources always require a fresh read. Never use cached answers
