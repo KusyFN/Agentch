@@ -119,6 +119,8 @@ MCPサーバーは日別の要約を最大7ページ分メモリに保存し、�
 
 配信元と同じホストで [`agentch sync-once`](docs/operations.md#one-shot-sync-check) を実行すると、新着の有無、アップロードの不足、処理中、処理失敗、同期失敗を区別できます。受信予定件数は分かる場合だけ指定してください。MCPでは [`intake_status`](docs/api.md#intake-status) で受信件数と処理状況を確認できます。
 
+同じコマンドに [`--preview-reminders`](docs/operations.md#local-reminder-rehearsal) を付けると、本人の約束のうち、承認済みで締切が日本時間の今日か明日のものを最新の発言と照合します。手元の模擬宛先で重複を数え、実際の通知は送りません。
+
 ## ドキュメント
 
 - [アーキテクチャ](docs/architecture.md)：構成要素、データモデル、処理の流れ、設計判断
