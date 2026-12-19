@@ -249,6 +249,15 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--summary-dir", type=Path, help="private summaries subdirectory populated by sync-once")
     mcp.set_defaults(handler=_mcp)
 
+    ask = commands.add_parser(
+        "ask", help="read one Japanese question or JSON object from stdin and print a cited local answer",
+        description="Reads only from 127.0.0.1. The output contains sensitive quotes and citation IDs.",
+    )
+    ask.add_argument("--api-port", type=int, default=8080)
+    ask.add_argument("--summary-dir", type=Path, help="private summaries subdirectory populated by sync-once")
+    ask.add_argument("--json", action="store_true", help="print the structured answer with source and paging data")
+    ask.set_defaults(handler=_ask)
+
     _add_voice_reference_pilot(commands)
     return parser
 
@@ -807,6 +816,33 @@ def _manifest_apply(args: argparse.Namespace) -> int:
         print(json.dumps({"applied": False, "problems": exc.problems}, indent=2))
         return 1
     print(json.dumps({"dry_run": False, "applied": True, **report}, indent=2))
+    return 0
+
+
+def _ask(args: argparse.Namespace) -> int:
+    from agentch.answers import format_answer, parse_question_line
+    from agentch.mcp_server import McpServer
+
+    token = os.environ.get("AGENTCH_READ_TOKEN", "").strip()
+    if not token:
+        raise ConfigError("AGENTCH_READ_TOKEN must hold a read-scope token")
+    if not 1 <= args.api_port <= 65535:
+        raise ConfigError("provide a valid loopback port")
+    try:
+        question = parse_question_line(sys.stdin.readline(4097))
+    except (ValueError, RecursionError):
+        raise ConfigError("enter one question or a JSON object on one line") from None
+    try:
+        with _suppress_request_urls(), httpx.Client(
+            base_url=f"http://127.0.0.1:{args.api_port}", trust_env=False, timeout=20,
+        ) as api:
+            answer = McpServer(api, token, summary_dir=args.summary_dir).ask(question)
+        result = json.dumps(answer, ensure_ascii=False) if args.json else format_answer(answer)
+    except (httpx.HTTPError, ValueError):
+        # A transport exception can contain a question, a source id or a local path.
+        print("Could not verify this answer. Check the question, read access and local services.", file=sys.stderr)
+        return 1
+    print(result)
     return 0
 
 

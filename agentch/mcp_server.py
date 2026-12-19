@@ -540,7 +540,9 @@ class McpServer:
         path, query = request(arguments)
 
         def fetch(params: dict[str, Any]) -> dict[str, Any]:
-            response = self._client.get(path, params=params, headers={"Authorization": f"Bearer {self._read_token}"})
+            response = self._client.get(
+                path, params=params, follow_redirects=False, headers={"Authorization": f"Bearer {self._read_token}"}
+            )
             response.raise_for_status()
             if response.status_code != 200:
                 raise ValueError("expected a JSON response")

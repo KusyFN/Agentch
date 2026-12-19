@@ -135,6 +135,8 @@ The read-only MCP tool [`answer_question`](docs/api.md#short-japanese-answers) a
 
 If you know the conversation, pass `recording_id` instead of a day and topic. The tool will not guess a conversation from insufficient context. Follow `more` for additional results and use `get_segment_context` to check truncated quotes. It supports fixed questions and search terms without calling a language model to interpret arbitrary questions.
 
+To try the same questions privately on the API host, set `AGENTCH_READ_TOKEN` and run [`agentch ask`](docs/operations.md#asking-on-the-api-host). Type a Japanese question or one of the JSON examples above on standard input. The command reads only from `127.0.0.1`. The output contains sensitive transcript text and source IDs. Keep the terminal and any output files private.
+
 ### Looking up a day or a conversation
 
 For a closer look at the day's activity, call `recall_day` with `{"day":"今日","view":"brief"}`. The result draws quotes from across the day and includes a count of omitted segments (`omitted_segments`). If any are missing, leave out `view` and search for the topic or read the full timeline. A speaker's statement alone does not establish who took the action.

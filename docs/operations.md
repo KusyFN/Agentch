@@ -141,6 +141,34 @@ local run started both HTTP servers and a fresh stdio MCP process for each reque
 It checked initial sync, an unchanged poll, a correction and erasure against a
 disposable archive. This does not verify a hosted connector or a device.
 
+### Asking on the API host
+
+With the HTTP read service running and `AGENTCH_READ_TOKEN` provided in a private
+environment, run `agentch ask` and then enter one line on standard input. Use a Japanese
+question such as `今日何をした？` or one of the
+[JSON requests](api.md#short-japanese-answers). Keep the question out of shell
+arguments and shell history. The answer includes **sensitive plaintext** and source
+IDs. Do not direct it to a shared terminal, CI log or messaging service.
+
+- `agentch ask --json` returns the structured answer including `sources`, `retrieval`
+  and the optional next MCP call in `more`. Plain output shows recording starts
+  and speech windows in Japan time, with stable relative offsets even if the
+  recording date is unknown.
+- To reuse summaries, run
+  `agentch ask --summary-dir "$HOME/.agentch-reader/summaries" --json` and type a
+  question. Use the same `--api-port` as the poll (default 8080). Only the main API
+  on `127.0.0.1` is used. Neither `AGENTCH_API_URL` nor proxy environment variables
+  select this command's destination. The feed credential is unnecessary.
+- Exit 0 includes valid `no_evidence` and `needs_context` replies. Exit 2 means a
+  configuration or input format problem. Exit 1 means the question or its evidence
+  could not be verified. Check the read credential, server version and summary
+  directory before retrying. The command does not send reminders or create a cache.
+  Stop using it to roll back.
+
+In a disposable loopback check, separate API, feed, synchronization and question
+processes read synthetic text, reused a saved day, retrieved a correction before
+the next poll and stopped returning erased text. This does not test a hosted assistant.
+
 ### Restoring a server with a surviving reader
 
 Upgrade the server and run `sync-once --refresh-summaries` before enabling the new
