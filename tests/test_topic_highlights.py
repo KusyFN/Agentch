@@ -6,6 +6,7 @@ from time import perf_counter
 
 import pytest
 from conftest import standard_wav, texts_script
+from conversation_fixture import record_turns
 from test_daily_memory import call
 from test_daily_recall import PATH, TODAY, recall
 from test_japanese_answers import ask, reader
@@ -101,12 +102,13 @@ def test_highlights_require_a_topic_without_a_page_or_saved_overview_version(har
 @pytest.mark.parametrize("q", ["ソラマートで牛乳買った？", "買いに行く"])
 def test_a_result_beside_the_plan_survives_many_later_plans(harness, reader, q):
     _transcribe(harness, [PLAN, YES], seed=8852, recorded_at=TODAY)
-    _transcribe(harness, [PLAN] * 10, seed=8853, recorded_at="2026-12-01T11:30:00+09:00")
+    record_turns(harness, [PLAN] * 10, seed=8853, recorded_at="2026-12-01T11:30:00+09:00")
     params = {"q": q, "view": "highlights", "limit": 3}
     live = call(reader, **params)
     call(reader, view="brief")
     saved = call(reader, **params)
     assert saved == {**live, "retrieval": "saved"}
+    assert live["eligible_segments"] == 12
     assert [r["snippet"] for r in live["results"]] == [PLAN, YES, PLAN]
 
 
@@ -120,11 +122,12 @@ def test_highlights_use_speech_time_even_when_an_overlapping_recording_loaded_fi
 
 def test_short_neighbor_is_kept_as_context_without_assigning_a_purchase(harness, reader):
     _transcribe(harness, [PLAN, BARE], seed=8856, recorded_at=TODAY)
-    _transcribe(harness, [PLAN] * 10, seed=8857, recorded_at="2026-12-01T11:30:00+09:00")
+    record_turns(harness, [PLAN] * 10, seed=8857, recorded_at="2026-12-01T11:30:00+09:00")
     params = {"q": QUESTION, "view": "highlights", "limit": 3}
     live = call(reader, **params)
     call(reader)
     assert call(reader, **params) == {**live, "retrieval": "saved"}
+    assert live["eligible_segments"] == 12
     assert [(r["snippet"], r["match"]) for r in live["results"]][1] == (BARE, "context")
 
 

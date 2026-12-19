@@ -151,6 +151,27 @@ a complete saved brief. The 46-hit case needs one search because the saved brief
 The gain here is coverage in one read. Timing differences are too small to claim a speedup.
 The selection can still omit intermediate decisions. Follow `more` to review all matching sources.
 
+### Speakers across a single recording
+
+Run `AGENTCH_CONVERSATION_BENCHMARK=all python -m pytest -qs tests/test_conversation_brief.py -k compare_first`.
+To check the previous version, copy this test and `tests/conversation_fixture.py` to their
+same paths on a clean export of `6178568` and set the variable to `legacy`. The synthetic
+recording has 28 Japanese turns. Two of the three labeled speakers join after turn 24.
+The five target quotes are the opening, an alternative, a constraint, the decision and
+the closing. Each MCP answer shows at most eight quotes. Measurements use the same local
+TestClient and 30 measured rounds after one warm-up as above.
+
+| Selection | Reads | Searches | Missing / 5 | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First eight | 1 | 0 | 4 | 2.22 | 2.46 |
+| Conversation sample | 1 | 0 | 0 | 2.33 | 2.98 |
+
+The sample reads the recording's turns, so a longer recording may cost more than fetching
+its first page. The speaker labels here came from a test double. These numbers measure
+selection, not speaker recognition. Tests also clear one label, purge the synthetic audio at
+ten days and check the surviving evidence IDs. Another case selects eight out of 100,000
+unlabeled turns without treating them as one person.
+
 ### Other search and task limits
 
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.

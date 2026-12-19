@@ -8,6 +8,7 @@ from itertools import groupby
 from typing import Any
 
 from agentch.daily_recall import Match, Matcher, TopicHighlights, recall_terms, with_context
+from agentch.day_brief import ConversationBrief
 from agentch.textutil import MAX_SEARCH_TERMS
 from agentch.timeutil import parse_aware_timestamp, to_ms
 
@@ -80,6 +81,28 @@ def _highlights(page: Page, limit: int) -> Page:
             "omitted_segments": selector.eligible - len(selected)}
 
 
+def _conversation(page: Page, recording_id: str, limit: int) -> Page | None:
+    # A whole-day brief cannot assign its aggregate midnight count to a single
+    # recording. Recheck that scope on the server when even one turn is ambiguous.
+    if page["ambiguous_segments"] or page["next_offset"] is not None or page.get("omitted_segments", 0):
+        return None
+    turns = [item for item in page["results"] if item["citation"]["recording_id"] == recording_id]
+    if not turns or any(item["snippet_truncated"] for item in turns):
+        return None
+    turns.sort(key=lambda item: (item["citation"]["start_ms"], item["citation"]["segment_id"]))
+    selector = ConversationBrief(limit)
+    by_id = {}
+    for item in turns:
+        sid = item["citation"]["segment_id"]
+        if sid in by_id:
+            raise InvalidOverview
+        by_id[sid] = item
+        selector.consider(sid, item["speaker"]["label"], item["snippet"])
+    selected = [by_id[sid] for sid in selector.selected_ids()]
+    return {**page, "view": "conversation", "version": None, "results": selected,
+            "eligible_segments": selector.eligible, "omitted_segments": selector.eligible - len(selected)}
+
+
 class DailyMemory:
     """One reader's first-page summaries. Pass only a dedicated, trusted, insertion-ordered store.
 
@@ -104,7 +127,7 @@ class DailyMemory:
                 or not isinstance(body.get("results"), list) or not isinstance(body.get("day"), str)
                 or body.get("view", "timeline") != view):
             raise InvalidOverview
-        if view in ("brief", "highlights"):
+        if view in ("brief", "highlights", "conversation"):
             eligible, omitted = body.get("eligible_segments"), body.get("omitted_segments")
             if (type(eligible) is not int or type(omitted) is not int or omitted < 0
                     or len(body["results"]) + omitted != eligible or body.get("next_offset") is not None):
@@ -148,39 +171,61 @@ class DailyMemory:
                     return alias, entry
         return key, entry
 
+    def _find_conversation(self, params: Page, limit: int) -> tuple[str, Page, Page, Page] | None:
+        """Prefer the exact scope, then narrow a complete day. Validate the scope we actually found."""
+        day = params.get("day", "今日")
+        rid = params["recording_id"]
+        for scope in ({"day": day, "recording_id": rid}, {"day": day}):
+            for view in ("brief", "timeline"):
+                key, entry = self._find(scope, None, view)
+                if entry is None:
+                    continue
+                saved = entry[0]
+                candidate = _conversation(saved, rid, limit)
+                if candidate is not None:
+                    return key, scope, saved, candidate
+        return None
+
     def recall(self, fetch: Fetch, params: dict[str, Any]) -> Page:
         """Fetch must authenticate each read and raise on HTTP or transport failure."""
         q = params.get("q")
         if q is not None and not isinstance(q, str):
             raise InvalidOverview
         view = params.get("view", "timeline")
-        if view not in ("timeline", "brief", "highlights"):
+        if view not in ("timeline", "brief", "highlights", "conversation"):
             raise InvalidOverview
         if view != "timeline" and params.get("offset", 0):
             raise InvalidOverview
         if (view == "brief" and q is not None) or (view == "highlights" and q is None):
+            raise InvalidOverview
+        if view == "conversation" and (q is not None or not params.get("recording_id")):
             raise InvalidOverview
         limit = params.get("limit", 40)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise InvalidOverview
         if params.get("offset", 0) != 0:
             return self._page(fetch(params), topic=q is not None)
-        # The highlight limit is the desired answer size, not the size of the
-        # underlying saved overview. Validate the original overview's scope.
-        lookup = params
-        if view == "highlights":
-            lookup = {k: v for k, v in params.items() if k not in ("view", "limit")}
-        key, entry = self._find(lookup, q, lookup.get("view", "timeline"))
-        if q is not None and entry is None:
-            key, entry = self._find(lookup, q, "brief")
-        if entry is None:
-            page = self._page(fetch(params), topic=q is not None, view=view)
-            if q is None:
-                self._remember(key, page)
-            return page
+        # A sample limit is the answer size, not the size of the saved overview.
+        if view == "conversation":
+            found = self._find_conversation(params, limit)
+            if found is None:
+                return self._page(fetch(params), topic=False, view=view)
+            key, scope, saved, candidate = found
+        else:
+            lookup = params
+            if view == "highlights":
+                lookup = {k: v for k, v in params.items() if k not in ("view", "limit")}
+            key, entry = self._find(lookup, q, lookup.get("view", "timeline"))
+            if q is not None and entry is None:
+                key, entry = self._find(lookup, q, "brief")
+            if entry is None:
+                page = self._page(fetch(params), topic=q is not None, view=view)
+                if q is None:
+                    self._remember(key, page)
+                return page
+            saved, candidate = entry
+            scope = {k: v for k, v in lookup.items() if k != "q"}
 
-        saved, candidate = entry
-        scope = {k: v for k, v in lookup.items() if k != "q"}
         if saved.get("view") == "brief":
             scope["view"] = "brief"
         current = fetch({**scope, "known_version": saved["version"]})
@@ -194,6 +239,11 @@ class DailyMemory:
 
         page = self._page(current, topic=False, view=scope.get("view", "timeline"))
         self._remember(key, page)
+        if view == "conversation":
+            scoped = _conversation(page, params["recording_id"], limit)
+            if scoped is not None:
+                return scoped
+            return self._page(fetch({**params, "day": page["day"]}), topic=False, view=view)
         if q is None:
             return page
         # The validation and a targeted read can straddle midnight. Pin the server's day.

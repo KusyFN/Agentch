@@ -137,6 +137,7 @@ TOOLS = (
         description=(
             "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Use view=brief without "
             "q or offset to sample the whole day. Use view=highlights with q to sample early and later matches. "
+            "Use view=conversation with one recording_id and no q or offset for a speaker sample. "
             "Use the default timeline to page or pass topic terms for "
             "related speech with adjacent context. A later_item quote names the planned item. A later_unspecified "
             "quote names none. Neither confirms the same actor, item or store. Variants and context are leads only. "
@@ -146,7 +147,7 @@ TOOLS = (
             "type": "object",
             "properties": {
                 "day": {"type": "string", "description": "今日 (default), 昨日, or YYYY-MM-DD in Asia/Tokyo"},
-                "view": {"type": "string", "enum": ["timeline", "brief", "highlights"]},
+                "view": {"type": "string", "enum": ["timeline", "brief", "highlights", "conversation"]},
                 "q": {"type": "string", "minLength": 1, "maxLength": 200},
                 "recording_id": {"type": "string", "pattern": _RECORDING_ID.pattern},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -283,19 +284,23 @@ TOOLS = (
     ),
     ToolSpec(
         name="get_transcript",
-        description="Read the transcript segments of one recording, in time order, with citations.",
+        description=(
+            "Read the transcript segments of one recording, in time order, with citations. "
+            "Use view=conversation without offset for a speaker sample. Use the timeline for all turns."
+        ),
         input_schema={
             "type": "object",
             "properties": {
                 "recording_id": {"type": "string"},
                 "include_evidence": {"type": "boolean", "description": "Add recorded_at and confirmed_person."},
+                "view": {"type": "string", "enum": ["timeline", "conversation"]},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                 "offset": {"type": "integer", "minimum": 0},
             },
             "required": ["recording_id"],
             "additionalProperties": False,
         },
-        to_request=lambda a: (_recording_path(a, "/segments"), _pick(a, "limit", "offset", "include_evidence")),
+        to_request=lambda a: (_recording_path(a, "/segments"), _pick(a, "limit", "offset", "include_evidence", "view")),
     ),
     ToolSpec(
         name="get_segment_context",
