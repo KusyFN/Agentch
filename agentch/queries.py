@@ -214,6 +214,37 @@ def search_segments(conn: sqlite3.Connection, filters: SearchFilters) -> list[sq
     return conn.execute(sql, [*params, filters.limit, filters.offset]).fetchall()
 
 
+def day_sources(
+    conn: sqlite3.Connection, start_ms: int, end_ms: int, recording_id: str | None
+) -> sqlite3.Cursor:
+    """Completed recordings overlapping a day, including those started the previous day.
+
+    The measured duration covers the original timeline. With no measurement, check the
+    actual chunks below instead of dropping a potentially relevant old recording.
+    """
+    return conn.execute(
+        f"""SELECT r.id, v.version_id FROM recordings AS r
+            LEFT JOIN transcript_feed_source_versions AS v ON v.recording_id = r.id
+            WHERE r.status = 'transcribed' AND {EFFECTIVE_TRUSTED_SQL} = 1
+              AND {EFFECTIVE_START_SQL} < ?
+              AND (r.duration_ms IS NULL OR {EFFECTIVE_START_SQL} + r.duration_ms > ?)
+              AND (? IS NULL OR r.id = ?)
+            ORDER BY {EFFECTIVE_START_SQL}, r.id""",
+        (end_ms, start_ms, recording_id, recording_id),
+    )
+
+
+def overlapping_segments(conn: sqlite3.Connection, recording_id: str, start_ms: int, end_ms: int) -> sqlite3.Cursor:
+    """Stream a single recording in source order. The caller separates midnight-straddling chunks."""
+    return conn.execute(
+        f"""{_SEGMENT_SELECT} WHERE s.recording_id = ? AND c.recording_id = s.recording_id
+            AND {EFFECTIVE_TRUSTED_SQL} = 1
+            AND {EFFECTIVE_START_SQL} + c.end_ms > ? AND {EFFECTIVE_START_SQL} + c.start_ms < ?
+            ORDER BY s.start_ms, s.id""",
+        (recording_id, start_ms, end_ms),
+    )
+
+
 def list_recordings(
     conn: sqlite3.Connection, *, start_ms: int | None, end_ms: int | None, limit: int, offset: int
 ) -> list[sqlite3.Row]:

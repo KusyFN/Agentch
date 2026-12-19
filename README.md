@@ -6,7 +6,7 @@ A self-hosted, AI-agent-first conversation archive for wearable audio.
 
 Agentch receives audio from a wearable (or a manual upload), drops long silences while keeping soft speech, transcribes the speech, and keeps searchable text after the audio itself expires. It has **no web UI and no playback**. Agents use a read-only HTTP API or an MCP server.
 
-> **Status: v0.1, early development.** Apple Watch / Auday compatibility has **not** been validated. Live transcription and the optional local diarizer have only had limited manual spot checks on synthetic audio (not accuracy benchmarks); behavior on real conversations is unverified. A synthetic Claude Code MCP lookup has passed. The automated tests run offline. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
+> **Status: v0.1, early development.** The public tests do not establish Apple Watch / Auday compatibility or confirm a live deployment. Manual checks of live transcription and the optional local diarizer use a few synthetic samples only. Accuracy on real conversations remains unverified. A synthetic Claude Code MCP lookup has passed. The automated tests run offline. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
 
 ## What v0.1 does
 
@@ -102,6 +102,12 @@ AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
 ```
 
 This starts a stdio MCP server with read-only tools for search, recording and transcript retrieval, task candidates, confirmed open todos and deadline follow-ups. See the [MCP tool list](docs/api.md#mcp-agentch-mcp).
+
+### Looking up a day or a conversation
+
+Use the read-only MCP tool `recall_day` or [`GET /v1/recall`](docs/api.md#daily-recall). Set `day` to `今日`, `昨日` or a date such as `2026-12-01` in Japan time. For a particular conversation, pass its `recording_id`. Add `q` to find a topic. Similar kana spellings, related purchase expressions and neighboring quotes are leads. Check who spoke and distinguish a plan from a purchase or a failed attempt. Cite the recording start, speech window, segment reference and any correction reference. A segment crossing midnight has no definite day. Receipt time never supplies a missing recording time.
+
+An assistant that saves a daily overview must validate its `version` before reuse. If the text or citation is insufficient, use a targeted lookup and then `get_segment_context`. This repository does not configure Dot or Duet.
 
 ## Documentation
 

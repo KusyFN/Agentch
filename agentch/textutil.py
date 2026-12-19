@@ -34,11 +34,15 @@ def normalize_for_search(value: str) -> str:
 
 def search_terms(query: str) -> list[str]:
     """Splits a query into normalized AND terms (whitespace separated, including full-width spaces)."""
+    return distinct_terms(query)[:MAX_SEARCH_TERMS]
+
+
+def distinct_terms(query: str) -> list[str]:
     terms: list[str] = []
     for term in normalize_for_search(clean_text(query)).split():
         if term not in terms:
             terms.append(term)
-    return terms[:MAX_SEARCH_TERMS]
+    return terms
 
 
 def escape_like(value: str) -> str:
@@ -56,8 +60,13 @@ def build_snippet(text: str, terms: list[str], max_chars: int = 160) -> tuple[st
     if terms and len(normalized) == len(text):
         found = normalized.find(terms[0])
         match_index = max(found, 0)
+    return snippet_at(text, match_index, max_chars), True
+
+
+def snippet_at(text: str, match_index: int, max_chars: int = 160) -> str:
+    """A verbatim window at an offset in the original string, with visible truncation."""
     start = max(0, min(match_index - max_chars // 3, len(text) - max_chars))
     end = start + max_chars
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(text) else ""
-    return f"{prefix}{text[start:end]}{suffix}", True
+    return f"{prefix}{text[start:end]}{suffix}"
