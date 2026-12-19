@@ -150,7 +150,11 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   details or be omitted entirely. Neither a missing quote nor an isolated plan proves an outcome.
 - With `q` (1–200 characters, up to eight distinct whitespace-separated terms), each term needs
   a literal match or an expansion for a direct hit. A simple question like `ソラマートで牛乳買った？`
-  also splits into shop, item and purchase verb. Keep the date in `day`. See the returned `terms`.
+  also splits into shop, item and purchase verb. Questions can omit the object marker, ask
+  about just a shop, or end in `っけ？` or `かな？`. For example, `そらまーどで牛乳買ったっけ？`
+  searches for `そらまーど`, `牛乳` and `買った`. Keep the date in `day`. See the returned `terms`.
+  Only the short-answer tool supplies a missing question mark for a recognized question.
+  The literal `/v1/search` route does not split these questions.
   `variant` allows kana folding and one kana edit for 4–24 kana.
   `related` expands a limited set of purchase expressions including negative reports.
   `context` adds at most one adjacent segment per side within five minutes in that recording.
@@ -170,8 +174,13 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   `later_unspecified` is a short remark without an item. Never use it to assign a purchase
   to a specific item, speaker or shop. These leads require the later window to start at
   or after the plan window ends. They stay within the requested day and recording scope
-  and do not add neighboring excerpts. The patterns skip marked playback and quotations
-  but cannot recognize every question, change of topic or reported statement.
+  and do not add neighboring excerpts. A statement like `牛乳、買えなかった` can follow
+  `牛乳買いに行く`. With separate shop and item terms, a plan for `牛乳パック` does not
+  seed a later report for `牛乳`. Direct text matches can still mention another product.
+  The linking patterns skip some explicit references to other dates (such as `昨日`
+  or `明日`), marked playback and quotations. They cannot resolve arbitrary dates,
+  all-hiragana item names, every question, change of topic or reported statement.
+  The recording date always describes the utterance, not necessarily the event it mentions.
 - Page with `limit` (1–100, default 40) and `offset` (default 0). Follow `next_offset` to null.
   Pin the explicit date after midnight. Each response reads one snapshot. When combining pages,
   revalidate the first page after the walk and restart on change. No snapshot spans HTTP calls.

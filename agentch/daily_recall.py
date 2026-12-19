@@ -20,20 +20,25 @@ from agentch.timeutil import iso_from_ms
 JST = ZoneInfo("Asia/Tokyo")
 MAX_GAP_MS = 5 * 60 * 1000
 _KANA = str.maketrans({n: n + 96 for n in range(ord("ぁ"), ord("ゖ") + 1)})
-_PLAN = r"(?:買(?:いに[行い](?:く|きます|った|きました)|う|います|ってくる)|購入(?:する|します))"
+_PLAN = r"(?:買(?:いに[行い](?:く|きます|った|きました|ってきます|ってくる)|う|います|ってくる)|購入(?:する|します))"
 _OUTCOME = (
-    r"(?:買(?:った|いました|って[き来](?:た|ました)|ってい?ない|わなかった|えなかった|[いえ]ませんでした)"
+    r"(?:買(?:った|いました|って[き来](?:た|ました)|ってい?(?:ない|ません)|わなかった|えなかった|[いえ]ませんでした"
+    r"|え(?:た|ました)|っ(?:てお|と)いた)"
     r"|購入(?:した|しました|できなかった|しなかった|できませんでした))"
 )
 _PURCHASE = re.compile(rf"{_PLAN}|{_OUTCOME}|買(?:い物|いません|わない)|購入")
-_ITEM = r"(?P<item>[一-龯々ァ-ヶーa-z0-9]{1,24})"
-_PLAN_ITEM = re.compile(rf"{_ITEM}[をもは]{_PLAN}(?:予定(?:です)?|つもり(?:です)?)?[よねぞ]?$")
+_WORD = "一-龯々ァ-ヶーa-z0-9"
+# Do not start partway through a longer noun when a spoken object marker is absent.
+_ITEM = rf"(?<![{_WORD}])(?P<item>お?[{_WORD}]{{1,24}})"
+_PLAN_ITEM = re.compile(rf"{_ITEM}[をもは]?[、, ]?{_PLAN}(?:予定(?:です)?|つもり(?:です)?)?[よねぞ]?$")
 _ADVERB = r"(?:(?:さっき|もう|無事に?|結局|売り切れで|やっと|先ほど)[、 ]?){0,2}"
-_ITEM_REPORT = re.compile(rf"{_ITEM}[をもはが]{_ADVERB}{_OUTCOME}(?:んだ|んです)?[よね]?$")
+_ITEM_REPORT = re.compile(rf"{_ITEM}[をもはが]?[、, ]?{_ADVERB}{_OUTCOME}(?:んだ|んです)?[よね]?$")
 _BARE_REPORT = re.compile(rf"{_ADVERB}{_OUTCOME}(?:んだ|んです)?[よね]?[。!！]?$")
 _QUESTION = re.compile(
-    rf"(?:(?P<shop>[一-龯々ァ-ヶーa-z0-9]{{2,24}})[でへに])?{_ITEM}[をは]?(?P<action>{_OUTCOME}|{_PLAN})\?"
+    rf"(?:(?P<shop>[{_WORD}]{{2,24}}|[ぁ-ゖー]{{4,24}})[でへに][、,]?)?"
+    rf"(?:{_ITEM}[をは]?[、,]?)?{_ADVERB}(?P<action>{_OUTCOME}|{_PLAN})(?:っけ|んだっけ|かな|のかな|の|か)?\?"
 )
+_OTHER_DAY = re.compile(r"昨日|おととい|きのう|昨夜|先週|先月|去年|明日|あした|明後日|来週|来月|来年|\d+日[前後]|\d+月\d+日")
 _BREAKS = re.compile(r"[。!\n]|(?<=\?)")
 _QUOTED = re.compile(r'[「」『』“”"]')
 
@@ -43,9 +48,18 @@ def recall_terms(query: str) -> list[str]:
     terms = distinct_terms(query)
     if len(terms) == 1 and not terms[0].startswith(("今日", "昨日")):
         question = _QUESTION.fullmatch(terms[0])
-        if question:
+        if question and (question["shop"] or question["item"]):
             return list(dict.fromkeys(word for word in question.groups() if word))
     return terms
+
+
+def purchase_question(text: str) -> str:
+    """A reader asking a question may omit '?'. Never broaden an ordinary literal search."""
+    verb = text.removesuffix("?")
+    if _PURCHASE.fullmatch(verb):
+        return verb
+    candidate = text + "?"
+    return candidate if len(candidate) <= 200 and _QUESTION.fullmatch(candidate) else text
 
 
 def related_snippet(text: str, shown: str) -> str | None:
@@ -168,7 +182,8 @@ class TopicHighlights:
 class Matcher:
     def __init__(self, terms: list[str]) -> None:
         self.terms = [(term, _kana_variant(term)) for term in terms]
-        self.track_plans = bool(terms) and not all(_PURCHASE.fullmatch(t) for t in terms) and any(
+        self._subjects = {term for term in terms if not _PURCHASE.fullmatch(term)}
+        self.track_plans = bool(self._subjects) and any(
             variant or _PURCHASE.fullmatch(term) or term.endswith("店") for term, variant in self.terms
         )
         self._plan_ends: dict[str, str] = {}
@@ -182,8 +197,12 @@ class Matcher:
             return
         for clause in _BREAKS.split(normalize_for_search(text)):
             plan = _PLAN_ITEM.search(clause.strip())
-            if plan and self.match(clause):
+            if plan and not _OTHER_DAY.search(clause) and self.match(clause):
                 item = plan["item"]
+                # A single noun can be just the shop. With both shop and item,
+                # a substring in another product must not start a follow-up chain.
+                if len(self._subjects) > 1 and item not in self._subjects:
+                    continue
                 self._plan_ends[item] = min(self._plan_ends.get(item, window_end), window_end)
                 self._first_end = min(self._first_end or window_end, window_end)
 
@@ -200,6 +219,8 @@ class Matcher:
             return None
         norm = normalize_for_search(text).strip()
         for clause in _BREAKS.split(norm):
+            if _OTHER_DAY.search(clause):
+                continue
             if action := _ITEM_REPORT.search(clause.strip()):
                 end = self._plan_ends.get(action["item"])
                 if end and start >= end:
