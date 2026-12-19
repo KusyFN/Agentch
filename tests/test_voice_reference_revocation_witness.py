@@ -176,6 +176,168 @@ class SimulatedProcessStop(BaseException):
     """Raised by a fake clock to stop a call midway, as a process stop would."""
 
 
+def test_expiring_one_reference_survives_restart_and_restore_without_revoking_its_sibling(
+    witness, witness_dir, store_path, clock, monkeypatch, tmp_path
+):
+    assert _retain_ref_2(store_path, witness, clock) == "allowed"
+    backup = tmp_path / "both-live.sqlite3"
+    _copy_db(store_path, backup)
+    genesis = witness.head()
+    stop, = witness.publish_reference_ends(((REF_1, "audio_expired"),), expected_head=genesis)
+    assert stop.previous == genesis
+    assert witness.stop_for_consent(CONSENT) is None
+    witness.close()
+    with _reopen(witness_dir, store_path, clock) as restarted:
+        assert restarted.list_stops(after_sequence=0, limit=10) == (stop,)
+        for restored in (False, True):
+            if restored:
+                _copy_db(backup, store_path)
+            _assert_denied_without_envelope_access(_match(store_path, restarted, clock, monkeypatch),
+                                                   "store_behind_authority")
+            assert _replay(restarted, store_path, clock) == ReplayResult(1, True)
+            assert _replay(restarted, store_path, clock) == ReplayResult(0, True)
+            assert _data_state(store_path) == ([(1, stop.digest)], [(REF_1, "audio_expired", clock.now_ms)],
+                                               [(CONSENT, None)], (2, 1))
+            assert _raw(store_path, "SELECT reference_id FROM vrs_envelopes") == [(REF_2,)]
+            _assert_denied_without_envelope_access(_match(store_path, restarted, clock, monkeypatch),
+                                                   "reference_ended")
+
+
+def test_mixed_stops_replay_in_order_across_page_boundaries(witness, store_path, clock):
+    first = _publish(witness, OTHER_CONSENT, STOP_1)
+    ended = witness.publish_reference_ends(((REF_1, "unlinked"), (REF_2, "consent_expired")),
+                                           expected_head=first.checkpoint)
+    last = _publish(witness, CONSENT, STOP_2)
+    assert witness.stop_for_consent(CONSENT) == last
+    assert _publish(witness, CONSENT, STOP_2) == last
+    assert witness.list_stops(after_sequence=0, limit=10) == (first, *ended, last)
+    assert witness.checkpoint_at(3) == ended[1].checkpoint == last.previous_checkpoint
+    assert _replay(witness, store_path, clock, max_stops=2) == ReplayResult(2, False)
+    assert _retain_ref_2(store_path, witness, clock) == "store_behind_authority"
+    assert _replay(witness, store_path, clock, max_stops=2) == ReplayResult(2, True)
+    assert _data_state(store_path) == ([(4, last.digest)], [(REF_1, "unlinked", clock.now_ms),
+                                      (REF_2, "consent_expired", clock.now_ms)], [(CONSENT, clock.now_ms)], (1, 0))
+
+
+def test_older_store_missing_ended_reference_cannot_reuse_its_id(witness, store_path, clock):
+    witness.publish_reference_ends(((REF_2, "erased"),), expected_head=witness.head())
+    assert _replay(witness, store_path, clock) == ReplayResult(1, True)
+    assert _retain_ref_2(store_path, witness, clock) == "reference_ended"
+    assert _row_counts(store_path) == (1, 1)
+
+
+def test_rebuilding_from_nothing_requires_replay_before_reusing_any_id(witness, store_dir, clock):
+    genesis = witness.head()
+    witness.publish_reference_ends(((REF_2, "erased"),), expected_head=genesis)
+    rebuilt = store_dir / "new-empty.sqlite3"
+    initialize_reference_store(rebuilt, store_id=STORE_ID, trusted_source=witness, clock_ms=clock)
+    with _open(rebuilt, witness, clock) as store:
+        assert store.applied_checkpoint() == genesis
+    assert _retain_ref_2(rebuilt, witness, clock) == "store_behind_authority"
+    assert _replay(witness, rebuilt, clock) == ReplayResult(1, True)
+    _raw(rebuilt, "INSERT INTO vrs_consents VALUES (?, ?, ?, ?, NULL)",
+         (CONSENT, PERSON, f"{PURPOSE_RETAIN_REFERENCE},{PURPOSE_SUGGEST_FOR_HUMAN_REVIEW}", CONSENT_EXPIRES_MS))
+    assert _retain_ref_2(rebuilt, witness, clock) == "reference_ended"
+
+
+def test_existing_connection_sees_extension_and_refuses_its_removal_even_with_newer_consent_head(
+    witness, witness_dir, witness_file, store_path, clock
+):
+    with _reopen(witness_dir, store_path, clock) as writer:
+        writer.publish_reference_ends(((REF_1, "erased"),), expected_head=writer.head())
+        last = _publish(writer)
+    assert witness.head() == last.checkpoint
+    _raw(witness_file, "DROP TRIGGER wtn_stops_unique_sequence")
+    _raw(witness_file, "DROP TABLE wtn_reference_ends")
+    with pytest.raises(WitnessError):
+        witness.head()
+
+
+def test_reference_ends_share_capacity_and_sequence_numbers_with_consents(
+    witness, witness_file, monkeypatch
+):
+    monkeypatch.setattr(witness_module, "MAX_WITNESS_STOPS", 2)
+    first = _publish(witness)
+    with pytest.raises(WitnessError, match="maximum"):
+        witness.publish_reference_ends(((REF_1, "erased"), (REF_2, "unlinked")), expected_head=first.checkpoint)
+    assert witness.head() == first.checkpoint
+    stop, = witness.publish_reference_ends(((REF_1, "erased"),), expected_head=first.checkpoint)
+    with pytest.raises(WitnessError, match="maximum"):
+        _publish(witness, OTHER_CONSENT, STOP_2)
+    with pytest.raises(sqlite3.IntegrityError, match="duplicate witness sequence"):
+        _raw(witness_file, "INSERT INTO wtn_stops VALUES (2, ?, 'consent_revoked', ?, ?, ?, ?)",
+             (STOP_2, OTHER_CONSENT, NOW_MS, "1" * 64, "2" * 64))
+    with pytest.raises(sqlite3.IntegrityError, match="duplicate witness sequence"):
+        _raw(witness_file, "INSERT INTO wtn_reference_ends VALUES (1, ?, 'erased', ?, ?, ?)",
+             (REF_2, NOW_MS, "1" * 64, "2" * 64))
+    assert witness.head() == stop.checkpoint
+
+
+def test_ending_transaction_rolls_back_both_deletion_and_checkpoint(witness, store_path, clock):
+    stop, = witness.publish_reference_ends(((REF_1, "reassigned"),), expected_head=witness.head())
+    before = _data_state(store_path)
+    _raw(store_path, "CREATE TRIGGER testonly_interrupt BEFORE UPDATE ON vrs_applied_checkpoint"
+                     " BEGIN SELECT RAISE(ABORT, 'testonly interruption'); END")
+    with pytest.raises(sqlite3.DatabaseError, match="testonly interruption"):
+        _replay(witness, store_path, clock)
+    assert _data_state(store_path) == before
+    _raw(store_path, "DROP TRIGGER testonly_interrupt")
+    with _open(store_path, witness, clock) as store:
+        with pytest.raises(StopNotApplicable):
+            store.apply_reference_end(replace(stop, reason="consent_revoked"))
+        assert store.apply_reference_end(stop)
+        assert not store.apply_reference_end(stop)
+    assert _row_counts(store_path) == (1, 0)
+
+
+@pytest.mark.parametrize("entries", [
+    (), (("bad-id", "erased"),), ((REF_1, "consent_revoked"),), ((REF_1, "uncertain"),),
+    ((REF_1, "unlinked"), (REF_1, "reassigned")), ((REF_1,),),
+    tuple((f"vrr_{n:032x}", "erased") for n in range(501)),
+])
+def test_invalid_or_oversized_ends_do_not_upgrade_legacy_schema(witness, witness_file, entries):
+    head = witness.head()
+    with pytest.raises(ValueError):
+        witness.publish_reference_ends(entries, expected_head=head)
+    assert witness.head() == head
+    assert not _raw(witness_file, "SELECT name FROM sqlite_master WHERE name = 'wtn_reference_ends'")
+
+
+def test_competing_publication_or_repeated_reference_cannot_partially_append(witness, witness_file, clock):
+    genesis = witness.head()
+    _publish(witness, OTHER_CONSENT)
+    with pytest.raises(StaleWitnessHead):
+        witness.publish_reference_ends(((REF_1, "erased"),), expected_head=genesis)
+    head = witness.head()
+    clock.now_ms -= 1
+    with pytest.raises(WitnessClockError):
+        witness.publish_reference_ends(((REF_1, "erased"),), expected_head=head)
+    assert not _raw(witness_file, "SELECT name FROM sqlite_master WHERE name = 'wtn_reference_ends'")
+    clock.now_ms += 1
+    witness.publish_reference_ends(((REF_2, "erased"),), expected_head=head)
+    before = witness.head()
+    with pytest.raises(WitnessError):
+        witness.publish_reference_ends(((REF_1, "erased"), (REF_2, "unlinked")), expected_head=before)
+    assert witness.head() == before
+    assert _raw(witness_file, "SELECT reference_id FROM wtn_reference_ends") == [(REF_2,)]
+
+
+def test_extended_schema_must_be_intact_and_rows_immutable(witness, witness_file, witness_dir, store_path, clock):
+    witness.publish_reference_ends(((REF_1, "audio_expired"),), expected_head=witness.head())
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        _raw(witness_file, "DELETE FROM wtn_reference_ends")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        _raw(witness_file, "UPDATE wtn_reference_ends SET reason = 'erased'")
+    trigger, = _raw(witness_file, "SELECT sql FROM sqlite_master WHERE name = 'wtn_reference_ends_no_update'")
+    _raw(witness_file, "DROP TRIGGER wtn_reference_ends_no_update")
+    with pytest.raises(WitnessError):
+        witness.head()
+    _raw(witness_file, "UPDATE wtn_reference_ends SET reason = 'erased'")
+    _raw(witness_file, trigger[0])
+    with pytest.raises(WitnessError):
+        _reopen(witness_dir, store_path, clock)
+
+
 # --- publish first, then apply in one store transaction ----------------------------------------------------------
 
 def test_publish_then_replay_revokes_in_one_store_transaction(witness, store_path, clock, monkeypatch):

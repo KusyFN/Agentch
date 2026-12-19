@@ -41,6 +41,8 @@ Applying stops
 consent revocation, envelope deletion and the applied checkpoint commit together, and only directly after the
 stop's predecessor. It does not decide whether the stop is on the trusted chain; replay with
 ``agentch.voice_reference_revocation_witness.replay_stops`` reads stops from the witness and calls it.
+:meth:`ReferenceStore.apply_reference_end` records an individual tombstone and deletes its envelope in the
+same transaction as the checkpoint. It never revokes the consent of other references.
 
 Enrollment support
 ------------------
@@ -50,7 +52,7 @@ the write transaction, whether that consent was ever stopped. :meth:`ReferenceSt
 
 Not implemented here
 --------------------
-Consent revocation requests other than through the witness, other stop kinds, erasure, sweeping, key management and
+Consent revocation requests other than through the witness, automatic sweeping, key management and
 rotation. No claim of secure deletion is made: SQLite may keep old pages, and Python cannot wipe the returned bytes.
 """
 
@@ -69,7 +71,9 @@ from agentch.voice_match_preview import ExtractorSpec
 from agentch.voice_reference_eligibility import (
     ALLOWED,
     CONSENT_ID_PATTERN,
+    ENDED_REASONS,
     REFERENCE_ID_PATTERN,
+    EndedReason,
     EligibilityDecision,
     LedgerCheckpoint,
     LedgerFreshnessEvidence,
@@ -145,6 +149,7 @@ _REFERENCE_ID = re.compile(REFERENCE_ID_PATTERN)
 _CONSENT_ID = re.compile(CONSENT_ID_PATTERN)
 _INTENT_ID = re.compile(INTENT_ID_PATTERN)
 STOP_REASON_CONSENT_REVOKED = "consent_revoked"  # one of ENDED_REASONS; the tombstone reason this stop writes
+REFERENCE_END_REASONS = frozenset(ENDED_REASONS) - {STOP_REASON_CONSENT_REVOKED}
 # A snapshot leaves out a reference refused for one of these reasons: it is simply not authorized for the request.
 # ledger_not_current is not among them, because every snapshot decision runs against a stamp already checked equal
 # to the applied checkpoint; seeing it would mean the whole decision is not current.
@@ -173,12 +178,32 @@ class ConsentRevocationStop:
 
 
 @dataclass(frozen=True)
+class ReferenceEndStop:
+    """One permanent reference end, including when the restored store predates the reference itself."""
+
+    reference_id: str
+    reason: EndedReason
+    published_at_ms: int
+    previous: LedgerCheckpoint
+    checkpoint: LedgerCheckpoint
+
+    @property
+    def sequence(self) -> int:
+        return self.checkpoint.sequence
+
+    @property
+    def digest(self) -> str:
+        return self.checkpoint.digest
+
+
+@dataclass(frozen=True)
 class TrustedCheckpointStamp:
     """One reading of the authoritative revocation checkpoint, time-stamped by the trusted source itself."""
 
     store_id: str                # the store this reading is for
     checkpoint: LedgerCheckpoint
     observed_at_ms: int          # the source's own clock reading; never taken from this database
+    replay_from_genesis: LedgerCheckpoint | None = None  # a new store must replay individual permanent ends
 
 
 class TrustedCheckpointSource(Protocol):
@@ -271,7 +296,7 @@ class _Denied(Exception):
 def initialize_reference_store(
     path: Path, *, store_id: str, trusted_source: TrustedCheckpointSource, clock_ms: Callable[[], int]
 ) -> None:
-    """Creates a new store file at ``path`` (refused if anything exists there) with the stamp's checkpoint applied."""
+    """Create a new store. A witness with individual ends requires replay from genesis before any use."""
     _check_store_id(store_id)
     try:
         stamp, _ = _read_stamp(trusted_source, store_id, clock_ms)
@@ -288,8 +313,9 @@ def initialize_reference_store(
             for statement in _SCHEMA.split(";"):
                 conn.execute(statement)
             conn.execute("INSERT INTO vrs_meta VALUES (1, ?, ?)", (SCHEMA_VERSION, store_id))
+            initial = stamp.replay_from_genesis or stamp.checkpoint
             conn.execute("INSERT INTO vrs_applied_checkpoint VALUES (1, ?, ?)",
-                         (stamp.checkpoint.sequence, stamp.checkpoint.digest))
+                         (initial.sequence, initial.digest))
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -624,6 +650,24 @@ class ReferenceStore:
         ahead of the authority, and every later access is then refused with ``checkpoint_mismatch``.
         """
         _check_stop(stop)
+        return self._apply_stop(stop)
+
+    def apply_reference_end(self, stop: ReferenceEndStop) -> bool:
+        """Apply a witness stop for one id, leaving its consent and all other references unchanged.
+
+        As for consent revocation, the caller must read the stop from the trusted chain. Returns False
+        for an already applied stop. An earlier end reason stays permanent, including after a restore.
+        """
+        if not (isinstance(stop, ReferenceEndStop)
+                and isinstance(stop.reference_id, str) and _REFERENCE_ID.fullmatch(stop.reference_id)
+                and isinstance(stop.reason, str) and stop.reason in REFERENCE_END_REASONS
+                and _is_ms(stop.published_at_ms)
+                and _checkpoint_is_well_formed(stop.previous) and _checkpoint_is_well_formed(stop.checkpoint)
+                and stop.sequence == stop.previous.sequence + 1):
+            raise StopNotApplicable("reference end is malformed")
+        return self._apply_stop(stop)
+
+    def _apply_stop(self, stop: ConsentRevocationStop | ReferenceEndStop) -> bool:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             applied = self._applied()
@@ -632,15 +676,14 @@ class ReferenceStore:
                 return False
             if applied != stop.previous:
                 raise StopNotApplicable("stop does not directly follow the applied checkpoint")
-            self._conn.execute(
-                "INSERT INTO vrs_tombstones SELECT reference_id, ?, ? FROM vrs_references WHERE consent_id = ?"
-                " AND reference_id NOT IN (SELECT reference_id FROM vrs_tombstones)",
-                (STOP_REASON_CONSENT_REVOKED, stop.revoked_at_ms, stop.consent_id),
-            )
-            self._conn.execute("UPDATE vrs_consents SET revoked_at_ms = ? WHERE consent_id = ?"
-                               " AND revoked_at_ms IS NULL", (stop.revoked_at_ms, stop.consent_id))
-            self._conn.execute(f"DELETE FROM {ENVELOPE_TABLE} WHERE reference_id IN"
-                               " (SELECT reference_id FROM vrs_references WHERE consent_id = ?)", (stop.consent_id,))
+            if isinstance(stop, ReferenceEndStop):
+                self._conn.execute(
+                    "INSERT INTO vrs_tombstones VALUES (?, ?, ?) ON CONFLICT(reference_id) DO NOTHING",
+                    (stop.reference_id, stop.reason, stop.published_at_ms),
+                )
+                self._conn.execute(f"DELETE FROM {ENVELOPE_TABLE} WHERE reference_id = ?", (stop.reference_id,))
+            else:
+                self._apply_consent_rows(stop)
             self._conn.execute("UPDATE vrs_applied_checkpoint SET sequence = ?, digest = ?",
                                (stop.checkpoint.sequence, stop.checkpoint.digest))
             self._conn.execute("COMMIT")
@@ -652,6 +695,17 @@ class ReferenceStore:
                 self._conn.execute("ROLLBACK")
             raise
         return True
+
+    def _apply_consent_rows(self, stop: ConsentRevocationStop) -> None:
+        self._conn.execute(
+            "INSERT INTO vrs_tombstones SELECT reference_id, ?, ? FROM vrs_references WHERE consent_id = ?"
+            " AND reference_id NOT IN (SELECT reference_id FROM vrs_tombstones)",
+            (STOP_REASON_CONSENT_REVOKED, stop.revoked_at_ms, stop.consent_id),
+        )
+        self._conn.execute("UPDATE vrs_consents SET revoked_at_ms = ? WHERE consent_id = ?"
+                           " AND revoked_at_ms IS NULL", (stop.revoked_at_ms, stop.consent_id))
+        self._conn.execute(f"DELETE FROM {ENVELOPE_TABLE} WHERE reference_id IN"
+                           " (SELECT reference_id FROM vrs_references WHERE consent_id = ?)", (stop.consent_id,))
 
     # --- decisions: they read metadata only, never the envelope table --------------------------------------------
 
@@ -838,6 +892,9 @@ def _read_stamp(
         or stamp.store_id != store_id
         or not _checkpoint_is_well_formed(stamp.checkpoint)
         or not _is_ms(stamp.observed_at_ms)
+        or (stamp.replay_from_genesis is not None
+            and (not _checkpoint_is_well_formed(stamp.replay_from_genesis)
+                 or stamp.replay_from_genesis.sequence != 0))
     ):
         raise _Denied("trusted_stamp_invalid")
     try:

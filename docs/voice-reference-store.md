@@ -1,10 +1,10 @@
-# Encrypted voice reference store slice (Issue #66, library only, not wired in)
+# Encrypted voice reference store (Issue #66, local pilot)
 
 [日本語](voice-reference-store.ja.md)
 
 `agentch/voice_reference_store.py` stores retained voice references in a separate SQLite file. Each reference is
 binding metadata plus one [envelope](voice-reference-envelope.md), and the envelope is the only persisted payload.
-Nothing in the worker, API, MCP server, CLI or scheduler imports it. It adds no setting, route, default or
+Only the default-off operator pilot uses it. The worker, API, MCP server and scheduler do not. It adds no setting, route, default or
 dependency, and it needs the existing optional `voice-references` extra. It is a storage integration library tested
 with synthetic fixtures. It is not production-ready and does not replace the
 [test-only testbed](voice-reference-store-testbed.md).
@@ -14,6 +14,7 @@ with synthetic fixtures. It is not production-ready and does not replace the
 - `initialize_reference_store(path, store_id=..., trusted_source=..., clock_ms=...)` creates a new file and refuses
   any existing path, so it never touches the main Agentch database. It creates the `vrs_` tables and records the
   store id (`vrs_` plus 32 hex digits) and the checkpoint of a validated trusted stamp as the applied checkpoint.
+  If the witness already contains individual ends, a new store starts at genesis and requires replay first.
 - `open_reference_store(...)` opens the file read-write but never creates it. A missing file, a foreign or partial
   schema, another store id or a missing applied checkpoint raises `ReferenceStoreError`. Nothing is created,
   migrated or repaired on open or read. Messages contain no path, id or key.
@@ -58,13 +59,17 @@ The trusted source must belong to this deployment and live outside every file th
 The module cannot prove this. The rechecks narrow races but do not remove them: a stop published after the last
 recheck is not seen by a caller that already holds the bytes.
 
+## Stopping reuse
+
+`ReferenceStore.register_consent` checks the witness before recording [explicit consent](voice-reference-enrollment.md).
+The [local witness](voice-reference-revocation-witness.md) publishes and replays stops.
+`ReferenceStore.apply_consent_revocation` removes every encrypted envelope under the consent.
+`ReferenceStore.apply_reference_end` removes just the specified envelope. Both preserve the first end reason
+for each id. Older tests still insert consent rows as controlled SQL fixtures.
+
 ## Not implemented
 
-- Stop kinds other than consent revocation. `ReferenceStore.register_consent` now records an explicit consent
-  after asking the witness ([Voice reference enrollment](voice-reference-enrollment.md)); older tests still write
-  consent rows with raw SQL as controlled fixtures. `ReferenceStore.apply_consent_revocation` applies one consent revocation at a time; the
-  [local revocation witness](voice-reference-revocation-witness.md) publishes and replays them.
-- Erasure, sweeping, key management, key rotation and a non-local trusted checkpoint backend.
+- Automatic sweeping, key management, key rotation and a non-local trusted checkpoint backend.
 - Secure deletion. SQLite may keep old pages, and Python cannot wipe the returned bytes.
 
 ## Tests
