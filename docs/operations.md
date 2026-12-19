@@ -19,6 +19,25 @@
 
 The API and the worker share the SQLite file (WAL mode) and the audio directory, so they must run on the same host or volume.
 
+## Request logs
+
+Searches, recording identifiers, transcript versions and feed cursors can appear in
+URLs, including on unsuccessful requests. The `serve` and `serve-feed` commands disable
+Uvicorn access logging. The server error logger stays enabled. The `mcp` and `sync-once`
+commands suppress HTTPX request URLs at INFO while they run and restore the previous
+logging level when they exit. Use health checks and sync counts for monitoring.
+Dashboards that rely on one Uvicorn access line per request will lose that signal.
+
+For a staged rollout check a synthetic query and a synthetic feed read in a disposable
+archive. Inspect the application, proxy, supervisor and tracing logs separately for
+the marker, URL-encoded terms and opaque IDs. Avoid logging request targets, headers
+or bodies in other clients and gateways. Direct ASGI entry points, custom logging,
+external services and existing logs are outside the CLI settings.
+
+Before rolling back to a build with access logs, put equivalent filtering in place
+or isolate the service from private traffic. The change does not alter the archive
+or delete earlier logs.
+
 ## Auday batch-export import (fallback)
 
 Auday documents a batch export as a ZIP with one M4A file per hour. It documents no filename or metadata contract, so `agentch import-auday` treats every recording time as **unknown**: it never parses dates or times from member names, and no source start/end or spoken date is inferred. Server receipt is separate and is only a fallback for retention, not recording-date search. To attach authoritative times, pass `--timestamps MAP.json`, a JSON object mapping exact member names to ISO 8601 timestamps with a UTC offset (`{"<member>": "2026-12-01T10:00:00+09:00"}`). Entries without an offset are refused; mapping keys that match no member are listed in `unused_mapping_keys`.

@@ -56,6 +56,8 @@ docker compose exec api agentch token create --scope read --name my-agent
 
 The API binds to `127.0.0.1:8080`. Put a TLS reverse proxy in front of it before a device sends audio over a network.
 
+Search terms and feed cursors appear in request URLs. The built-in API and feed commands disable Uvicorn access logs. MCP and one-shot sync suppress HTTPX request logs. [Check proxy and external logs separately](docs/operations.md#request-logs).
+
 ### Using OpenAI for transcription
 
 Set `AGENTCH_TRANSCRIPTION_PROVIDER=openai`. The model defaults to `gpt-transcribe`; set `AGENTCH_OPENAI_MODEL` to use another one. The worker reads `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`) from **its own** environment. The API process never needs the key. Agentch does not enforce a spending cap; set limits in your provider account. See [docs/operations.md](docs/operations.md).

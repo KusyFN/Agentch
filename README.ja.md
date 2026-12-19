@@ -56,6 +56,8 @@ docker compose exec api agentch token create --scope read --name my-agent
 
 APIは `127.0.0.1:8080` で待ち受けます。端末からネットワーク経由で音声を送る前に、TLS対応のリバースプロキシを設置してください。
 
+リクエストのURLには検索語や差分の読み取り位置が含まれます。APIと差分配信の起動コマンドはUvicornのアクセスログを無効にし、MCPと同期コマンドはHTTPXのリクエストログを抑えます。[プロキシや外部のログは別途確認してください](docs/operations.md#request-logs)。
+
 ### OpenAIで文字起こしする
 
 `AGENTCH_TRANSCRIPTION_PROVIDER=openai` を設定します。既定モデルは `gpt-transcribe` です。別のモデルを使う場合は `AGENTCH_OPENAI_MODEL` を設定してください。ワーカーは**自身の環境**から `OPENAI_API_KEY` または `OPENAI_API_KEY_FILE` を読み取ります。APIプロセスにキーは不要です。Agentchは費用に上限を設けないので、必要ならプロバイダーのアカウントで設定してください。[運用ガイド](docs/operations.md)も参照してください。

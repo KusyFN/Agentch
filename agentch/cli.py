@@ -14,6 +14,8 @@ import signal
 import sqlite3
 import sys
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -415,7 +417,8 @@ def _serve(args: argparse.Namespace) -> int:
 
     from agentch.api import create_app
 
-    uvicorn.run(create_app(Settings.from_env()), host=args.host, port=args.port)
+    # Uvicorn's default access log includes the query string, including private search terms.
+    uvicorn.run(create_app(Settings.from_env()), host=args.host, port=args.port, access_log=False)
     return 0
 
 
@@ -425,7 +428,7 @@ def _serve_feed(args: argparse.Namespace) -> int:
     from agentch.api.feed import create_feed_app, require_loopback_host
 
     host = require_loopback_host(args.host)
-    uvicorn.run(create_feed_app(Settings.from_env()), host=host, port=args.port)
+    uvicorn.run(create_feed_app(Settings.from_env()), host=host, port=args.port, access_log=False)
     return 0
 
 
@@ -467,6 +470,18 @@ def _receipt_report(
         return None
 
 
+@contextmanager
+def _suppress_request_urls() -> Iterator[None]:
+    """HTTPX logs full URLs with topic terms, cursors and source ids at INFO."""
+    logger = logging.getLogger("httpx")
+    previous = logger.level
+    logger.setLevel(max(logging.WARNING, logger.getEffectiveLevel()))
+    try:
+        yield
+    finally:
+        logger.setLevel(previous)
+
+
 def _sync_once(args: argparse.Namespace) -> int:
     read_token = os.environ.get("AGENTCH_READ_TOKEN", "").strip()
     feed_token = os.environ.get("AGENTCH_FEED_TOKEN", "").strip()
@@ -476,14 +491,8 @@ def _sync_once(args: argparse.Namespace) -> int:
         raise ConfigError("provide two distinct loopback ports")
     if not 1 <= args.minutes <= 1440 or (args.expected is not None and not 1 <= args.expected < 2**31):
         raise ConfigError("invalid receipt window or expected count")
-    # httpx INFO includes the full query string, including cursors and validity source ids.
-    logger = logging.getLogger("httpx")
-    previous = logger.level
-    logger.setLevel(max(logging.WARNING, logger.getEffectiveLevel()))
-    try:
+    with _suppress_request_urls():
         return _poll_loopback(args, read_token, feed_token)
-    finally:
-        logger.setLevel(previous)
 
 
 def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -> int:
@@ -789,9 +798,14 @@ def _mcp(args: argparse.Namespace) -> int:
     token = os.environ.get("AGENTCH_READ_TOKEN", "").strip()
     if not token:
         raise ConfigError("AGENTCH_READ_TOKEN must hold a read-scope token")
-    # stdout carries the protocol; keep logs on stderr only.
-    logging.getLogger().handlers[:] = [logging.StreamHandler(sys.stderr)]
     api_url = os.environ.get("AGENTCH_API_URL", DEFAULT_API_URL).rstrip("/")
-    with httpx.Client(base_url=api_url, timeout=30.0) as client:
-        McpServer(client, token, summary_dir=args.summary_dir).serve(sys.stdin, sys.stdout)
+    # stdout carries the protocol. Restore the caller's handlers even if the stream fails.
+    root = logging.getLogger()
+    previous = list(root.handlers)
+    try:
+        root.handlers[:] = [logging.StreamHandler(sys.stderr)]
+        with _suppress_request_urls(), httpx.Client(base_url=api_url, timeout=30.0) as client:
+            McpServer(client, token, summary_dir=args.summary_dir).serve(sys.stdin, sys.stdout)
+    finally:
+        root.handlers[:] = previous
     return 0
