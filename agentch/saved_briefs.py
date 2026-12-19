@@ -6,7 +6,6 @@ Neither the API archive nor the incremental feed contains this client cache.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import date, timedelta
 import hmac
@@ -21,9 +20,11 @@ import httpx
 from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
 from agentch.db import transaction
 from agentch.feed_reader import FeedReader, SyncError, private_connection, recording_key
+from agentch.source_history import MAX_COUNTER
 from agentch.task_history import TaskConflict, check_task_page, refresh_task_history
 
 _DB = "summaries.sqlite3"
+Citation = tuple[str, int, int | None]  # recording ID, segment ID, latest revision (including a clear)
 _SCHEMA = """CREATE TABLE IF NOT EXISTS snapshot (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL, tag BLOB NOT NULL)"""
 # If the read API grows new fields, do not persist them until the client can review the change.
@@ -65,16 +66,23 @@ def _check_page(page: Page) -> date:
 
 def _check_retirements(conn: sqlite3.Connection, page: Page) -> None:
     """A restored server can attest to an old version. Never quote a known withdrawn source."""
-    pairs = ((item["citation"]["recording_id"], item["source_version"]) for item in page["results"])
-    _check_versions(conn, pairs, allow_unversioned=page["version"] is None)
+    versions = {}
+    citations = []
+    for item in page["results"]:
+        rid = item["citation"]["recording_id"]
+        if versions.setdefault(rid, item["source_version"]) != item["source_version"]:
+            raise InvalidOverview
+        citations.append((rid, item["citation"]["segment_id"], item["transcript"]["history_version"]))
+    _check_versions(conn, versions, allow_unversioned=page["version"] is None)
+    _check_edits(conn, versions, citations)
 
 
 def _check_versions(
-    conn: sqlite3.Connection, sources: Iterable[tuple[str, str | None]], *, allow_unversioned: bool,
+    conn: sqlite3.Connection, sources: dict[str, str | None], *, allow_unversioned: bool,
 ) -> None:
     versions = set()
     recordings = set()
-    for rid, version in sources:
+    for rid, version in sources.items():
         recordings.add(recording_key(rid))
         if version is None and allow_unversioned:
             # A recording completed before feed support has no comparable version. Never cache it.
@@ -93,11 +101,51 @@ def _check_versions(
             raise InvalidOverview
 
 
+def _check_edits(
+    conn: sqlite3.Connection, sources: dict[str, str | None], citations: list[Citation],
+) -> None:
+    """Guard even a backup older than our first poll. Read only rows for quoted recordings."""
+    if not citations:
+        return
+    keys = {recording_key(rid): rid for rid in sources}
+    placeholders = ",".join("?" for _ in keys)
+    protected = {}
+    for key, version, changed, raw in conn.execute(
+        f"SELECT key, version, clock_changed, revisions FROM citation_history WHERE key IN ({placeholders})",
+        tuple(keys),
+    ):
+        rid = keys[key]
+        revisions = json.loads(raw)
+        if not isinstance(revisions, dict) or changed not in (0, 1) or sources[rid] is None:
+            raise InvalidOverview
+        if changed and sources[rid] != version:
+            # A quote cannot prove the newly reported time belongs to a later clock correction.
+            raise InvalidOverview
+        protected[rid] = version, revisions
+    for rid, sid, latest in citations:
+        if (rid not in sources or type(sid) is not int or not 0 < sid <= MAX_COUNTER
+                or latest is not None and (type(latest) is not int or not 0 < latest <= MAX_COUNTER)):
+            raise InvalidOverview
+        if rid not in protected:
+            continue
+        version, revisions = protected[rid]
+        previous = revisions.get(str(sid))
+        if type(previous) is not int or not 0 <= previous <= MAX_COUNTER:
+            raise InvalidOverview  # No longer a surviving segment.
+        if sources[rid] == version:
+            if (latest or 0) != previous:
+                raise InvalidOverview
+        elif previous and (latest is None or latest <= previous):
+            # Equal counters on different branches can carry different words. Only
+            # the full feed reader can compare the two before admitting that version.
+            raise InvalidOverview
+
+
 @contextmanager
 def _open(directory: Path, *, read_only: bool) -> Iterator[sqlite3.Connection]:
     with private_connection(directory, _DB, read_only=read_only) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        expected = {"snapshot", "retired", "erased_recordings"}
+        expected = {"snapshot", "retired", "erased_recordings", "citation_history"}
         can_initialize = not read_only and tables <= expected and (not tables or "snapshot" in tables)
         if tables != expected and not can_initialize:
             raise SyncError("not a daily summary database")
@@ -145,9 +193,14 @@ class SavedBriefs:
                 conn.execute(_SCHEMA)
                 conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
                 conn.execute("CREATE TABLE IF NOT EXISTS erased_recordings (key TEXT PRIMARY KEY)")
+                conn.execute("""CREATE TABLE IF NOT EXISTS citation_history (
+                             key TEXT PRIMARY KEY, version TEXT NOT NULL, clock_changed INTEGER NOT NULL,
+                             revisions TEXT NOT NULL)""")
                 conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
                 conn.executemany("INSERT OR IGNORE INTO erased_recordings VALUES (?)",
                                  ((k,) for k in reader.erased_recordings()))
+                conn.executemany("INSERT OR REPLACE INTO citation_history VALUES (?,?,?,?)", reader.citation_history())
+                conn.execute("DELETE FROM citation_history WHERE key IN (SELECT key FROM erased_recordings)")
             refresh_task_history(self._directory, self._api, self._token)
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 try:
@@ -182,12 +235,13 @@ class SavedBriefs:
         except SyncError:
             raise InvalidOverview from None
 
-    def check_sources(self, sources: dict[str, str | None]) -> None:
+    def check_sources(self, sources: dict[str, str | None], citations: list[Citation]) -> None:
         """Apply the same local withdrawals to a live response from another quotation tool."""
         try:
             with _open(self._directory, read_only=True) as conn:
                 self._load(conn)
-                _check_versions(conn, sources.items(), allow_unversioned=True)
+                _check_versions(conn, sources, allow_unversioned=True)
+                _check_edits(conn, sources, citations)
         except SyncError:
             raise InvalidOverview from None
 

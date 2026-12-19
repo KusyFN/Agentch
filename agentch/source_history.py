@@ -10,6 +10,7 @@ import sqlite3
 
 from agentch.feed_client import Json, SyncError
 
+MAX_COUNTER = 2**63 - 1  # Source IDs and counters must fit in an archive SQLite INTEGER.
 SCHEMA = """CREATE TABLE IF NOT EXISTS source_history (
     recording_key TEXT PRIMARY KEY, version TEXT NOT NULL, history TEXT NOT NULL)"""
 
@@ -19,7 +20,7 @@ class HistoryConflict(SyncError):
 
 
 def _counter(value: int) -> int:
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= MAX_COUNTER:
         raise SyncError("invalid source history counter")
     return value
 
@@ -40,7 +41,7 @@ class History:
         revisions = {}
         for part in payload["segments"]:
             sid = part["segment_id"]
-            if type(sid) is not int or sid <= 0 or sid in remaining:
+            if type(sid) is not int or not 0 < sid <= MAX_COUNTER or sid in remaining:
                 raise SyncError("invalid source history segment")
             remaining.add(sid)
             transcript = part["transcript"]
@@ -86,7 +87,8 @@ class History:
         clock, times, erased, remaining, revisions = json.loads(raw)
         if (not isinstance(times, list) or len(times) != 2
                 or any(t is not None and not isinstance(t, str) for t in times)
-                or not isinstance(remaining, list) or any(type(sid) is not int or sid < 1 for sid in remaining)
+                or not isinstance(remaining, list)
+                or any(type(sid) is not int or not 0 < sid <= MAX_COUNTER for sid in remaining)
                 or len(set(remaining)) != len(remaining) or not isinstance(revisions, dict)):
             raise SyncError("invalid saved source history")
         live = frozenset(remaining)

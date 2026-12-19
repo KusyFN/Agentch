@@ -82,7 +82,7 @@ def test_a_later_clear_or_erasure_of_a_corrected_segment_is_a_new_decision(harne
         assert conn.execute("SELECT count(*) FROM source_history").fetchone() == (0,)
 
 
-@pytest.mark.parametrize("tamper", ["missing_number", "inconsistent_number", "negative", "boolean"])
+@pytest.mark.parametrize("tamper", ["missing_number", "inconsistent_number", "negative", "boolean", "overflow"])
 def test_invalid_history_does_not_advance_the_reader_or_disclose_text(harness, feed, tmp_path, monkeypatch, tamper):
     token = _activate(harness)
     rid = _transcribe(harness, ["訂正前。"], seed=9552)
@@ -97,7 +97,9 @@ def test_invalid_history_does_not_advance_the_reader_or_disclose_text(harness, f
         data = response.json()
         transcript = data["items"][0]["segments"][0]["transcript"]
         transcript["history_version"] = {"missing_number": None, "inconsistent_number": 3,
-                                         "negative": -1, "boolean": True}[tamper]
+                                         "negative": -1, "boolean": True, "overflow": 2**63}[tamper]
+        if tamper == "overflow":
+            transcript["version"] = transcript["history_version"]
         return httpx.Response(200, json=data, request=response.request)
 
     with monkeypatch.context() as patch:
