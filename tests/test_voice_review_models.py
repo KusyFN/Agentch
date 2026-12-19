@@ -28,7 +28,8 @@ from agentch.worker import Worker
 from scripts.evaluate_speaker_screen import _EMBEDDING, _PROBES, _REFERENCE, _SEGMENTATION, _render
 
 
-def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(pilot, monkeypatch, tmp_path):
+@pytest.fixture
+def enrolled_pilot(pilot, monkeypatch, tmp_path):
     segmentation = Path(os.environ["AGENTCH_EVAL_SEGMENTATION_MODEL"])
     embedding = Path(os.environ["AGENTCH_EVAL_EMBEDDING_MODEL"])
     for path, expected in ((segmentation, _SEGMENTATION), (embedding, _EMBEDDING)):
@@ -64,7 +65,12 @@ def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(pilot, mo
     assert pilot.authorize("--subject-consented")[0] == 0
     assert pilot.enroll("first", REF_1)[0] == 0
     assert pilot.enroll("second", REF_2)[0] == 0
-    query = ("review-recording", "--recording-id", recordings[2])
+    return pilot
+
+
+def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(enrolled_pilot):
+    pilot = enrolled_pilot
+    query = ("review-recording", "--recording-id", pilot.recordings[2])
     code, result, error = pilot.pilot(*query)
     assert code == 0 and not error and len(result["windows"]) == 1
     window = result["windows"][0]
@@ -76,3 +82,70 @@ def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(pilot, mo
     assert code == 0 and after["windows"][0]["state"] == "unknown"
     assert after["windows"][0]["candidate_person_id"] is None
     assert pilot.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(0,)]
+
+
+@pytest.mark.skipif(not os.environ.get("AGENTCH_EVAL_LONG_REVIEW_HOURS"), reason="opt-in long Japanese timeline")
+def test_restarting_local_review_of_generated_japanese_speech(enrolled_pilot, tmp_path):
+    """Stop after an uncommitted page. Reopen the same authorized sources in a fresh process."""
+    import json
+    from collections import Counter
+    from contextlib import closing
+    from datetime import timedelta
+
+    from test_voice_reference_intents import _rows
+    from voice_long_benchmark import PAGE_SIZE, generate_timeline, measure
+
+    from agentch.auth import create_token
+    from agentch.db import connect
+    from agentch.intake import IntakeRequest, register_upload, stage_upload
+    from agentch.timeutil import to_ms
+
+    pilot = enrolled_pilot
+    hours = int(os.environ["AGENTCH_EVAL_LONG_REVIEW_HOURS"])
+    source = generate_timeline(tmp_path, hours)
+    harness = pilot.harness
+    store = AudioStore(harness.settings.audio_dir)
+    now = harness.clock()
+    with closing(connect(harness.settings.db_path)) as conn:
+        token_id, _ = create_token(conn, name="generated fixture", scope="ingest", now_ms=to_ms(now))
+        with source.open("rb") as handle:
+            staged = stage_upload(handle, store, harness.settings.max_upload_bytes)
+        when = (now - timedelta(hours=hours)).isoformat()
+        request = IntakeRequest("manual", token_id, None, when, source.name, None)
+        rid = register_upload(conn, store, harness.settings, staged, request, to_ms(now)).recording_id
+    worker = measure(pilot, rid, "transcribe")
+    [(duration, retained, state)] = _rows(
+        harness, "SELECT duration_ms, speech_ms, status FROM recordings WHERE id=?", rid,
+    )
+    assert state == "transcribed" and duration == hours * 3600000
+    segments = _rows(harness, "SELECT id, start_ms, end_ms FROM segments WHERE recording_id=? ORDER BY id", rid)
+    assert worker["calls"] == len(segments)
+    first = measure(pilot, rid, "interrupt")
+    second = measure(pilot, rid, "resume", first["cursor"])
+    replayed = [w[:3] for w in second["committed"][:PAGE_SIZE]]
+    assert len(replayed) == PAGE_SIZE and replayed == first["lost"]
+    delivered = first["committed"] + second["committed"]
+    assert [tuple(w[:3]) for w in delivered] == segments
+    # One utterance per minute, including the final quiet line of each cycle.
+    assert [w[1] // 60000 for w in delivered] == list(range(60 * hours))
+    counts = Counter(w[3] for w in delivered)
+    assert not counts["manual"]
+    # Only the first four lines of each cycle are clean examples of the enrolled voice.
+    # Lines 5–8 are other voices, line 9 is mixed, and line 10 is the deliberately quiet voice.
+    proposed = Counter((w[1] // 60000) % 10 for w in delivered if w[3] == "candidate")
+    false_ids = sum(proposed[i] for i in range(4, 9))
+    missed_clean = 24 * hours - sum(proposed[i] for i in range(4))
+    assert _rows(harness, "SELECT COUNT(*) FROM recording_speaker_people WHERE recording_id=?", rid) == [(0,)]
+    assert pilot.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(2,)]
+    report = {
+        "hours": hours, "retained_ms": retained, "worker": worker, "delivered": len(delivered),
+        "states": counts, "page_recomputed": len(replayed),
+        "repeated_delivery": len(delivered) - len({w[0] for w in delivered}),
+        "missed_clean": missed_clean, "false_ids": false_ids, "quiet_candidates": proposed[9],
+        "review_seconds": [first["seconds"], second["seconds"]],
+        "review_peak_mib": [first["peak_mib"], second["peak_mib"]],
+        "last_end_ms": delivered[-1][2],
+    }
+    with pilot.capsys.disabled():
+        print("generated_review", json.dumps(report, sort_keys=True), flush=True)
+    assert false_ids == 0 and proposed[9] == 0
