@@ -58,13 +58,16 @@ def _page(items: list[Any], limit: int, offset: int) -> tuple[list[Any], int | N
     return items[:limit], (offset + limit if has_more else None)
 
 
-def _recall_excerpt(row: sqlite3.Row, hit: daily_recall.Match) -> dict[str, Any]:
+def _recall_excerpt(
+    row: sqlite3.Row, hit: daily_recall.Match, versions: dict[str, str | None],
+) -> dict[str, Any]:
     item = segment_view(row, [hit.anchor] if hit.anchor else [])
     if item["snippet_truncated"]:
         extra = daily_recall.related_snippet(row["text"], item["snippet"])
         if extra:
             item["related_snippet"] = extra
     item["match"] = hit.kind
+    item["source_version"] = versions[row["recording_id"]]
     item["recorded_at"] = iso_from_ms(row["occurred_at_ms"])
     item["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
     return item
@@ -118,6 +121,7 @@ def recall_day(
             if version is not None and version == known_version:
                 return {**body, "version": version, "unchanged": True}
 
+        versions = {source["id"]: source["version_id"] for source in sources}
         for row, hit in scan.matches(conn, sources, terms):
             if brief is not None:
                 brief.consider(row)
@@ -125,9 +129,12 @@ def recall_day(
             matched += 1
             if not offset < matched <= offset + limit:
                 continue
-            results.append(_recall_excerpt(row, hit))
+            results.append(_recall_excerpt(row, hit, versions))
         if brief is not None:
-            results = [_recall_excerpt(row, daily_recall.Match("overview", cue)) for row, cue in brief.excerpts(conn)]
+            results = [
+                _recall_excerpt(row, daily_recall.Match("overview", cue), versions)
+                for row, cue in brief.excerpts(conn)
+            ]
             body["eligible_segments"] = brief.eligible
             body["omitted_segments"] = brief.eligible - len(results)
     return {

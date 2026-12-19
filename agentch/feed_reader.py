@@ -195,6 +195,12 @@ class FeedReader:
         conn.execute("UPDATE reader SET checkpoint=?", (target,))
         return _changes(conn, rewind)
 
+    def retired_versions(self) -> Iterator[str]:
+        """Stream previously invalidated version IDs only, without opening the feed or returning text."""
+        with private_connection(self._directory, "transcripts.sqlite3", read_only=True) as conn:
+            for row in conn.execute("SELECT version FROM retired"):
+                yield row["version"]
+
     def pending(self, limit: int = MAX_VALIDITY_SOURCES) -> tuple[Pending, ...]:
         """Unacknowledged ids only. Call validate_and_read before using any text."""
         if not 1 <= limit <= MAX_VALIDITY_SOURCES:

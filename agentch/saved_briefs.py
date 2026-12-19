@@ -11,6 +11,7 @@ from datetime import date, timedelta
 import hmac
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Iterator
 
@@ -18,7 +19,7 @@ import httpx
 
 from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
 from agentch.db import transaction
-from agentch.feed_reader import SyncError, private_connection
+from agentch.feed_reader import FeedReader, SyncError, private_connection
 
 _DB = "summaries.sqlite3"
 _SCHEMA = """CREATE TABLE IF NOT EXISTS snapshot (
@@ -26,7 +27,7 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS snapshot (
 # If the read API grows new fields, do not persist them until the client can review the change.
 _PAGE = frozenset("content_notice day timezone start end_exclusive terms view version unchanged results "
                   "ambiguous_segments next_offset eligible_segments omitted_segments retrieval".split())
-_EXCERPT = frozenset("citation spoken_at time_basis time_precision spoken_within speaker chunk_speaker transcript "
+_EXCERPT = frozenset("citation source_version spoken_at time_basis time_precision spoken_within speaker chunk_speaker transcript "
                      "snippet snippet_truncated match recorded_at confirmed_person".split())
 _DETAILS = {
     "citation": "recording_id segment_id start_ms end_ms ref",
@@ -60,11 +61,29 @@ def _check_page(page: Page) -> date:
     return date.fromisoformat(page["day"])
 
 
+def _check_retirements(conn: sqlite3.Connection, page: Page) -> None:
+    """A restored server can attest to an old version. Never quote a known withdrawn source."""
+    versions = set()
+    for item in page["results"]:
+        version = item["source_version"]
+        if version is None and page["version"] is None:
+            # A recording completed before feed support has no comparable version. Never cache it.
+            continue
+        if not isinstance(version, str) or not re.fullmatch(r"tfv_[0-9a-f]{32}", version):
+            raise InvalidOverview
+        versions.add(version)
+    if versions:
+        placeholders = ",".join("?" for _ in versions)
+        if conn.execute(f"SELECT 1 FROM retired WHERE version IN ({placeholders}) LIMIT 1", tuple(versions)).fetchone():
+            raise InvalidOverview
+
+
 @contextmanager
 def _open(directory: Path, *, read_only: bool) -> Iterator[sqlite3.Connection]:
     with private_connection(directory, _DB, read_only=read_only) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if (read_only or tables) and tables != {"snapshot"}:
+        can_initialize = not read_only and (not tables or tables == {"snapshot"})
+        if tables != {"snapshot", "retired"} and not can_initialize:
             raise SyncError("not a daily summary database")
         yield conn
 
@@ -80,7 +99,7 @@ class SavedBriefs:
     def _tag(self, payload: str) -> bytes:
         # Bind even an unchanged quote to this API origin and credential. The file contains
         # plaintext excerpts and a local integrity tag, never the bearer token.
-        scope = f"agentch:briefs:v1\0{self._api.base_url}\0"
+        scope = f"agentch:briefs:v2\0{self._api.base_url}\0"
         return hmac.digest(self._token.encode(), (scope + payload).encode(), "sha256")
 
     def _load(self, conn: sqlite3.Connection) -> tuple[bytes | None, dict[str, str]]:
@@ -100,11 +119,17 @@ class SavedBriefs:
             raise InvalidOverview
         return response.json()
 
-    def refresh(self) -> dict[str, int]:
+    def refresh(self, reader: FeedReader) -> dict[str, int]:
         """Serialize overlapping polls on the client file. No writer lock on the API archive."""
         try:
+            # Publish withdrawals independently. A failure reading either day must not
+            # roll back a retirement the feed has already confirmed. MCP never needs
+            # the feed token or access to the separate transcript replica.
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 conn.execute(_SCHEMA)
+                conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
+                conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
+            with _open(self._directory, read_only=False) as conn, transaction(conn):
                 try:
                     _, saved = self._load(conn)
                 except InvalidOverview:
@@ -120,6 +145,8 @@ class SavedBriefs:
                     saved = {}
                 else:
                     raise InvalidOverview
+                for page in pair:
+                    _check_retirements(conn, page)
                 payload = json.dumps(saved, ensure_ascii=False)
                 conn.execute("INSERT OR REPLACE INTO snapshot VALUES (1,?,?)", (payload, self._tag(payload)))
                 return {"saved": len(saved), "uncacheable": 2 - len(saved),
@@ -137,4 +164,12 @@ class SavedBriefs:
         if tag != self._loaded:
             self._memory = DailyMemory(saved)
             self._loaded = tag
-        return self._memory.recall(fetch, params)
+        page = self._memory.recall(fetch, params)
+        try:
+            with _open(self._directory, read_only=True) as conn:
+                _check_retirements(conn, page)
+        except SyncError:
+            self._memory = DailyMemory()
+            self._loaded = None
+            raise InvalidOverview from None
+        return page

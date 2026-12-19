@@ -122,6 +122,7 @@ no saved entry. No scheduler is installed.
   a fresh read every time. `summaries=null` with the flag set means refresh did not
   succeed. Check intake and sync separately. Retry the poll without resetting the
   transcript checkpoint. A failed refresh leaves the last committed pair on disk.
+  Receipt status can fail independently even when both summaries were refreshed.
 - In MCP use `recall_day` with `{"day":"今日","view":"brief"}`. After a restart the first
   call should return `retrieval=saved` if the server validates the same version. For
   follow-ups use the returned date with `q`. A partial or truncated brief still triggers
@@ -129,8 +130,8 @@ no saved entry. No scheduler is installed.
 - An unreadable, tampered or wrong-credential cache cannot answer questions. After
   credential rotation run a fresh authorized poll, then restart MCP with the new
   credential. Do not copy a cache across archives. On restore stop both clients,
-  reconcile corrections and erasures on the server and discard the old cache before
-  resuming. An old archive can hold old source versions.
+  reconcile corrections and erasures on the server and refresh from the surviving
+  independent reader before resuming. An old archive can hold old source versions.
 - To roll back, omit both options and remove the dedicated summaries subdirectory and
   any copies under your local retention policy. Keep the feed reader checkpoint and
   mock delivery receipts. No change to the Agentch archive is needed.
@@ -139,6 +140,27 @@ no saved entry. No scheduler is installed.
 local run started both HTTP servers and a fresh stdio MCP process for each request.
 It checked initial sync, an unchanged poll, a correction and erasure against a
 disposable archive. This does not verify a hosted connector or a device.
+
+### Restoring a server with a surviving reader
+
+Upgrade the server and run `sync-once --refresh-summaries` before enabling the new
+MCP client. Each successful feed poll with that option first copies the reader's
+retired version IDs to a local index in the summaries directory. This commit
+survives a failure to refresh either day. The index contains no transcript text.
+Keep both private client stores separate from server backups. Refresh from the
+reader again if either step fails or the process stops between commits.
+
+With `--summary-dir`, `recall_day` checks all returned quotes against this index
+after server validation, including targeted searches and cached results. On a
+match it withholds the entire answer. A refresh also rejects such a pair. Stop
+using a restored archive until you reconcile the affected revisions and repeat
+the poll. Do not clear the reader to force acceptance.
+
+This guard only covers changes the reader learned and copied. It cannot detect
+edits lost before a poll, pre-feed recordings, loss of both client stores or
+rollback of the reader itself. Other tools, raw API calls and RAM-only clients
+do not consult this local index. Check the operator correction and deletion
+records independently before serving any restored archive or rolling back the client.
 
 ## One-shot sync check
 

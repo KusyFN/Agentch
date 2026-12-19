@@ -512,11 +512,11 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         except SyncError as exc:
             print(f"sync failed: {exc}", file=sys.stderr)
             changes = None
-        if args.refresh_summaries and changes is not None and intake is not None:
+        if args.refresh_summaries and changes is not None:
             from agentch.saved_briefs import SavedBriefs
 
             try:
-                summaries = SavedBriefs(args.reader_dir / "summaries", api, read_token).refresh()
+                summaries = SavedBriefs(args.reader_dir / "summaries", api, read_token).refresh(reader)
             except SyncError as exc:
                 print(f"summary refresh failed: {exc}", file=sys.stderr)
         if args.preview_reminders and changes is not None and intake is not None:
