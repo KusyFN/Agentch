@@ -54,13 +54,15 @@ from typing import Any
 
 from agentch import voice_reference_intents as intents
 from agentch.config import Settings
-from agentch.db import SCHEMA_VERSION, connect_existing, read_snapshot
+from agentch.db import SCHEMA_VERSION, connect_existing, connect_readonly, read_snapshot
+from agentch.diarizer_sherpa import SherpaOnnxOptions, build_sherpa_onnx_diarizer
 from agentch.people import PERSON_ID_PATTERN
 from agentch.timeutil import Clock, to_ms, utc_now
 from agentch.voice_chunk_hint_span import SUCCEEDED as HINT_SUCCEEDED
 from agentch.voice_chunk_hint_span import ChunkHintSpan, chunk_hint_binding_is_current, derive_chunk_hint_embedding
 from agentch.voice_embedding import DEFAULT_NAMESPACE, EmbeddingBackend, build_sherpa_embedding_backend
 from agentch.voice_query_span import SUCCEEDED, QuerySpan, derive_query_embedding
+from agentch.voice_recording_review import ReviewRequest, review_page
 from agentch.voice_reference_archive_gate import archive_checked_reference_source
 from agentch.voice_reference_eligibility import (
     CONSENT_ID_PATTERN,
@@ -89,6 +91,7 @@ from agentch.voice_reference_store import (
     initialize_reference_store,
     open_reference_store,
 )
+from agentch.voice_screen import TurnDetector
 from agentch.voice_speaker_candidate import (
     ChunkHintQuery,
     DiarizedSlotQuery,
@@ -152,12 +155,25 @@ def build_default_backend(model: EmbeddingModelConfig) -> EmbeddingBackend:
     return build_sherpa_embedding_backend(model.path, model.sha256, namespace=model.namespace)
 
 
+def build_review_models(settings: Settings, model: EmbeddingModelConfig) -> tuple[EmbeddingBackend, TurnDetector]:
+    """Use the configured local models, never a cloud speaker hint or an unverified fallback."""
+    if settings.diarizer != "sherpa-onnx":
+        raise PilotRefused("review_disabled", "review requires the local sherpa-onnx diarizer")
+    options = SherpaOnnxOptions.from_settings(settings)
+    if options.embedding_model != model.path or options.max_audio_seconds < 15:
+        raise PilotRefused("review_config", "review needs the pilot embedding model and a diarizer limit of at least 15s")
+    # Verify the configured fingerprint before the detector also opens the embedding file.
+    backend = build_default_backend(model)
+    return backend, build_sherpa_onnx_diarizer(options)
+
+
 @dataclass(frozen=True)
 class PilotDependencies:
     """What the CLI injects. Tests replace the clock and the backend factory; production uses the defaults."""
 
     clock: Clock = utc_now
     backend_factory: BackendFactory = field(default=build_default_backend)
+    review_factory: Callable[[Settings, EmbeddingModelConfig], tuple[EmbeddingBackend, TurnDetector]] = build_review_models
 
     def clock_ms(self) -> int:
         return to_ms(self.clock())
@@ -336,8 +352,8 @@ def _fsync_directory(directory: Path) -> None:
         os.close(fd)
 
 
-def _open_archive(settings: Settings) -> sqlite3.Connection:
-    """Opens the existing main database read-write without creating or migrating it."""
+def _open_archive(settings: Settings, *, readonly: bool = False) -> sqlite3.Connection:
+    """Open the existing archive without creating or migrating it."""
     try:
         info = os.lstat(settings.db_path)
     except FileNotFoundError:
@@ -345,7 +361,7 @@ def _open_archive(settings: Settings) -> sqlite3.Connection:
                                               "one") from None
     if not stat.S_ISREG(info.st_mode):
         raise PilotRefused("archive_missing", "the archive database is not a regular file")
-    conn = connect_existing(settings.db_path)
+    conn = connect_readonly(settings.db_path) if readonly else connect_existing(settings.db_path)
     row = conn.execute("SELECT version FROM schema_meta").fetchone()
     if row is None or row[0] != SCHEMA_VERSION:
         conn.close()
@@ -538,6 +554,25 @@ def candidate(
         "requires_human_confirmation": proposal.requires_human_confirmation,
         "calibrated": proposal.calibrated,
     }
+
+
+def review_recording(
+    config: PilotConfig, settings: Settings, deps: PilotDependencies, *,
+    recording_id: str, limit: int, cursor: str | None,
+) -> dict[str, Any]:
+    """Compare short windows against consented examples without updating the archive or enrolling a probe."""
+    _require_enabled(config, settings)
+    try:
+        request = ReviewRequest(recording_id, limit, cursor)
+    except ValueError:
+        raise PilotRefused("input_invalid", "invalid recording review request or cursor") from None
+    model = _require_model(config)
+    key = read_key_file(config)
+    backend, detector = deps.review_factory(settings, model)
+    with closing(_open_archive(settings, readonly=True)) as conn:
+        with _open_store(config, deps, replay=False) as (_, store):
+            source = archive_checked_reference_source(store, conn, clock=deps.clock, key=key, key_id=config.key_id)
+            return review_page(conn, settings, request, backend=backend, detector=detector, source=source, clock=deps.clock)
 
 
 def chunk_hint_candidate(

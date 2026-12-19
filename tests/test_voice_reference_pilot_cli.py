@@ -228,7 +228,8 @@ def test_disabled_config_or_setting_refuses_every_gated_action_and_creates_nothi
     pilot.write_config(pilot.config(enabled=config_enabled))
     monkeypatch.setenv("AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED", setting)
     for code, result, err in (pilot.pilot("init", "--create-key"), pilot.authorize("--subject-consented"),
-                              pilot.enroll("first", REF_1), pilot.candidate()):
+                              pilot.enroll("first", REF_1), pilot.candidate(),
+                              pilot.pilot("review-recording", "--recording-id", pilot.recordings[2])):
         assert code == 2 and result is None and "nothing was done" in err
     assert not pilot.store_dir.exists() and not pilot.witness_dir.exists() and not pilot.key_file.parent.exists()
 

@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentch import voice_reference_intents as intents
-from agentch.audio import ms_to_sample
+from agentch.audio import PcmAudio, ms_to_sample
 from agentch.chunk_block_commitments import StoredChunkCommitments, load_chunk_commitments
 from agentch.config import Settings
 from agentch.db import read_snapshot
@@ -85,6 +85,7 @@ from agentch.voice_embedding import (
     require_backend_spec,
 )
 from agentch.voice_match_preview import SpanQuality
+from agentch.voice_screen import TurnDetector, screen_span
 from agentch.wav_block_commitments import BlockCommitmentError, read_committed_span
 from agentch.wav_span import SAMPLE_RATE, WavSpan
 
@@ -244,7 +245,8 @@ def _require_platform_support() -> None:
         raise _Refused("source_unavailable")  # this platform cannot open beneath a directory without links
 
 
-def _embed_bound_span(root: os.PathLike[str] | str, binding: _Binding, backend: EmbeddingBackend) -> SpanEmbedding:
+def _embed_bound_span(root: os.PathLike[str] | str, binding: _Binding, backend: EmbeddingBackend, *,
+                      detector: TurnDetector | None = None) -> SpanEmbedding:
     """Steps 5 to 7 up to the file identity check: opens, verifies, embeds and re-checks the bound chunk file.
 
     Runs with no database transaction open. The caller re-reads its binding afterwards in a new snapshot.
@@ -259,7 +261,16 @@ def _embed_bound_span(root: os.PathLike[str] | str, binding: _Binding, backend: 
         pcm = _read_verified_span(fd, binding)
 
         span_ms = binding.local_end_ms - binding.local_start_ms
-        quality = SpanQuality(speech_ms=span_ms, overlap=False, noisy=False)  # see "Limitations" above
+        if detector is None:
+            # Only the original operator-selected spans rely on an explicit clean-span assertion.
+            quality = SpanQuality(speech_ms=span_ms, overlap=False, noisy=False)
+        else:
+            decision = screen_span(PcmAudio(pcm.samples, pcm.sample_rate), detector)
+            if decision.quality is None:
+                if decision.code in {"detector_failed", "invalid_turns", "invalid_audio"}:
+                    raise _Refused("screen_unavailable")
+                raise _Refused("query_not_eligible")
+            quality = decision.quality
         try:
             embedding = embed_wav_span(pcm, binding.local_start_ms, binding.local_end_ms, quality, backend)
         except VoiceEmbeddingError:

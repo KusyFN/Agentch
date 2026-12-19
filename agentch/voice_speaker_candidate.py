@@ -70,6 +70,7 @@ from agentch.voice_match_preview import (
     _check_span,
     _span_eligible,
     _unit_vector,
+    preview_recording_match,
     preview_voice_match,
 )
 from agentch.voice_reference_eligibility import (
@@ -91,6 +92,7 @@ SPEAKER_ID_PATTERN = r"^spk_[0-9a-f]{32}$"  # recording_speakers.speaker_id
 MAX_HINT_ORDINAL = 26
 MAX_HINT_CHUNK_INDEX = 100_000
 MAX_SEGMENT_ID = 2**63 - 1
+MAX_REVIEW_WINDOWS = 32
 
 _RECORDING_ID = re.compile(RECORDING_ID_PATTERN)
 _SLOT_LABEL = re.compile(SLOT_LABEL_PATTERN)
@@ -244,19 +246,69 @@ def propose_chunk_hint_candidate(
     return ChunkHintNameCandidate(code, hint_key, hint.segment_id, person_id)
 
 
+def _authorized_templates(request: MatchRequest, source: AuthorizedReferenceSource) -> list[ConfirmedVoiceTemplate]:
+    try:
+        references = source.read_authorized(request, max_references=MAX_REFERENCES_PER_SNAPSHOT)
+    except Exception:
+        raise _SnapshotRefused("references_unavailable") from None
+    return _templates_from_snapshot(references, request)
+
+
+def _confirm_snapshot(request: MatchRequest, source: AuthorizedReferenceSource,
+                      templates: list[ConfirmedVoiceTemplate]) -> None:
+    # Every competitor, including a runner-up, must remain eligible with the same binding and vector.
+    reference_ids = tuple(sorted(template.sample_id for template in templates))
+    try:
+        confirmed = source.confirm_still_authorized(request, reference_ids)
+    except Exception:
+        confirmed = False
+    if confirmed is not True:
+        raise _SnapshotRefused("authorization_not_confirmed")
+
+
+def match_recording_page(queries: Sequence[QueryVoice], source: AuthorizedReferenceSource, *,
+                         enabled: bool = False) -> tuple[str | None, ...]:
+    """Compare bounded, already screened spans of one recording against one complete snapshot.
+
+    Output order matches the input. No partial results on a refused snapshot. A caller must
+    still check the source recording for changes before exposing these provisional IDs.
+    """
+    if enabled is not True:
+        raise _SnapshotRefused("disabled")
+    if not 1 <= len(queries) <= MAX_REVIEW_WINDOWS:
+        raise VoiceMatchInputError("invalid review page size")
+    checked = []
+    request = None
+    for voice in queries:
+        if not isinstance(voice, QueryVoice):
+            raise VoiceMatchInputError("review requires a QueryVoice")
+        _check_recording_id("review", voice.recording_id)
+        query, current = _validated_voice("review", voice.recording_id, voice.extractor, voice.span, voice.vector)
+        if request is not None and current != request:
+            raise VoiceMatchInputError("recording and extractor must be the same for every review window")
+        if not _span_eligible(query.span):
+            raise _SnapshotRefused("query_not_eligible")
+        checked.append(query)
+        request = current
+    templates = _authorized_templates(request, source)
+    suggestions = []
+    for query in checked:
+        preview = preview_recording_match(query, templates)
+        if preview.excluded:
+            raise _SnapshotRefused("references_unusable")
+        suggestions.append(preview.candidate_person_id)
+    if any(suggestions):
+        _confirm_snapshot(request, source, templates)
+    return tuple(suggestions)
+
+
 def _propose(query: QueryVoice, request: MatchRequest, source: AuthorizedReferenceSource,
              ) -> tuple[ResultCode, str | None]:
     """The shared matching path for a validated query: (code, person_id only for ``candidate``)."""
     if not _span_eligible(query.span):
-        # The preview would abstain anyway; refusing here also keeps references from being opened for nothing.
         return "query_not_eligible", None
-
     try:
-        references = source.read_authorized(request, max_references=MAX_REFERENCES_PER_SNAPSHOT)
-    except Exception:
-        return "references_unavailable", None
-    try:
-        templates = _templates_from_snapshot(references, request)
+        templates = _authorized_templates(request, source)
     except _SnapshotRefused as refused:
         return refused.code, None
 
@@ -268,14 +320,10 @@ def _propose(query: QueryVoice, request: MatchRequest, source: AuthorizedReferen
     if preview.outcome != "candidate":
         return "no_match", None
 
-    # The candidate was computed from the whole eligible set (rivals included), so that set must hold unchanged.
-    reference_ids = tuple(sorted(template.sample_id for template in templates))
     try:
-        confirmed = source.confirm_still_authorized(request, reference_ids)
-    except Exception:
-        confirmed = False
-    if confirmed is not True:
-        return "authorization_not_confirmed", None
+        _confirm_snapshot(request, source, templates)
+    except _SnapshotRefused as refused:
+        return refused.code, None
     return "candidate", preview.candidate_person_id
 
 

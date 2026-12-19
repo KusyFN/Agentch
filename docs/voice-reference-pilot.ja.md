@@ -11,6 +11,7 @@
 | `enroll` | 範囲を限ったローカルの抽出器で [`enroll_reference`](voice-reference-enrollment.ja.md) を実行します。 |
 | `candidate` | [アーカイブ側を確認する保存先ソース](voice-reference-snapshot.ja.md)を使い、[`propose_speaker_candidate`](voice-speaker-candidate.ja.md) を実行します。 |
 | `chunk-hint-candidate` | チャンク内の話者ヒントが付いた区間を読み取り、同じ参照で照合します（手順6b）。 |
+| `review-recording` | 次の録音を短く区切り、ローカルモデルで発話の重なりや雑音を確認してから、区間ごとに話者候補を調べます（手順6c）。 |
 | `revoke-consent` | `RevocationWitness.publish_consent_revocation` で停止を公開し、`replay_stops` で保存先に適用します。 |
 | `replay` | `replay_stops` を実行します。 |
 
@@ -129,6 +130,27 @@ agentch voice-reference-pilot chunk-hint-candidate --config pilot.json \
 
 候補が出ると、その人の ID と対象の `segment_id`、`requires_human_confirmation: true`、`calibrated: false` が返ります。自動では保存しません。確認できた場合だけ、既存の管理 API でその発話を割り当てます。同じヒントが付いた別の発話には反映しません。同じ発話内の話者混在や、話者が切り替わる時刻の誤りは検出できません。
 
+## 6c. 話者や時刻を指定せずに次の録音を調べる
+
+試験環境を分け、合成音声だけを使います。別々の録音2本で同じ架空の人物を確認し、本人の同意を得る手順を再現して見本を登録した後、次の録音を指定します。
+
+```sh
+export AGENTCH_DIARIZER=sherpa-onnx
+export AGENTCH_DIARIZER_SEGMENTATION_MODEL=/absolute/path/to/segmentation.onnx
+export AGENTCH_DIARIZER_EMBEDDING_MODEL=/absolute/path/to/embedding.onnx
+agentch voice-reference-pilot review-recording --config pilot.json --recording-id rec_... --limit 8
+```
+
+環境変数はこのコマンドを使う環境だけに設定します。声の特徴を抽出するモデルのパスとハッシュ値は、試験用の設定に合わせます。話者分離の上限は15秒以上にしてください。ワーカーの300秒の上限や文字起こしの方法は変わりません。ワーカーが音声を書き込んだときの照合値が必要です。元のアップロード音声の読み直し、文字起こしの再依頼、照合値の後付けは行いません。
+
+アーカイブは読み取り専用で開きます。話者ラベルのない発話も最長15秒に区切ります。出典には録音ID、発話ID、録音開始日時（不明なら `null`）、元の録音に対する開始位置（`start_ms`）と終了位置（`end_ms`）を付けます。位置の単位はミリ秒で、終了位置は含みません。候補が当てはまるのはその範囲だけです。
+
+人が付けた名前や本人指定（`manual`）を優先します。話者候補（`candidate`）だけに人物IDが付きます。発話が短い、声が重なる、雑音が多い、一致が弱い、候補が僅差といった場合は不明（`unknown`）になります。[合成音声の試験](speaker-screen.md)では本人の声も多く見逃しました。候補は人物の登録、見本の追加、本人指定、通知には使いません。
+
+1回に調べる区間は1〜32件です。続きがあれば `next_cursor` を `--cursor` に渡し、`null` になるまで繰り返します。録音が更新された場合（`stale_cursor`）や照合中に出典などが変わった場合（`authorization_changed`）は、それまでの候補を破棄して最初から調べ直します。見本が使えない場合（`references_unavailable`）は、出典の利用許可、同意、復元の状況を確認してください。復元後は手順7で停止記録を再適用します。音声の期限が過ぎた録音は照合できません。以前の候補を保存して使い回さないでください。
+
+再現には[合成音声の試験](speaker-screen.md)の準備に加え、`dev` と `voice-references` が必要です。`AGENTCH_EVAL_SPEAKER_CLI=1 python -m pytest -q tests/test_voice_review_models.py` で、登録とは別の文を使った候補の表示と、同意撤回後に候補が消えることを確認します。文字起こしと登録時のラベルはテスト用です。実モデルで特定の合成例の動作を確かめる試験で、精度は評価できません。元に戻すときはコマンドの利用を止め、上記3項目の設定を解除し、登録した見本は手順7で削除します。
+
 ## 7. 取り消しと再適用
 
 ```sh
@@ -157,5 +179,5 @@ agentch voice-reference-pilot replay --config pilot.json
 - 途中の手順が失敗すると、`init` が新しく作った空のディレクトリや鍵ファイルが残ることがあります。削除するか、`--create-key` を付けずに `init` を再実行してください。
 - `revoke-consent` が停止を公開した後に保存先を開けなかった場合、停止は公開されたまま残ります。`replay` が成功するまで、保存先へのアクセスはすべて拒否されます。
 - インテントの取り消しは、まだウィットネスに伝わりません。保存先は、同意が取り消されるまで参照を保持します。その間は、アーカイブ側の確認が候補の提示だけを止めます。
-- 問い合わせの区間は、文字起こしで重なるセグメントがなければ、話者が 1 人で雑音もないものとみなします。雑音や話者数を判定する仕組みはありません。
-- 実際のモデル、実際の録音、長期間の運用は検証していません。テストでは代わりの埋め込み処理、合成した音、分離した SQLite ファイルを使っています。
+- 従来の `candidate` と `chunk-hint-candidate` では、運用者が雑音の少ない1人の発話を選びます。音声と話者の重なりをローカルで確認するのは `review-recording` だけです。
+- 実際の会話や長期間の運用は未検証です。通常のテストでは模擬モデル、合成音、独立した SQLite ファイルを使います。実モデルを使う試験は手順6cで個別に実行します。

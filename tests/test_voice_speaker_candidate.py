@@ -541,3 +541,39 @@ def test_tuple_snapshot_with_float32_vectors_is_accepted():
     result = propose_speaker_candidate(current_slot(), ScriptedSource(snapshot), enabled=True)
 
     assert result.candidate_person_id == PERSON_P
+
+
+def test_review_scores_every_span_against_the_same_set_and_rechecks_the_whole_set_once():
+    from agentch.voice_match_preview import QueryVoice
+    from agentch.voice_speaker_candidate import match_recording_page
+
+    source = ScriptedSource(GOOD_SNAPSHOT)
+    a = QueryVoice(REC_CURRENT, EXTRACTOR, CLEAN, [1, 0, 0, 0, 0, 0, 0, 0])
+    b = replace(a, vector=[0, 1, 0, 0, 0, 0, 0, 0])
+    assert match_recording_page([a, b], source, enabled=True) == (PERSON_P, PERSON_Q)
+    assert source.confirmed_ids == tuple(sorted(item.binding.reference_id for item in GOOD_SNAPSHOT))
+
+
+def test_review_never_emits_a_page_of_names_when_consent_is_withdrawn_during_scoring():
+    from agentch.voice_match_preview import QueryVoice
+    from agentch.voice_speaker_candidate import _SnapshotRefused, match_recording_page
+
+    a = QueryVoice(REC_CURRENT, EXTRACTOR, CLEAN, [1, 0, 0, 0, 0, 0, 0, 0])
+    for confirm in (False, 1, RuntimeError("private detail")):
+        source = ScriptedSource(GOOD_SNAPSHOT, confirm=confirm)
+        with pytest.raises(_SnapshotRefused, match="authorization_not_confirmed"):
+            match_recording_page([a, a], source, enabled=True)
+
+
+def test_review_rejects_mixed_recording_or_model_before_opening_any_profile():
+    from agentch.voice_match_preview import QueryVoice
+    from agentch.voice_speaker_candidate import _SnapshotRefused, match_recording_page
+
+    source = ScriptedSource(GOOD_SNAPSHOT)
+    a = QueryVoice(REC_CURRENT, EXTRACTOR, CLEAN, [1, 0, 0, 0, 0, 0, 0, 0])
+    with pytest.raises(_SnapshotRefused, match="disabled"):
+        match_recording_page([a], source)
+    for b in (replace(a, recording_id=REC_P1), replace(a, extractor=OTHER_EXTRACTOR)):
+        with pytest.raises(VoiceMatchInputError):
+            match_recording_page([a, b], source, enabled=True)
+    assert source.max_references is None
