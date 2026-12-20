@@ -11,6 +11,7 @@ from agentch import queries
 from agentch.task_extraction import has_playback_cue
 
 _HOUR_MS = 60 * 60 * 1000
+_DECISION_CUE = re.compile(r"決め|決ま|決定|確定|変更|合意|採用|保留|見送|中止|延期|取り?消")
 # These are snippet anchors only. Preserve negative and quoted statements with the same priority.
 _ACTIVITY = re.compile(
     r"買[いうっわえ]|購入|決め|決定|提出|行っ|行きま|届[いけ]|送[っりれ]|完了|終[わえ]|"
@@ -79,3 +80,62 @@ class DayBrief:
             cue = _ACTIVITY.search(row["text"])
             excerpts.append((row, cue.group() if cue else ""))
         return excerpts
+
+
+@dataclass
+class ConversationBrief:
+    """One recording in source order. Keep bounded keys for each recording-local slot.
+
+    Unattributed turns share a selection bucket only. They are never reported as
+    one speaker and chunk-local ordinals are not identities across chunks.
+    """
+
+    limit: int
+    eligible: int = field(init=False, default=0)
+    _first: dict[str | None, tuple[int, int]] = field(init=False, default_factory=dict)
+    _last: dict[str | None, tuple[int, int]] = field(init=False, default_factory=dict)
+    _decision: dict[str | None, tuple[int, int]] = field(init=False, default_factory=dict)
+    _activity: dict[str | None, tuple[int, int]] = field(init=False, default_factory=dict)
+    _stride: int = field(init=False, default=1)
+    _spread: list[tuple[int, int]] = field(init=False, default_factory=list)
+
+    def consider(self, segment_id: int, label: str | None, text: str) -> None:
+        if label is not None and not re.fullmatch("[A-Z]", label):
+            raise ValueError("invalid recording speaker label")
+        position = (self.eligible, segment_id)
+        self._first.setdefault(label, position)
+        self._last[label] = position
+        if not has_playback_cue(text):
+            # Keep the latest discussion of a decision (including deferrals or
+            # negations) even if the same person closes with a routine sign-off.
+            if _DECISION_CUE.search(text):
+                self._decision[label] = position
+            elif _ACTIVITY.search(text):
+                self._activity[label] = position
+        # Keep uniformly spaced fallback positions without knowing the number of
+        # turns in advance. Never retain the full text or every id of a long day.
+        if self.eligible % self._stride == 0:
+            self._spread.append(position)
+            if len(self._spread) > 2 * self.limit:
+                self._spread = self._spread[::2]
+                self._stride *= 2
+        self.eligible += 1
+
+    def selected_ids(self) -> list[int]:
+        # Give each slot a turn before selecting another turn from a frequent
+        # speaker. Favor the closing turns if there are more slots than places.
+        ranked = sorted(self._last.values(), reverse=True)
+        if self._first:
+            ranked.append(min(self._first.values()))
+        ranked.extend(sorted(self._decision.values(), reverse=True))
+        ranked.extend(self._first.values())
+        ranked.extend(sorted(self._activity.values(), reverse=True))
+        chosen = set(list(dict.fromkeys(ranked))[:self.limit])
+        rest = [p for p in self._spread if p not in chosen]
+        left = min(len(rest), self.limit - len(chosen))
+        if left == 1:
+            chosen.add(rest[len(rest) // 2])
+        elif left > 1:
+            for i in range(left):
+                chosen.add(rest[round(i * (len(rest) - 1) / (left - 1))])
+        return [sid for _, sid in sorted(chosen)]

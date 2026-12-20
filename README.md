@@ -133,7 +133,9 @@ The read-only MCP tool [`answer_question`](docs/api.md#short-japanese-answers) a
 | Who said what in yesterday's conversation about the budget? | `{"question":"あの会話で誰が何を言った？","day":"昨日","topic":"予算"}` |
 | What has the recording owner promised to do? | `{"question":"自分がやることは？"}` |
 
-If you know the conversation, pass `recording_id` instead of a day and topic. The tool will not guess a conversation from insufficient context. For a topic it samples early and later matches from the whole day (`view=highlights`). When that sample omits results, `more` starts at the beginning of the matching timeline. Use `get_segment_context` to check truncated quotes. It supports fixed questions and search terms without calling a language model to interpret arbitrary questions.
+To ask about one recording, pass its `recording_id`. The answer samples across speaker labels and includes later turns, such as changes to an earlier plan (`view=conversation`). Add a day to restrict the sample to that date. Unlabeled speech stays unattributed. The tool will not guess a conversation from insufficient context.
+
+For a topic it samples early and later matches from the whole day (`view=highlights`). When either sample omits results, `more` starts at the beginning of the matching timeline. Use `get_segment_context` to check truncated quotes. It supports fixed questions and search terms without calling a language model to interpret arbitrary questions.
 
 To try the same questions privately on the API host, set `AGENTCH_READ_TOKEN` and run [`agentch ask`](docs/operations.md#asking-on-the-api-host). Type a Japanese question or one of the JSON examples above on standard input. The command reads only from `127.0.0.1`. The output contains sensitive transcript text and source IDs. Keep the terminal and any output files private.
 

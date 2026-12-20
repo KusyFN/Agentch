@@ -342,6 +342,17 @@ def list_segments(conn: sqlite3.Connection, recording_id: str, *, limit: int, of
     ).fetchall()
 
 
+def conversation_turns(conn: sqlite3.Connection, recording_id: str) -> sqlite3.Cursor:
+    """Stream the current words and recording-local slot for a selection in the caller's snapshot."""
+    return conn.execute(
+        f"""SELECT s.id AS segment_id, s.speaker_label,
+                   CASE WHEN rv.action = 'correct' THEN rv.text ELSE s.text END AS text
+            FROM segments AS s {_LATEST_REVISION_JOIN}
+            WHERE s.recording_id = ? ORDER BY s.start_ms, s.id""",
+        (recording_id,),
+    )
+
+
 def list_feed_segments(
     conn: sqlite3.Connection,
     recording_id: str,

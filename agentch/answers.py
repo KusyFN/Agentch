@@ -62,7 +62,7 @@ def _request(args: Page) -> tuple[str, Page] | None:
     scope = {"recording_id": recording_id} if recording_id else {}
     if _CONVERSATION.fullmatch(phrase):
         if recording_id and not day and not topic:
-            return "get_transcript", {**scope, "include_evidence": True, "limit": _MAX_QUOTES}
+            return "get_transcript", {**scope, "include_evidence": True, "view": "conversation", "limit": _MAX_QUOTES}
         if not day or not (recording_id or topic):
             return None
     elif _OVERVIEW.fullmatch(phrase):
@@ -79,7 +79,7 @@ def _request(args: Page) -> tuple[str, Page] | None:
         topic = purchase_question(question) if "買" in phrase or "購入" in phrase else phrase
     if topic:
         return "recall_day", {**scope, "day": day, "q": topic, "view": "highlights", "limit": _MAX_QUOTES}
-    return "recall_day", {**scope, "day": day}
+    return "recall_day", {**scope, "day": day, "view": "conversation", "limit": _MAX_QUOTES}
 
 
 def _moment(value: str) -> datetime:
@@ -211,6 +211,18 @@ def _validate_day(page: Page, params: Page) -> str:
     return day.isoformat()
 
 
+def _check_sample(page: Page, params: Page, entries: list[Page]) -> None:
+    """An old API can ignore a new view and return only the first chronological page."""
+    omitted, eligible = page["omitted_segments"], page["eligible_segments"]
+    if (page["view"] != params["view"] or page["next_offset"] is not None
+            or type(omitted) is not int or omitted < 0 or type(eligible) is not int
+            or eligible != len(entries) + omitted or len(entries) != min(eligible, params.get("limit", 40))):
+        raise ValueError("invalid sample size")
+    ids = {entry["citation"]["segment_id"] for entry in entries}
+    if len(ids) != len(entries):
+        raise ValueError("duplicate evidence")
+
+
 def _compose(name: str, params: Page, page: Page) -> Page:
     sources: list[Page] = []
     more = None
@@ -225,31 +237,26 @@ def _compose(name: str, params: Page, page: Page) -> Page:
     else:
         if name == "get_transcript":
             items = page["segments"]
+            _check_sample(page, params, items)
             if (page["recording_id"] != params["recording_id"]
                     or any(i["citation"]["recording_id"] != page["recording_id"] for i in items)):
                 raise ValueError("unexpected recording")
             start = page["recorded_at"]
             heading = _moment(start).strftime("%Y-%m-%d %H:%M 録音開始（日本時間）") if start else "録音時刻不明"
-            if page["next_offset"] is not None:
-                more = {"name": name, "arguments": {**params, "offset": page["next_offset"]}}
+            pinned = {"recording_id": params["recording_id"], "include_evidence": True}
         else:
             day = _validate_day(page, params)
+            _check_sample(page, params, page["results"])
             heading = f"{day}（日本時間）の発言"
-            pinned = {**params, "day": day}
-            if params.get("view") in ("brief", "highlights"):
-                items = _short_day(page) if params["view"] == "brief" else page["results"]
-                omitted = page["eligible_segments"] - len(items)
-                if omitted:
-                    notes.append(f"ほかに{omitted}区間を省略しました。")
-                    del pinned["view"]
-                    pinned.pop("limit", None)
-                    more = {"name": name, "arguments": pinned}
-            else:
-                items = page["results"][:_MAX_QUOTES]
-                if len(page["results"]) > len(items) or page["next_offset"] is not None:
-                    more = {"name": name, "arguments": {**pinned, "offset": len(items)}}
+            pinned = {k: params[k] for k in ("recording_id", "q") if k in params}
+            pinned["day"] = day
+            items = _short_day(page) if params["view"] == "brief" else page["results"]
             if page["ambiguous_segments"]:
                 notes.append(f"日付をまたぐ{page['ambiguous_segments']}区間は対象から外しました。")
+        omitted = page["eligible_segments"] - len(items)
+        if omitted:
+            notes.append(f"ほかに{omitted}区間を省略しました。")
+            more = {"name": name, "arguments": pinned}
         lines = [heading, *_speech_lines(page, items, sources)]
         if not sources:
             lines.append("該当する発言を確認できませんでした。")

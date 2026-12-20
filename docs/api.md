@@ -88,7 +88,16 @@ Use one of these argument shapes.
 Use the actual recording ID from a citation. The underlying `get_transcript` tool and
 `GET /v1/recordings/{recording_id}/segments` accept `include_evidence=true` to include
 the trusted `recorded_at` (null if unknown) and each segment's `confirmed_person`
-in one read. Without that switch the response is unchanged.
+in one read. The default `view=timeline` still pages through all turns.
+
+For a single recording, `view=conversation` samples up to `limit` turns in source order.
+Use it without an offset. The selected turns favor a closing quote from each recording-local
+speaker slot, the opening, mentions of decisions or cancellations and other positions across
+the conversation. Unlabeled turns share space in the sample without implying a single
+speaker. If the limit is smaller than the number of slots, some speakers can be missing.
+Selection does not establish that a plan was approved. Check the actual quote.
+The response includes `eligible_segments`, `omitted_segments` and a null `next_offset`.
+To read every segment, restart the timeline without the view or offset.
 
 The tool recognizes a small set of Japanese phrases. A specific dated question uses
 keyword matching. It does not translate arbitrary language into search filters. A missing
@@ -107,9 +116,9 @@ quote remains available via its citation. The answer normalizes whitespace and b
 There are at most eight quotations per answer. `answered` indicates available evidence,
 `no_evidence` means this read found none, and `partial` signals omissions, truncated
 quotes or ambiguous midnight windows. When `more` is present, call its tool with the
-supplied arguments. For a sampled brief or topic answer, it starts at the beginning of
-the timeline on the returned ISO day, preserving the topic and any recording filter.
-For other pages it continues after the displayed entries.
+supplied arguments. For a sampled answer, it starts at the beginning of the timeline,
+preserving the recording, topic and resolved ISO date when present. For ordinary
+pages it continues after the displayed entries.
 Resolve a truncated quote with `get_segment_context` using its recording and segment IDs.
 Absence from a sample or from a search does not establish that an event did not happen.
 
@@ -136,6 +145,13 @@ Resolve a truncated quote through `get_segment_context`. A plan alone does not e
 completion. Distinguish the speaker, any confirmed identity and the person acting.
 
 - With no `q`, the default `view=timeline` returns excerpts in recording then segment order.
+- `view=conversation` requires a single `recording_id` without `q`, `known_version` or
+  a nonzero `offset`. It applies the same selection as `get_transcript` above, but only to
+  speech on the requested day. The MCP reader first tries a complete, validated recording
+  or day overview. It needs the original text of each eligible turn and an unambiguous
+  day boundary. Otherwise it asks the API for a fresh sample. A dated sample excludes
+  recordings with an unknown clock. To inspect one of those, pass just its ID to the
+  short-answer tool.
 - `view=brief` takes a single sample of up to `limit` excerpts across the day. It accepts neither
   `q` nor nonzero `offset`. Require `view=brief` in the response, since earlier servers ignore
   unknown options. The count `eligible_segments` covers the requested day and recording scope.

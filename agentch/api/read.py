@@ -32,7 +32,7 @@ from agentch.api.views import (
     trusted_start_ms,
 )
 from agentch.config import Settings
-from agentch.day_brief import DayBrief
+from agentch.day_brief import ConversationBrief, DayBrief
 from agentch.db import read_snapshot
 from agentch.follow_up_evidence import evidence_key
 from agentch.task_extraction import still_matches_deadline
@@ -97,7 +97,7 @@ def _recall_excerpt(
 def recall_day(
     response: Response,
     day: str = Query(default="今日", max_length=10),
-    view: Literal["timeline", "brief", "highlights"] = Query(default="timeline"),
+    view: Literal["timeline", "brief", "highlights", "conversation"] = Query(default="timeline"),
     q: str | None = Query(default=None, min_length=1, max_length=200),
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
     limit: int = Query(default=40, ge=1, le=100),
@@ -118,12 +118,14 @@ def recall_day(
         raise api_error(422, "empty_query", "q must contain visible text.")
     if len(terms) > MAX_SEARCH_TERMS:
         raise api_error(422, "too_many_terms", f"Specify at most {MAX_SEARCH_TERMS} terms.")
-    if known_version and (offset or terms):
+    if known_version and (offset or terms or view == "conversation"):
         raise api_error(422, "invalid_version_scope", "Only the first overview page supports validation.")
     if view == "brief" and (offset or terms):
         raise api_error(422, "invalid_brief_scope", "Use the timeline for paging or topic searches.")
     if view == "highlights" and (offset or not terms):
         raise api_error(422, "invalid_highlight_scope", "Highlights require a topic without an offset.")
+    if view == "conversation" and (offset or terms or not recording_id):
+        raise api_error(422, "invalid_conversation_scope", "Specify one recording without a topic or offset.")
     body: dict[str, Any] = {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "day": calendar_day.isoformat(), "timezone": daily_recall.JST.key,
@@ -132,14 +134,15 @@ def recall_day(
     scan = daily_recall.DayScan(start, end)
     brief = DayBrief(start, limit) if view == "brief" else None
     highlights = daily_recall.TopicHighlights(limit, terms) if view == "highlights" else None
-    if brief is not None or highlights is not None:
+    conversation = ConversationBrief(limit) if view == "conversation" else None
+    if view != "timeline":
         body["view"] = view
     results = []
     matched = 0
     with read_snapshot(conn):
         sources = queries.day_sources(conn, start, end, recording_id).fetchall()
         version = None
-        if not terms and offset == 0:
+        if not terms and offset == 0 and conversation is None:
             version = daily_recall.overview_version(calendar_day, recording_id, limit, sources, brief=brief is not None)
             if version is not None and version == known_version:
                 return {**body, "version": version, "unchanged": True}
@@ -148,6 +151,9 @@ def recall_day(
         for row, hit in scan.matches(conn, sources, terms):
             if brief is not None:
                 brief.consider(row)
+                continue
+            if conversation is not None:
+                conversation.consider(row["segment_id"], row["speaker_label"], row["text"])
                 continue
             if highlights is not None:
                 highlights.consider(
@@ -163,14 +169,18 @@ def recall_day(
                 _recall_excerpt(row, daily_recall.Match("overview", cue), versions)
                 for row, cue in brief.excerpts(conn)
             ]
-            body["eligible_segments"] = brief.eligible
-            body["omitted_segments"] = brief.eligible - len(results)
+        if conversation is not None:
+            ids = conversation.selected_ids()
+            chosen = queries.selected_segments(conn, ids)
+            results = [_recall_excerpt(chosen[sid], daily_recall.Match("overview"), versions) for sid in ids]
         if highlights is not None:
             selected = highlights.selected()
             chosen = queries.selected_segments(conn, [item.segment_id for item in selected])
             results = [_recall_excerpt(chosen[item.segment_id], item.match, versions) for item in selected]
-            body["eligible_segments"] = highlights.eligible
-            body["omitted_segments"] = highlights.eligible - len(results)
+        sample = brief or highlights or conversation
+        if sample is not None:
+            body["eligible_segments"] = sample.eligible
+            body["omitted_segments"] = sample.eligible - len(results)
     return {
         **body, "version": version, "unchanged": False, "results": results,
         "ambiguous_segments": scan.ambiguous_segments, "next_offset": offset + limit if matched > offset + limit else None,
@@ -330,18 +340,33 @@ def get_recording(
 
 @router.get("/v1/recordings/{recording_id}/segments")
 def list_segments(
+    response: Response,
     recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    view: Literal["timeline", "conversation"] = Query(default="timeline"),
     include_source_versions: bool = False,
     include_evidence: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
-    with read_snapshot(conn) if include_source_versions or include_evidence else nullcontext():
+    response.headers["Cache-Control"] = "private, no-store"
+    conversation = ConversationBrief(limit) if view == "conversation" else None
+    if conversation is not None and offset:
+        raise api_error(422, "invalid_conversation_scope", "Use the timeline for paging.")
+    with read_snapshot(conn) if include_source_versions or include_evidence or conversation else nullcontext():
         recording = queries.get_recording(conn, recording_id)
         if recording is None:
             raise api_error(404, "recording_not_found", "No recording with this id.")
-        rows, next_offset = _page(queries.list_segments(conn, recording_id, limit=limit + 1, offset=offset), limit, offset)
+        if conversation is not None:
+            for row in queries.conversation_turns(conn, recording_id):
+                conversation.consider(row["segment_id"], row["speaker_label"], row["text"])
+            selected = conversation.selected_ids()
+            chosen = queries.selected_segments(conn, selected)
+            rows = [chosen[sid] for sid in selected]
+            next_offset = None
+        else:
+            page = queries.list_segments(conn, recording_id, limit=limit + 1, offset=offset)
+            rows, next_offset = _page(page, limit, offset)
         versions = _source_versions(conn, include_source_versions, [recording_id])
     segments = [segment_view(row) for row in rows]
     body = {
@@ -351,6 +376,8 @@ def list_segments(
         "segments": segments,
         "next_offset": next_offset,
     }
+    if conversation is not None:
+        body.update(view=view, eligible_segments=conversation.eligible, omitted_segments=conversation.eligible - len(rows))
     if include_evidence:
         body["recorded_at"] = iso_from_ms(trusted_start_ms(recording))
         for segment, row in zip(segments, rows):
