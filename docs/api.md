@@ -83,7 +83,7 @@ Use one of these argument shapes.
 | `{"question":"昨日ソラマードで牛乳買った？"}` | Filters a complete verified brief or searches the current day's text. Related reports and similar words are leads. |
 | `{"question":"あの会話で誰が何を言った？","day":"2026-12-01","topic":"予算"}` | Fetches that day's relevant speech, which may span recordings. |
 | `{"question":"あの会話で誰が何を言った？","recording_id":"rec_…"}` | Reads that recording directly. Unknown time stays unknown. Adding a day restricts it to speech on that day. |
-| `{"question":"自分がやることは？"}` | Reads the live open owner promises without a date filter. Accepted and pending items have separate headings. |
+| `{"question":"自分がやることは？"}` | Uses the [priority sample](#personal-promises) of current open owner promises, without a date filter. Accepted and pending items have separate headings and omission counts. |
 
 Use the actual recording ID from a citation. The underlying `get_transcript` tool and
 `GET /v1/recordings/{recording_id}/segments` accept `include_evidence=true` to include
@@ -420,6 +420,19 @@ null. Recheck an individual promise with `task_id` and no cursor. Each poll star
 page because a review or reassignment can affect an earlier ID. A missing item no longer
 qualifies. Withheld deadline rules match confirmed open todos. To roll back, use the previous
 read client and inspect ownership and evidence manually. No database migration is needed.
+
+For a short first answer, use `view=priorities` with `limit` and no `task_id` or
+nonzero `after_id`. The server considers all eligible rows once, retaining at most
+`limit` of them. Accepted promises come before suggestions. Within either group,
+use trusted dates only. Show today, tomorrow, the most recently overdue, the nearest
+later dates, then tasks without a trusted deadline. Larger task IDs win ties.
+The response adds `view`, the Japan date `as_of` and total counts by group in
+`eligible.confirmed` and `eligible.needs_review`. Its `next_after_id` is always null.
+The sample does not drive reminders. To enumerate everything, start a normal
+request at the beginning and deduplicate displayed entries by `task_id`. The
+`more` field in a partial Japanese answer points to this request. Upgrade the read
+service before the answer client. A client expecting a sample rejects a plain page
+from an older service. On downgrade use the ordinary list until both sides match.
 
 For new tasks, a single date marked with a deadline cue such as `までに` takes precedence
 over other dates in the sentence. Multiple competing deadlines remain unresolved.

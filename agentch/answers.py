@@ -58,7 +58,7 @@ def _request(args: Page) -> tuple[str, Page] | None:
     if phrase in _TASKS:
         if day or topic or recording_id:
             raise ValueError("personal tasks are an open list, not a dated recording")
-        return "list_my_tasks", {"limit": _MAX_QUOTES}
+        return "list_my_tasks", {"view": "priorities", "limit": _MAX_QUOTES}
     scope = {"recording_id": recording_id} if recording_id else {}
     if _CONVERSATION.fullmatch(phrase):
         if recording_id and not day and not topic:
@@ -139,25 +139,70 @@ def _source(citation: Page, recorded_at: str | None, window: Page, revision: str
             "spoken_within": window, "evidence_ref": revision}
 
 
+def _deadline_label(due: Page, today: date) -> str:
+    if due["date"] is None:
+        return "期限不明"
+    if due["date_status"] != "trusted" or due["withheld_reason"] is not None:
+        raise ValueError("untrusted deadline")
+    deadline = date.fromisoformat(due["date"])
+    days = (deadline - today).days
+    label = "期限超過" if days < 0 else {0: "今日", 1: "明日"}.get(days)
+    return f"期限 {deadline.isoformat()}" + (f"・{label}" if label else "")
+
+
 def _task_lines(page: Page, sources: list[Page]) -> list[str]:
     lines = []
+    ids = set()
+    today = date.fromisoformat(page["as_of"])
     for key, state, title in (("confirmed", "accepted", "承認済みの約束"),
                               ("needs_review", "pending", "未確認の候補")):
         if page[key]:
             lines.append(title)
         for item in page[key]:
-            if (item["review"]["state"] != state or item["owner_relation"] != "self"
+            tid = item["task_id"]
+            if (type(tid) is not int or tid < 1 or tid in ids or item["review"]["state"] != state
+                    or item["kind"] != "commitment" or item["commitment"] != "explicit"
+                    or item["owner_relation"] != "self" or item["owner"] != item["source_speaker"]
+                    or not item["source_speaker"]["speaker_id"]
                     or item["source_speaker"]["relation_to_owner"] != "self"):
                 raise ValueError("not an owner promise")
+            ids.add(tid)
             src = item["source"]
-            evidence = _source(src, src["recorded_at"], src["spoken_within"], src["evidence"]["latest_revision_ref"])
+            history = src["evidence"]
+            latest = history["latest_revision_version"]
+            if latest is None and (history["latest_revision_kind"] is not None
+                                   or history["latest_revision_ref"] is not None):
+                raise ValueError("inconsistent task evidence")
+            if latest is not None and (
+                type(latest) is not int or latest < 1 or history["latest_revision_kind"] != "correction_cleared"
+                or history["reviewed_revision_version"] != latest
+                or not (history["latest_revision_ref"] or "").endswith(f"/revisions/{latest}")
+            ):
+                raise ValueError("unreviewed evidence")
+            evidence = _source(src, src["recorded_at"], src["spoken_within"], history["latest_revision_ref"])
             sources.append({**evidence, "task_id": item["task_id"], "review": state, "speaker": item["source_speaker"]})
-            due = item["due"]["date"]
-            deadline = f"期限 {date.fromisoformat(due).isoformat()}" if due else "期限不明"
+            deadline = _deadline_label(item["due"], today)
             recorded = src["recorded_at"]
             when = _moment(recorded).strftime("%Y-%m-%d %H:%M 録音") if recorded else "録音時刻不明"
             lines.append(f"［{len(sources)}］{_quote(item['text'])}（{deadline}、{when}）")
     return lines
+
+
+def _task_omissions(page: Page, limit: int) -> list[str]:
+    """An old reader may ignore the requested view. Never call its first page a priority sample."""
+    if page["view"] != "priorities" or page["next_after_id"] is not None:
+        raise ValueError("unexpected task view")
+    notes = []
+    remaining = limit
+    for key, label in (("confirmed", "承認済みの約束"), ("needs_review", "未確認の候補")):
+        total = page["eligible"][key]
+        shown = len(page[key])
+        if type(total) is not int or total < 0 or shown != min(remaining, total):
+            raise ValueError("invalid task sample")
+        remaining -= shown
+        if total > shown:
+            notes.append(f"ほかに{label}が{total - shown}件あります。")
+    return notes
 
 
 def _speech_lines(page: Page, items: list[Page], sources: list[Page]) -> list[str]:
@@ -229,9 +274,10 @@ def _compose(name: str, params: Page, page: Page) -> Page:
     notes = []
     day = None
     if name == "list_my_tasks":
+        notes = _task_omissions(page, params["limit"])
         lines = _task_lines(page, sources)
-        if page["next_after_id"] is not None:
-            more = {"name": name, "arguments": {"after_id": page["next_after_id"]}}
+        if notes:
+            more = {"name": name, "arguments": {}}
         if not lines:
             lines.append("録音者本人の未完了の約束は、確認できる範囲では見つかりませんでした。")
     else:

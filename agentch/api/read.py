@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -577,26 +578,72 @@ def list_tasks(
     }
 
 
+def _personal_deadline(row: sqlite3.Row) -> date | None:
+    """Rank only by a date we can still show in the personal promise view."""
+    if (not row["due_date"] or queries.due_date_withheld_reason(row) is not None
+            or not still_matches_deadline(row["text"], row["due_text"])):
+        return None
+    return date.fromisoformat(row["due_date"])
+
+
+def _deadline_priority(deadline: date | None, today: date) -> tuple[int, int]:
+    if deadline is None:
+        return 0, 0
+    days = (deadline - today).days
+    if days in (0, 1):
+        return 3, -days
+    if days < 0:
+        return 2, days  # Most recently overdue first.
+    return 1, -days
+
+
+def _priority_promises(
+    conn: sqlite3.Connection, limit: int, today: date,
+) -> tuple[list[sqlite3.Row], dict[str, int]]:
+    """Count all eligible promises. Keep at most one response page in memory."""
+    selected = []
+    eligible = {"confirmed": 0, "needs_review": 0}
+    for row in queries.personal_task_rows(conn):
+        confirmed = row["review_state"] == "accepted"
+        eligible["confirmed" if confirmed else "needs_review"] += 1
+        priority = confirmed, _deadline_priority(_personal_deadline(row), today), row["id"]
+        if len(selected) < limit:
+            heapq.heappush(selected, (priority, row))
+        elif priority > selected[0][0]:
+            heapq.heapreplace(selected, (priority, row))
+    return [row for _, row in sorted(selected, reverse=True)], eligible
+
+
 @router.get("/v1/tasks/mine")
 def list_my_tasks(
     response: Response,
+    view: Literal["timeline", "priorities"] = Query(default="timeline"),
     include_source_versions: bool = False,
     include_task_progress: bool = False,
     limit: int = Query(default=50, ge=1, le=100),
     after_id: int = Query(default=0, ge=0, le=2**63 - 1),
     task_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
     conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
 ) -> dict[str, Any]:
     """Separate reviewed promises from suggestions. A targeted reread applies the same gates."""
     response.headers["Cache-Control"] = "private, no-store"
     if task_id is not None and after_id:
         raise api_error(422, "invalid_task_page", "Use task_id or after_id, not both.")
-    rows = queries.personal_tasks(conn, limit=limit + 1, after_id=after_id, task_id=task_id)
+    sample = {}
+    if view == "priorities":
+        if task_id is not None or after_id:
+            raise api_error(422, "invalid_task_page", "A priority sample cannot use a task ID or cursor.")
+        today = clock().astimezone(daily_recall.JST).date()
+        rows, eligible = _priority_promises(conn, limit, today)
+        sample = {"view": view, "as_of": today.isoformat(), "eligible": eligible}
+    else:
+        rows = queries.personal_tasks(conn, limit=limit + 1, after_id=after_id, task_id=task_id)
     confirmed, needs_review = [], []
     for row in rows[:limit]:
         item = open_task_view(row)
         item["source"]["recorded_at"] = iso_from_ms(trusted_start_ms(row))
-        if item["due"]["date"] and not still_matches_deadline(row["text"], row["due_text"]):
+        if item["due"]["date"] and _personal_deadline(row) is None:
             item["due"].update(date=None, date_status="withheld", withheld_reason="expression_changed")
         # Neither the date hidden by the trust gate nor a pre-feed source may form a reminder.
         item["reminder"] = None
@@ -611,6 +658,7 @@ def list_my_tasks(
         else:
             needs_review.append(item)
     body = {
+        **sample,
         **_progress_fields(rows[:limit], include_task_progress),
         "content_notice": UNTRUSTED_CONTENT_NOTICE, "confirmed": confirmed, "needs_review": needs_review,
         "next_after_id": rows[limit - 1]["id"] if len(rows) > limit else None,
