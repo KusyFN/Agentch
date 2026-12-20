@@ -121,6 +121,8 @@ Run [`agentch sync-once`](docs/operations.md#one-shot-sync-check) on the loopbac
 
 With [`--preview-reminders`](docs/operations.md#local-reminder-rehearsal), the same command checks accepted owner promises due today or tomorrow in Japan time against current evidence. A local mock recipient counts duplicates. Nothing is sent.
 
+A date such as `2027年1月9日` retains the stated year. In “今日の会議の資料を明日までに送ります”, the deadline is tomorrow. When the year is inferred or dates compete, check the quote before treating a date as a deadline.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions

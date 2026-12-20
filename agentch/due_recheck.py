@@ -11,7 +11,7 @@ timezone (AGENTCH_TIMEZONE), which the migration does not have.
 
 Only the derived columns due_date, due_date_basis and due_date_reference change. The
 row id, text, due_text, citation, owner, review state and completion are never
-touched, and rows with an explicit ISO date or no recording-date dependency are left
+touched, and rows with an explicit year, month and day or no recording-date dependency are left
 as they are. Rows already rechecked (due_date_reference IS NOT NULL) are skipped, so
 running it again changes nothing.
 """
@@ -62,7 +62,7 @@ def recheck_legacy_due_dates(conn: sqlite3.Connection, tz: ZoneInfo) -> DueReche
             reference_date = chunk_reference_date(reference, row["chunk_start_ms"], row["chunk_end_ms"])
             due = find_due(unicodedata.normalize("NFKC", row["text"]), reference_date)
             if due.reference is None:
-                continue  # explicit ISO date, vague phrase: does not depend on the recording date
+                continue  # explicit date, vague phrase: does not depend on the recording date
             if due.text != row["due_text"]:
                 skipped += 1
                 logger.warning("task %s: due expression not re-detected; left unchanged", row["id"])

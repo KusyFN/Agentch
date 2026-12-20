@@ -206,8 +206,8 @@ A task candidate contains:
 - `owner`: the speaker label of a first-person commitment. It is null for requests, third-party subjects, questions, group commitments ("we'll") and unknown speakers.
 - `owner_relation`: `self` only when the owner slot is admin-marked as the recording owner, `other` when a different slot of the recording is marked, and otherwise `unknown`. A null `owner` is always `unknown`, so requests, third-party and unlabeled tasks are never reported as the user's own. A first-person commitment without a self marker has an owner label but `owner_relation: "unknown"`: it says who spoke, not that the recorded user spoke. The relation is read from the current marker, so changing or clearing the marker updates it without touching the stored owner label, review, completion or citation.
 - `source_speaker`: the speaker of the cited segment, which can differ from `owner` (for example the person making a request). Multiple owners and third-party assignees are not tracked yet.
-- `due.basis`: `explicit_date` (ISO date), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved from the local date (`AGENTCH_TIMEZONE`) of the chunk that contains the source segment. They are resolved only when the recording time is trusted and the whole chunk lies within one local day; otherwise `date` and `basis` are null and only `text` is kept.
-- `due.reference` explains how such a date was anchored. `chunk_local_date` means it was resolved from the chunk's local date. `unknown_recording_time` and `chunk_spans_local_midnight` mean it was not resolved. `legacy_recording_start_date` marks a date extracted before schema 4 from the recording start date and not yet rechecked (see `agentch recheck-due-dates` in [operations.md](operations.md)). The value is null for explicit ISO dates and when there is no date-dependent expression.
+- `due.basis`: `explicit_date` (a stated year with month and day, e.g. `2027年1月9日`, `2027/1/9` or `2027-01-09`), `month_day_year_inferred` or `relative_to_recording_time`. Dates that depend on the recording time are resolved from the local date (`AGENTCH_TIMEZONE`) of the chunk that contains the source segment. They are resolved only when the recording time is trusted and the whole chunk lies within one local day; otherwise `date` and `basis` are null and only `text` is kept.
+- `due.reference` explains how such a date was anchored. `chunk_local_date` means it was resolved from the chunk's local date. `unknown_recording_time` and `chunk_spans_local_midnight` mean it was not resolved. `legacy_recording_start_date` marks a date extracted before schema 4 from the recording start date and not yet rechecked (see `agentch recheck-due-dates` in [operations.md](operations.md)). The value is null for dates with an explicit year and when there is no date-dependent expression.
 - `completion.status`: `open` or `completed`. Only an admin can set it, and only for accepted tasks (see the admin API). A completed task keeps its review state, due date and `source` citation.
 - `cancellation` (schema 12): `status` is `active` or `canceled`, `revision` is the latest cancel/restore event (0 = never changed; send it as `expected_revision`), `changed_at` is that event's time (null when never changed). Only an admin can cancel or restore (see the admin API). Cancellation is neither a review dismissal nor completion: the task text, citation, due date, review and completion are unchanged. The admin's private reason is never in read views or MCP.
 
@@ -260,6 +260,18 @@ null. Recheck an individual promise with `task_id` and no cursor. Each poll star
 page because a review or reassignment can affect an earlier ID. A missing item no longer
 qualifies. Withheld deadline rules match confirmed open todos. To roll back, use the previous
 read client and inspect ownership and evidence manually. No database migration is needed.
+
+For new tasks, a single date marked with a deadline cue such as `までに` takes precedence
+over other dates in the sentence. Multiple competing deadlines remain unresolved.
+Phrases such as `今日の会議` and `12月2日の議事録` can refer to a topic. This is a lexical
+filter and cannot disambiguate every context. Month and day alone still have an
+inferred year and cannot justify a trusted reminder. A malformed full date such as
+`2027年2月29日` stays unresolved even if a different year would make it valid.
+
+The personal list also withholds a stored deadline if the current rules select a different
+expression (`withheld_reason=expression_changed`). Earlier task rows, reviews and the
+general follow-up queue are not rewritten. Check the original quote before relying on
+an older entry. Reverting the extractor affects subsequent extractions only.
 
 An accepted promise with a trusted due date, a recording time and a source version has
 a `reminder` object. Otherwise it is null, including on unreviewed items. Its
