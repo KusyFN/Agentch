@@ -129,6 +129,8 @@ The MCP server keeps up to seven overview pages in memory and validates the save
 
 To reuse today's and yesterday's briefs after a restart, run `sync-once --refresh-summaries` with a private reader directory, then start `agentch mcp --summary-dir` with its `summaries` subdirectory. The optional [local handoff](docs/operations.md#private-briefs-across-restarts) stores sensitive plaintext excerpts. It still requires an online version check for each use. Live Dot and Duet connections have not been tested here.
 
+With that directory, `recall_day` also rejects quotes whose version IDs appear in the reader's local list of superseded or erased sources. After a [server restore](docs/operations.md#restoring-a-server-with-a-surviving-reader) reconcile any edits the reader may have missed.
+
 ### What do I need to do?
 
 Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation. A playback cue can exclude a whole segment. Unmarked video speech can still be mistaken for a personal promise. The read itself never sends a notification.

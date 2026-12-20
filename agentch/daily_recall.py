@@ -55,7 +55,8 @@ def overview_version(
     Only opaque per-recording random versions enter the digest, never transcript content.
     Pre-feed recordings have no reliable change marker; always re-read a day containing one.
     """
-    selection = "brief-v1" if brief else "overview-v1"
+    # v2 quotes include their individual source version. An older page lacks restore evidence.
+    selection = "brief-v2" if brief else "overview-v2"
     digest = hashlib.sha256(f"{selection}/{day}/{recording_id}/{limit}".encode())
     for row in sources:
         if row["version_id"] is None:

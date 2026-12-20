@@ -85,6 +85,10 @@ use unfiltered search separately.
 Each result includes the current snippet, recording start (`recorded_at`), `spoken_within` at
 chunk precision, original offsets in `citation`, `speaker`, optional `confirmed_person` and
 revision information. Cite `citation.ref` and also `transcript.evidence_ref` for a correction.
+Each quote also carries its recording's opaque `source_version` from the same snapshot. This is
+the [feed revision](transcript-feed.md) for checking previously withdrawn versions. It is null
+for pre-feed recordings. It is neither a citation nor a credential. The page version format
+changed with this field, so an older saved page needs a fresh read.
 A second `related_snippet` can show a later purchase or refusal within one long segment.
 Resolve a truncated quote through `get_segment_context`. A plan alone does not establish
 completion. Distinguish the speaker, any confirmed identity and the person acting.

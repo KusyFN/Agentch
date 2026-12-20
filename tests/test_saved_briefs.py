@@ -9,6 +9,7 @@ import httpx
 import pytest
 from test_daily_memory import call
 from test_daily_recall import PATH, TODAY, shop
+from test_feed_reader import _copy_archive
 from test_intake_status import _local_clients
 from test_transcript_feed import (
     _activate, _correct_segment, _erase_transcript, _segment_ids, _transcribe, feed,
@@ -86,7 +87,9 @@ def test_half_refresh_cannot_commit_and_sync_failure_is_reported_separately(
     assert main(cmd) == 0
     capsys.readouterr()
     path = private / "summaries" / "summaries.sqlite3"
-    before = path.read_bytes()
+    with closing(sqlite3.connect(path)) as conn:
+        before = conn.execute("SELECT payload,tag FROM snapshot").fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM retired").fetchone() == (0,)
     _correct_segment(harness, rid, _segment_ids(harness, rid)[0], "新しい発言")
     get = harness.client.get
 
@@ -101,7 +104,9 @@ def test_half_refresh_cannot_commit_and_sync_failure_is_reported_separately(
     body = json.loads(result.out)
     assert body["updated"] == 1 and body["summaries"] is None
     assert not any(word in result.err + result.out for word in ["PRIVATE", "ソラマート", "新しい発言", rid])
-    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT payload,tag FROM snapshot").fetchone() == before
+        assert conn.execute("SELECT COUNT(*) FROM retired").fetchone() == (1,)
     assert "ソラマート" not in str(call(server(harness, private), view="brief"))
     monkeypatch.setattr(harness.client, "get", get)
     assert main(cmd) == 0
@@ -219,3 +224,107 @@ def test_day_without_versions_must_be_read_live(harness, example, monkeypatch, c
     reader = server(harness, private)
     assert call(reader, day="今日", view="brief")["retrieval"] == "overview"
     assert call(reader, day="昨日", view="brief")["retrieval"] == "saved"
+
+
+@pytest.mark.parametrize("erase", [True, False])
+def test_server_rollback_cannot_revive_a_known_retired_quote(harness, example, capsys, tmp_path, erase):
+    rid, private, cmd = example
+    assert main(cmd) == 0
+    capsys.readouterr()
+    backup = tmp_path / "pre-edit.db"
+    _copy_archive(harness.settings.db_path, backup)
+    first = call(server(harness, private), view="brief")
+    assert "ソラマート" in str(first)
+    if erase:
+        _erase_transcript(harness, rid)
+    else:
+        _correct_segment(harness, rid, _segment_ids(harness, rid)[0], "訂正された別の内容です。")
+    assert main(cmd) == 0
+    capsys.readouterr()
+    reader = server(harness, private)
+    assert "ソラマート" not in str(call(reader, view="brief"))
+
+    # The server has lost the edit but the independent reader has seen it.
+    _copy_archive(backup, harness.settings.db_path)
+    for client in (reader, server(harness, private)):
+        for params in ({"view": "brief"}, {"q": "ソラマート"}, {"recording_id": rid}):
+            result = client.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "recall_day", "arguments": params},
+            })["result"]
+            assert result["isError"]
+            assert "ソラマート" not in str(result)
+    assert main(cmd) == 1
+    report = capsys.readouterr()
+    assert json.loads(report.out)["summaries"] is None
+    assert "ソラマート" not in report.out + report.err
+    assert "ソラマート".encode() not in (private / "summaries" / "summaries.sqlite3").read_bytes()
+    assert call(reader, day="昨日", view="brief")["results"][0]["snippet"] == "昨日の予定です。"
+
+
+def test_even_a_matching_overview_must_reject_a_retired_source_after_a_failed_refresh(
+    harness, example, tmp_path, monkeypatch, capsys,
+):
+    rid, private, cmd = example
+    assert main(cmd) == 0
+    capsys.readouterr()
+    reader = server(harness, private)
+    original = call(reader, view="brief")
+    backup = tmp_path / "earlier.db"
+    _copy_archive(harness.settings.db_path, backup)
+    _erase_transcript(harness, rid)
+    get = harness.client.get
+
+    def unavailable(path, **kwargs):
+        if path == PATH:
+            raise httpx.ReadTimeout("failed after feed commit")
+        return get(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(harness.client, "get", unavailable)
+        assert main(cmd) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["removed"] == 1 and report["summaries"] is None
+    _copy_archive(backup, harness.settings.db_path)
+    # The remote validation alone is no longer sufficient.
+    assert harness.get(PATH, view="brief", known_version=original["version"]).json()["unchanged"]
+    for client in (reader, server(harness, private)):
+        result = client.handle_message({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "recall_day", "arguments": {"view": "brief"}},
+        })["result"]
+        assert result["isError"] and "ソラマート" not in str(result)
+
+
+def test_missing_retirement_index_or_unrecognized_server_requires_operator_action(
+    harness, example, monkeypatch, capsys,
+):
+    _, private, cmd = example
+    assert main(cmd) == 0
+    capsys.readouterr()
+    path = private / "summaries" / "summaries.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE retired")
+    result = server(harness, private).handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "recall_day", "arguments": {"view": "brief"}},
+    })["result"]
+    assert result["isError"] and "ソラマート" not in str(result)
+    assert main(cmd) == 0
+    get = harness.client.get
+
+    def legacy(path, **kwargs):
+        res = get(path, **kwargs)
+        if path != PATH:
+            return res
+        payload = res.json()
+        for item in payload.get("results", []):
+            del item["source_version"]
+        return httpx.Response(200, json=payload, request=res.request)
+
+    monkeypatch.setattr(harness.client, "get", legacy)
+    result = server(harness, private).handle_message({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "recall_day", "arguments": {"q": "ソラマート", "recording_id": example[0]}},
+    })["result"]
+    assert result["isError"] and "ソラマート" not in str(result)

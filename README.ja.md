@@ -129,6 +129,8 @@ MCPサーバーは日別の要約を最大7ページ分メモリに保存し、�
 
 再起動後も今日と昨日の要約を使うには、非公開の保存先を指定して `sync-once --refresh-summaries` を実行します。その中の `summaries` フォルダーを `agentch mcp --summary-dir` に指定してください。この[保存機能](docs/operations.md#private-briefs-across-restarts)を有効にすると、発言の抜粋が平文で残ります。再利用のたびにサーバーへの接続が必要です。今回の検証ではDotとDuetの実環境には接続していません。
 
+同期の際に、訂正や削除で無効になった版のIDを要約の保存先に記録します。この保存先を指定した `recall_day` は一覧に該当する発言を返しません。[サーバーを復元したとき](docs/operations.md#restoring-a-server-with-a-surviving-reader)は、同期前に失われた訂正や削除がないかも確認してください。
+
 ### 自分がやることの確認
 
 [`GET /v1/tasks/mine`](docs/api.md#personal-promises) または `list_my_tasks` で、管理者が録音者本人と指定した話者の明確な約束を調べられます。承認済みの約束（`confirmed`）と未確認の候補（`needs_review`）は出典を添えて別々に返します。動画の再生を示す言葉があると、その区間全体を除外することがあります。手がかりがないと動画の発言を本人の約束と誤認する可能性が残ります。この読み取りで通知は送りません。
