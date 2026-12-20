@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import date, datetime
+import json
 import re
 from typing import Any
 
@@ -19,6 +20,7 @@ from agentch.timeutil import local_day_bounds_ms, parse_aware_timestamp, to_ms
 Page = dict[str, Any]
 Read = Callable[[str, Page], Page]
 _MAX_QUOTES = 8
+_DISPLAY = str.maketrans("「」［］", "『』〔〕", "".join(chr(c) for c in range(128, 160)))
 _DAY = re.compile(r"今日|昨日|[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _OVERVIEW = re.compile(r"(?:何を?(?:した|しましたか|してた|していた)|出来事|まとめ|振り返り)")
 _CONVERSATION = re.compile(r"(?:あの会話で|この会話で)?誰が何を?(?:言った|話した|言いましたか|話しましたか)")
@@ -103,7 +105,7 @@ def _quote(text: str) -> str:
     text = " ".join(clean_text(text).split())
     if not text:
         raise ValueError("empty quotation")
-    return "「" + text.translate(str.maketrans("「」［］", "『』〔〕")) + "」"
+    return "「" + text.translate(_DISPLAY) + "」"
 
 
 def _speaker(speaker: Page, person: Page | None, recording_number: int) -> str:
@@ -273,3 +275,45 @@ def answer_question(args: Page, read: Read) -> Page:
         return _compose(name, params, read(name, params))
     except (KeyError, TypeError, IndexError, AttributeError, OverflowError, ValueError):
         raise ValueError("invalid question or evidence") from None
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> Page:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate question field")
+    return fields
+
+
+def parse_question_line(line: str) -> Page:
+    """One line only. Reject ambiguous JSON before it can broaden a recording or day filter."""
+    if len(line) > 4096 or not line.strip():
+        raise ValueError("empty or oversized input")
+    line = line.strip()
+    args = json.loads(line, object_pairs_hook=_unique_fields) if line.startswith("{") else {"question": line}
+    if "question" not in args:
+        raise ValueError("missing question")
+    return args
+
+
+def _timestamp(value: str) -> str:
+    return _moment(value).replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds")
+
+
+def format_answer(answer: Page) -> str:
+    """Render the same numbered sources as MCP. Unknown clocks retain only the relative offsets."""
+    lines = [answer["answer"]]
+    if answer["sources"]:
+        lines.extend(("", "出典（日本時間）"))
+    for number, source in enumerate(answer["sources"], 1):
+        recorded_at, window = source["recorded_at"], source["spoken_within"]
+        recorded = f"録音開始 {_timestamp(recorded_at)}" if recorded_at else "録音時刻不明"
+        speech = "発言区間不明"
+        if window["start"]:
+            speech = f"発言区間 {_timestamp(window['start'])} ～ {_timestamp(window['end'])}"
+        lines.append(f"［{number}］{recorded}　{speech}")
+        lines.append(f"    {source['ref']}")
+        if source["evidence_ref"]:
+            lines.append(f"    訂正履歴 {source['evidence_ref']}")
+    if answer["more"]:
+        lines.append("続きの取得方法は --json の more に表示します。")
+    return "\n".join(lines)
