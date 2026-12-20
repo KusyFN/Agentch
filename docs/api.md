@@ -122,6 +122,21 @@ Only a confirmed person link identifies a person across recordings. The recordin
 used to distinguish local speakers are valid only within that response. The original
 quote remains available via its citation. The answer normalizes whitespace and brackets.
 
+Each answer source exposes the recording clock's `time_basis` and the absolute
+time precision (`time_precision: "chunk"`). Adding the citation offsets to a known
+recording start must place the segment **inside** its containing chunk. It may be
+shorter. An unknown recording clock leaves the absolute times null and retains
+the original offsets. Dated reads also require the entire chunk to fit in the JST
+day and check any specified date and recording ID. A current correction must
+reference the same segment and latest revision.
+
+The reader discards an inconsistent saved page before requesting the live data.
+An inconsistent live page fails the read. These checks can detect contradictory
+fields, but cannot prove that the source device's clock was set correctly.
+To reproduce the distinction, run `python -m pytest -q tests/test_quote_clocks.py`.
+Clients that do not need the two additional fields can ignore them. To roll back
+the reader, stop reusing its saved extracts and recheck the original source first.
+
 There are at most eight quotations per answer. `answered` indicates available evidence,
 `no_evidence` means this read found none, and `partial` signals omissions, truncated
 quotes or ambiguous midnight windows. When `more` is present, call its tool with the

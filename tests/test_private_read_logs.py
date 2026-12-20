@@ -29,7 +29,10 @@ def test_stdio_does_not_log_queries_on_success_or_failure_and_restores_logging(
     monkeypatch, capsys, status,
 ):
     marker = "SYNTHETIC-PRIVATE-QUERY"
-    result = {"unchanged": False, "day": "2026-12-01", "results": []}
+    result = {
+        "unchanged": False, "day": "2026-12-01", "results": [], "timezone": "Asia/Tokyo",
+        "start": "2026-11-30T15:00:00.000Z", "end_exclusive": "2026-12-01T15:00:00.000Z",
+    }
     calls = []
 
     def reply(request: httpx.Request):

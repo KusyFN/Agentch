@@ -129,6 +129,8 @@ This starts a stdio MCP server with read-only tools for search, recording and tr
 
 The read-only MCP tool [`answer_question`](docs/api.md#short-japanese-answers) answers in Japanese with up to eight quotes. Numbers in the answer refer to the corresponding entries in `sources`. Each source includes the recording start, speech window, citation ID and any correction reference. It makes no automatic claim about actions or identity.
 
+The source gives the basis of the recording clock (`time_basis`). The time window covers the transcription chunk (`time_precision: "chunk"`). If a saved quote's offsets or correction reference disagree with its source, the reader fetches the evidence again. If the service itself returns inconsistent evidence, the reader withholds the answer.
+
 | Question | Tool arguments |
 | --- | --- |
 | What happened today? | `{"question":"今日何をした？"}` |

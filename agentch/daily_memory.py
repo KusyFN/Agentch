@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, MutableMapping
+from datetime import date
 from itertools import groupby
 from typing import Any
 
-from agentch.daily_recall import Match, Matcher, TopicHighlights, recall_terms, with_context
+from agentch.daily_recall import JST, Match, Matcher, TopicHighlights, recall_terms, with_context
 from agentch.day_brief import ConversationBrief
+from agentch.quote_source import checked_quote
 from agentch.textutil import MAX_SEARCH_TERMS
-from agentch.timeutil import parse_aware_timestamp, to_ms
+from agentch.timeutil import iso_from_ms, local_day_bounds_ms, parse_aware_timestamp, to_ms
 
 Page = dict[str, Any]
 Fetch = Callable[[dict[str, Any]], Page]
@@ -21,18 +23,21 @@ class InvalidOverview(ValueError):
     """The response cannot confirm the saved evidence. Never include excerpts in this error."""
 
 
-def _cited(hit: Page) -> bool:
-    """A source version cannot repair fields missing from the connector's own copy."""
-    citation = hit["citation"]
-    window = hit["spoken_within"]
-    transcript = hit["transcript"]
-    return bool(
-        hit["recorded_at"] and window["start"] and window["end"] and hit["snippet"]
-        and citation["recording_id"] and citation["segment_id"] and citation["ref"]
-        and citation["end_ms"] > citation["start_ms"] >= 0
-        and transcript["source"] == "current"
-        and (transcript["kind"] == "machine_transcript" or transcript["evidence_ref"])
-    )
+def _check_quotes(page: Page, scope: Page) -> None:
+    """A version confirms the sources, not the integrity of a connector's saved copy."""
+    try:
+        bounds = local_day_bounds_ms(date.fromisoformat(page["day"]), JST)
+        if (scope.get("day", "今日") not in ("今日", "昨日", page["day"])
+                or page["timezone"] != JST.key or page["start"] != iso_from_ms(bounds[0])
+                or page["end_exclusive"] != iso_from_ms(bounds[1])):
+            raise InvalidOverview
+        for hit in page["results"]:
+            source = checked_quote(hit, hit["recorded_at"], day_bounds=bounds)
+            if (not hit["snippet"] or "recording_id" in scope
+                    and source["recording_id"] != scope["recording_id"]):
+                raise InvalidOverview
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        raise InvalidOverview from None
 
 
 def _topic(saved: Page, q: str) -> Page | None:
@@ -122,7 +127,7 @@ class DailyMemory:
             del self._saved[next(iter(self._saved))]
 
     @staticmethod
-    def _page(body: Page, *, topic: bool, view: str = "timeline") -> Page:
+    def _page(body: Page, scope: Page, *, topic: bool, view: str = "timeline") -> Page:
         if (not isinstance(body, dict) or body.get("unchanged") is not False
                 or not isinstance(body.get("results"), list) or not isinstance(body.get("day"), str)
                 or body.get("view", "timeline") != view):
@@ -132,22 +137,25 @@ class DailyMemory:
             if (type(eligible) is not int or type(omitted) is not int or omitted < 0
                     or len(body["results"]) + omitted != eligible or body.get("next_offset") is not None):
                 raise InvalidOverview
+        _check_quotes(body, scope)
         return {**body, "retrieval": "search" if topic else "overview"}
 
     def _lookup(
-        self, key: str, q: str | None, view: str, *, exact_day: str | None = None,
+        self, key: str, q: str | None, view: str, scope: Page,
     ) -> tuple[Page, Page] | None:
         raw = self._saved.get(key)
         if raw is None:
             return None
         try:
-            saved = self._page(json.loads(raw), topic=False, view=view)
-            if exact_day is not None and saved["day"] != exact_day:
+            body = json.loads(raw)
+            # A relative key can still be valid for another day. Leave that entry in place.
+            if scope.get("day", "今日") not in ("今日", "昨日", body["day"]):
                 return None
-            if not saved.get("version") or saved.get("terms") != [] or not all(map(_cited, saved["results"])):
+            saved = self._page(body, scope, topic=False, view=view)
+            if not saved.get("version") or saved.get("terms") != []:
                 raise InvalidOverview
             candidate = saved if q is None else _topic(saved, q)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             # A damaged private copy has no authority. Discard it and read the live source.
             self._saved.pop(key, None)
             return None
@@ -162,11 +170,11 @@ class DailyMemory:
         if view == "brief":
             scope.append("brief")
         key = json.dumps([day, *scope])
-        entry = self._lookup(key, q, view)
+        entry = self._lookup(key, q, view, params)
         if entry is None and day not in ("今日", "昨日"):
             for relative in ("今日", "昨日"):
                 alias = json.dumps([relative, *scope])
-                entry = self._lookup(alias, q, view, exact_day=day)
+                entry = self._lookup(alias, q, view, params)
                 if entry is not None:
                     return alias, entry
         return key, entry
@@ -204,12 +212,12 @@ class DailyMemory:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise InvalidOverview
         if params.get("offset", 0) != 0:
-            return self._page(fetch(params), topic=q is not None)
+            return self._page(fetch(params), params, topic=q is not None)
         # A sample limit is the answer size, not the size of the saved overview.
         if view == "conversation":
             found = self._find_conversation(params, limit)
             if found is None:
-                return self._page(fetch(params), topic=False, view=view)
+                return self._page(fetch(params), params, topic=False, view=view)
             key, scope, saved, candidate = found
         else:
             lookup = params
@@ -219,7 +227,7 @@ class DailyMemory:
             if q is not None and entry is None:
                 key, entry = self._find(lookup, q, "brief")
             if entry is None:
-                page = self._page(fetch(params), topic=q is not None, view=view)
+                page = self._page(fetch(params), params, topic=q is not None, view=view)
                 if q is None:
                     self._remember(key, page)
                 return page
@@ -237,14 +245,16 @@ class DailyMemory:
                 candidate = _highlights(candidate, limit)
             return {**candidate, "retrieval": "saved"}
 
-        page = self._page(current, topic=False, view=scope.get("view", "timeline"))
+        page = self._page(current, scope, topic=False, view=scope.get("view", "timeline"))
         self._remember(key, page)
         if view == "conversation":
             scoped = _conversation(page, params["recording_id"], limit)
             if scoped is not None:
                 return scoped
-            return self._page(fetch({**params, "day": page["day"]}), topic=False, view=view)
+            pinned = {**params, "day": page["day"]}
+            return self._page(fetch(pinned), pinned, topic=False, view=view)
         if q is None:
             return page
         # The validation and a targeted read can straddle midnight. Pin the server's day.
-        return self._page(fetch({**params, "day": page["day"]}), topic=True, view=view)
+        pinned = {**params, "day": page["day"]}
+        return self._page(fetch(pinned), pinned, topic=True, view=view)

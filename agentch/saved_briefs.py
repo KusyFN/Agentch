@@ -17,7 +17,7 @@ from typing import Iterator
 
 import httpx
 
-from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
+from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page
 from agentch.db import transaction
 from agentch.feed_reader import FeedReader, SyncError, private_connection, reader_file_exists, recording_key
 from agentch.source_history import MAX_COUNTER
@@ -49,7 +49,7 @@ def _check_page(page: Page) -> date:
             or any(isinstance(v, (list, dict)) for k, v in page.items() if k not in nested)):
         raise InvalidOverview
     for item in page["results"]:
-        if item.keys() - {"related_snippet"} != _EXCERPT or not _cited(item):
+        if item.keys() - {"related_snippet"} != _EXCERPT:
             raise InvalidOverview
         for key, fields in _DETAILS.items():
             values = item[key]
