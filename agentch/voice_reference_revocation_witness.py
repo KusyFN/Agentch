@@ -9,7 +9,7 @@ What it is
 One SQLite file, :data:`WITNESS_FILENAME`, in a directory the caller names explicitly. The directory must be a real
 directory (not a symbolic link) owned by the current user, not writable by group or others, and disjoint from the
 reference store's directory: neither may contain the other. The file holds the store id, a random witness nonce
-and an append-only chain of published stops. Today the only stop kind is ``consent_revoked``.
+and an append-only chain of published stops for whole consents or individual references.
 
 * :func:`initialize_revocation_witness` creates the file once. :func:`open_revocation_witness` opens it read-write,
   never creates or repairs it, and verifies the schema, the store id and the whole chain.
@@ -49,13 +49,18 @@ from pathlib import Path
 
 from agentch.voice_reference_eligibility import (
     CONSENT_ID_PATTERN,
+    PROPOSED_MAX_REFERENCES_TOTAL,
+    REFERENCE_ID_PATTERN,
+    EndedReason,
     LedgerCheckpoint,
     _checkpoint_is_well_formed,
     _is_ms,
 )
 from agentch.voice_reference_store import (
+    REFERENCE_END_REASONS,
     STORE_ID_PATTERN,
     ConsentRevocationStop,
+    ReferenceEndStop,
     ReferenceStore,
     TrustedCheckpointStamp,
 )
@@ -64,6 +69,7 @@ WITNESS_FILENAME = "voice-reference-revocation-witness.sqlite3"
 WITNESS_SCHEMA_VERSION = 1
 STOP_ID_PATTERN = r"^vst_[0-9a-f]{32}$"
 STOP_KIND_CONSENT_REVOKED = "consent_revoked"
+STOP_KIND_REFERENCE_ENDED = "reference_ended"
 # Proposed bounds, not decided for production: total stops one witness accepts, and stops one read returns.
 MAX_WITNESS_STOPS = 100_000
 MAX_STOPS_PER_READ = 1_000
@@ -74,6 +80,7 @@ _DIGEST_DOMAIN = "agentch.voice-reference-revocation-witness.v1"
 _STORE_ID = re.compile(STORE_ID_PATTERN)
 _STOP_ID = re.compile(STOP_ID_PATTERN)
 _CONSENT_ID = re.compile(CONSENT_ID_PATTERN)
+_REFERENCE_ID = re.compile(REFERENCE_ID_PATTERN)
 _NONCE = re.compile(r"^[0-9a-f]{32}$")
 _STOP_COLUMNS = "sequence, stop_id, kind, consent_id, published_at_ms, previous_digest, digest"
 
@@ -102,6 +109,36 @@ _SCHEMA_OBJECTS = (
      " BEGIN SELECT RAISE(ABORT, 'witness stops are append-only'); END"),
 )
 _EXPECTED_OBJECTS = frozenset(_SCHEMA_OBJECTS)
+
+# The first explicit reference end extends the original schema in the same transaction as publication.
+# Legacy readers reject extra objects. The original consent rows and genesis retain their exact format.
+_END_OBJECTS = (
+    ("table", "wtn_reference_ends",
+     "CREATE TABLE wtn_reference_ends (sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),"
+     " reference_id TEXT NOT NULL UNIQUE, reason TEXT NOT NULL, published_at_ms INTEGER NOT NULL,"
+     " previous_digest TEXT NOT NULL, digest TEXT NOT NULL UNIQUE)"),
+    ("trigger", "wtn_reference_ends_no_update",
+     "CREATE TRIGGER wtn_reference_ends_no_update BEFORE UPDATE ON wtn_reference_ends"
+     " BEGIN SELECT RAISE(ABORT, 'witness stops are append-only'); END"),
+    ("trigger", "wtn_reference_ends_no_delete",
+     "CREATE TRIGGER wtn_reference_ends_no_delete BEFORE DELETE ON wtn_reference_ends"
+     " BEGIN SELECT RAISE(ABORT, 'witness stops are append-only'); END"),
+    ("trigger", "wtn_reference_ends_unique_sequence",
+     "CREATE TRIGGER wtn_reference_ends_unique_sequence BEFORE INSERT ON wtn_reference_ends"
+     " WHEN EXISTS (SELECT 1 FROM wtn_stops WHERE sequence = NEW.sequence)"
+     " BEGIN SELECT RAISE(ABORT, 'duplicate witness sequence'); END"),
+    ("trigger", "wtn_stops_unique_sequence",
+     "CREATE TRIGGER wtn_stops_unique_sequence BEFORE INSERT ON wtn_stops"
+     " WHEN EXISTS (SELECT 1 FROM wtn_reference_ends WHERE sequence = NEW.sequence)"
+     " BEGIN SELECT RAISE(ABORT, 'duplicate witness sequence'); END"),
+)
+_EXTENDED_OBJECTS = _EXPECTED_OBJECTS | frozenset(_END_OBJECTS)
+_CONSENT_JOURNAL = f"SELECT {_STOP_COLUMNS}, NULL AS reference_id, NULL AS reason FROM wtn_stops"
+_MIXED_JOURNAL = (
+    _CONSENT_JOURNAL
+    + " UNION ALL SELECT sequence, NULL, 'reference_ended', NULL, published_at_ms, previous_digest, digest,"
+    " reference_id, reason FROM wtn_reference_ends"
+)
 
 
 class WitnessError(RuntimeError):
@@ -229,6 +266,7 @@ class RevocationWitness:
         self._clock_ms = clock_ms
         self._meta: tuple | None = None          # the identity row seen at open; must never change
         self._verified: _ChainPoint | None = None  # the newest head this handle has verified
+        self._journal = _CONSENT_JOURNAL  # selected anew from the exact schema inside each transaction
 
     @property
     def store_id(self) -> str:
@@ -256,10 +294,13 @@ class RevocationWitness:
             raise WitnessError("witness belongs to another store")
         with self._transaction("BEGIN DEFERRED"):
             point = self._verify()
+            genesis = None
+            if self._journal == _MIXED_JOURNAL:
+                genesis = LedgerCheckpoint(0, self._point_at(0).digest)
         now_ms = _read_clock(self._clock_ms)
         if now_ms < point.published_at_ms:
             raise WitnessClockError("clock is earlier than the latest witness entry")
-        return TrustedCheckpointStamp(self._store_id, LedgerCheckpoint(point.sequence, point.digest), now_ms)
+        return TrustedCheckpointStamp(self._store_id, LedgerCheckpoint(point.sequence, point.digest), now_ms, genesis)
 
     def checkpoint_at(self, sequence: int) -> LedgerCheckpoint:
         """The chain checkpoint at ``sequence`` (0 is the genesis). Raises ValueError beyond the head."""
@@ -271,7 +312,7 @@ class RevocationWitness:
             point = self._point_at(sequence)
         return LedgerCheckpoint(point.sequence, point.digest)
 
-    def list_stops(self, *, after_sequence: int, limit: int) -> tuple[StopRecord, ...]:
+    def list_stops(self, *, after_sequence: int, limit: int) -> tuple[StopRecord | ReferenceEndStop, ...]:
         """At most ``limit`` stops after ``after_sequence``, in chain order, from one verified read."""
         if not _is_ms(after_sequence):
             raise ValueError("after_sequence must be a non-negative integer")
@@ -281,7 +322,7 @@ class RevocationWitness:
             if after_sequence > self._verify().sequence:
                 raise ValueError("after_sequence is beyond the witness head")
             previous = self._point_at(after_sequence)
-            rows = self._conn.execute(f"SELECT {_STOP_COLUMNS} FROM wtn_stops WHERE sequence > ?"
+            rows = self._conn.execute(f"SELECT * FROM ({self._journal}) WHERE sequence > ?"
                                       " ORDER BY sequence LIMIT ?", (after_sequence, limit)).fetchall()
             records = []
             for row in rows:
@@ -298,6 +339,50 @@ class RevocationWitness:
             return self._find("consent_id", consent_id)
 
     # --- publication ----------------------------------------------------------------------------------------------
+
+    def publish_reference_ends(
+        self, entries: tuple[tuple[str, EndedReason], ...], *, expected_head: LedgerCheckpoint
+    ) -> tuple[ReferenceEndStop, ...]:
+        """Permanently stop 1..500 distinct references together, in the caller's order.
+
+        The operator first selects terminal references under the pilot lock. A stale plan or an id
+        already stopped individually aborts the entire publication. After a lost answer, replay and
+        select again from the remaining live references. A consent revocation always uses its own API.
+        """
+        if not _checkpoint_is_well_formed(expected_head):
+            raise ValueError("expected_head must be a well-formed LedgerCheckpoint")
+        if not isinstance(entries, tuple) or not 1 <= len(entries) <= PROPOSED_MAX_REFERENCES_TOTAL:
+            raise ValueError("invalid number of reference ends")
+        seen = set()
+        for entry in entries:
+            if not (isinstance(entry, tuple) and len(entry) == 2
+                    and isinstance(entry[0], str) and _REFERENCE_ID.fullmatch(entry[0])
+                    and isinstance(entry[1], str) and entry[1] in REFERENCE_END_REASONS
+                    and entry[0] not in seen):
+                raise ValueError("invalid or repeated reference end")
+            seen.add(entry[0])
+        records = []
+        with self._transaction("BEGIN IMMEDIATE"):
+            head = self._verify()
+            published_at_ms = self._publication_time(head, expected_head, len(entries))
+            if self._journal == _CONSENT_JOURNAL:
+                for _, _, statement in _END_OBJECTS:
+                    self._conn.execute(statement)
+            previous = expected_head
+            for reference_id, reason in entries:
+                sequence = previous.sequence + 1
+                digest = _end_digest(self._store_id, sequence, reference_id, reason, published_at_ms, previous.digest)
+                checkpoint = LedgerCheckpoint(sequence, digest)
+                try:
+                    self._conn.execute("INSERT INTO wtn_reference_ends VALUES (?, ?, ?, ?, ?, ?)",
+                                       (sequence, reference_id, reason, published_at_ms, previous.digest, digest))
+                except sqlite3.IntegrityError as exc:
+                    raise WitnessError("reference end conflicts with the witness") from exc
+                records.append(ReferenceEndStop(reference_id, reason, published_at_ms, previous, checkpoint))
+                previous = checkpoint
+        self._journal = _MIXED_JOURNAL
+        self._verified = _ChainPoint(previous.sequence, previous.digest, published_at_ms)
+        return tuple(records)
 
     def publish_consent_revocation(
         self, *, stop_id: str, consent_id: str, expected_head: LedgerCheckpoint
@@ -324,13 +409,7 @@ class RevocationWitness:
             existing = self._find("consent_id", consent_id)
             if existing is not None:
                 raise StopConflict("consent is already stopped under another stop id", existing)
-            if expected_head != LedgerCheckpoint(head.sequence, head.digest):
-                raise StaleWitnessHead(LedgerCheckpoint(head.sequence, head.digest))
-            if head.sequence >= MAX_WITNESS_STOPS:
-                raise WitnessError("witness holds the maximum number of stops")
-            published_at_ms = _read_clock(self._clock_ms)
-            if published_at_ms < head.published_at_ms:
-                raise WitnessClockError("clock is earlier than the latest witness entry")
+            published_at_ms = self._publication_time(head, expected_head, 1)
             sequence = head.sequence + 1
             record = StopRecord(sequence, stop_id, STOP_KIND_CONSENT_REVOKED, consent_id, published_at_ms,
                                 head.digest, _stop_digest(self._store_id, sequence, stop_id, consent_id,
@@ -341,6 +420,17 @@ class RevocationWitness:
         # Only after COMMIT returned: the next verification starts from the new head.
         self._verified = _ChainPoint(record.sequence, record.digest, record.published_at_ms)
         return record
+
+    def _publication_time(self, head: _ChainPoint, expected_head: LedgerCheckpoint, count: int) -> int:
+        current = LedgerCheckpoint(head.sequence, head.digest)
+        if expected_head != current:
+            raise StaleWitnessHead(current)
+        if head.sequence + count > MAX_WITNESS_STOPS:
+            raise WitnessError("witness holds the maximum number of stops")
+        published_at_ms = _read_clock(self._clock_ms)
+        if published_at_ms < head.published_at_ms:
+            raise WitnessClockError("clock is earlier than the latest witness entry")
+        return published_at_ms
 
     # --- verification; every helper below runs inside the caller's transaction -----------------------------------
 
@@ -372,7 +462,12 @@ class RevocationWitness:
         """
         objects = set(self._conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall())
-        if objects != _EXPECTED_OBJECTS:
+        if objects == _EXTENDED_OBJECTS:
+            self._journal = _MIXED_JOURNAL
+        elif objects == _EXPECTED_OBJECTS:
+            if self._journal == _MIXED_JOURNAL:
+                raise WitnessError("witness lost its reference ends while open")
+        else:
             raise WitnessError("file is not a revocation witness")
         meta = self._conn.execute("SELECT schema_version, store_id, witness_nonce, initialized_at_ms, genesis_digest"
                                   " FROM wtn_meta LIMIT 2").fetchall()
@@ -386,16 +481,22 @@ class RevocationWitness:
             raise WitnessError("witness was replaced while open")
         start = self._verified or _ChainPoint(0, genesis, initialized_at_ms)
         last = self._conn.execute("SELECT max(sequence) FROM wtn_stops").fetchone()[0] or 0
+        if self._journal == _MIXED_JOURNAL:
+            last_end = self._conn.execute("SELECT max(sequence) FROM wtn_reference_ends").fetchone()[0]
+            if last_end is None:
+                raise WitnessError("witness extension has no reference ends")
+            last = max(last, last_end)
         if last < start.sequence:
             raise WitnessError("witness moved backwards while open; it may have been restored")
         if last > MAX_WITNESS_STOPS:
             raise WitnessError("witness holds more stops than allowed")
         if start.sequence >= 1:
-            row = self._conn.execute("SELECT digest FROM wtn_stops WHERE sequence = ?", (start.sequence,)).fetchone()
+            row = self._conn.execute(f"SELECT digest FROM ({self._journal}) WHERE sequence = ?",
+                                     (start.sequence,)).fetchone()
             if row is None or row[0] != start.digest:
                 raise WitnessError("witness was replaced while open")
         point = start
-        for row in self._conn.execute(f"SELECT {_STOP_COLUMNS} FROM wtn_stops WHERE sequence > ? ORDER BY sequence",
+        for row in self._conn.execute(f"SELECT * FROM ({self._journal}) WHERE sequence > ? ORDER BY sequence",
                                       (start.sequence,)):
             record = self._record(row, point)
             point = _ChainPoint(record.sequence, record.digest, record.published_at_ms)
@@ -409,7 +510,7 @@ class RevocationWitness:
         if sequence == 0:
             _, _, _, initialized_at_ms, genesis = self._meta
             return _ChainPoint(0, genesis, initialized_at_ms)
-        row = self._conn.execute("SELECT digest, published_at_ms FROM wtn_stops WHERE sequence = ?",
+        row = self._conn.execute(f"SELECT digest, published_at_ms FROM ({self._journal}) WHERE sequence = ?",
                                  (sequence,)).fetchone()
         if row is None or not isinstance(row[0], str) or not _is_ms(row[1]):
             raise WitnessError("witness stop chain is malformed")
@@ -424,9 +525,24 @@ class RevocationWitness:
             return None
         if not _is_ms(row[0]) or row[0] < 1:
             raise WitnessError("witness stop chain is malformed")
-        return self._record(row, self._point_at(row[0] - 1))
+        return self._consent_record(row, self._point_at(row[0] - 1))
 
-    def _record(self, row: tuple, previous: _ChainPoint) -> StopRecord:
+    def _record(self, row: tuple, previous: _ChainPoint) -> StopRecord | ReferenceEndStop:
+        sequence, stop_id, kind, consent_id, published_at_ms, previous_digest, digest, reference_id, reason = row
+        if kind != STOP_KIND_REFERENCE_ENDED:
+            return self._consent_record(row[:7], previous)
+        if not (stop_id is None and consent_id is None and _is_ms(sequence) and sequence == previous.sequence + 1
+                and isinstance(reference_id, str) and _REFERENCE_ID.fullmatch(reference_id)
+                and isinstance(reason, str) and reason in REFERENCE_END_REASONS
+                and _is_ms(published_at_ms) and published_at_ms >= previous.published_at_ms
+                and previous_digest == previous.digest
+                and digest == _end_digest(self._store_id, sequence, reference_id, reason, published_at_ms,
+                                          previous_digest)):
+            raise WitnessError("witness reference end is malformed")
+        return ReferenceEndStop(reference_id, reason, published_at_ms,
+                                LedgerCheckpoint(previous.sequence, previous_digest), LedgerCheckpoint(sequence, digest))
+
+    def _consent_record(self, row: tuple, previous: _ChainPoint) -> StopRecord:
         sequence, stop_id, kind, consent_id, published_at_ms, previous_digest, digest = row
         well_formed = (
             sequence == previous.sequence + 1 and _is_ms(sequence)
@@ -464,7 +580,12 @@ def replay_stops(
     if witness.checkpoint_at(applied.sequence) != applied:
         raise ReplayRefused("applied checkpoint is not on the witness chain")
     stops = witness.list_stops(after_sequence=applied.sequence, limit=max_stops)
-    applied_count = sum(store.apply_consent_revocation(stop.store_stop()) for stop in stops)
+    applied_count = 0
+    for stop in stops:
+        if isinstance(stop, ReferenceEndStop):
+            applied_count += store.apply_reference_end(stop)
+        else:
+            applied_count += store.apply_consent_revocation(stop.store_stop())
     # A stop can be published while this batch is being applied. Do not signal completion against a stale head.
     reached = store.applied_checkpoint()
     return ReplayResult(applied=applied_count, caught_up=reached == witness.head())
@@ -543,6 +664,13 @@ def _stop_digest(store_id: str, sequence: int, stop_id: str, consent_id: str, pu
                  previous_digest: str) -> str:
     return _digest({"kind": STOP_KIND_CONSENT_REVOKED, "store_id": store_id, "sequence": sequence,
                     "stop_id": stop_id, "consent_id": consent_id, "published_at_ms": published_at_ms,
+                    "previous_digest": previous_digest})
+
+
+def _end_digest(store_id: str, sequence: int, reference_id: str, reason: str, published_at_ms: int,
+                previous_digest: str) -> str:
+    return _digest({"kind": STOP_KIND_REFERENCE_ENDED, "store_id": store_id, "sequence": sequence,
+                    "reference_id": reference_id, "reason": reason, "published_at_ms": published_at_ms,
                     "previous_digest": previous_digest})
 
 

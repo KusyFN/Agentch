@@ -2,9 +2,9 @@
 
 [日本語](voice-reference-revocation-witness.ja.md)
 
-`agentch/voice_reference_revocation_witness.py` is a local, independent witness for stops (revocations) of the
-[encrypted reference store](voice-reference-store.md). It replaces the earlier test-only stand-in. Nothing in the
-worker, API, MCP server, CLI or scheduler imports it. It adds no setting, route, default, dependency, key, schedule
+`agentch/voice_reference_revocation_witness.py` records consent revocations and individual reference ends
+independently of the [encrypted reference store](voice-reference-store.md). The default-off operator pilot
+uses it. The worker, API, MCP server and scheduler do not. It adds no setting, route, default, dependency, key, schedule
 or deployment step, and it never reads the main Agentch database, a recording archive, audio or voice data.
 
 ## What it stores
@@ -16,9 +16,9 @@ or deployment step, and it never reads the main Agentch database, a recording ar
   permission for group or others.
 - **Identity.** The file records the store id, a random witness nonce and the initialization time. The genesis
   digest covers all three, so a deleted and re-initialized witness never reproduces an earlier chain.
-- **An append-only chain of stops.** The only stop kind is `consent_revoked`, one consent per stop. Each stop has a
-  caller-chosen stop id (`vst_` and 32 hex digits), a sequence, the witness clock time, the previous digest and its
-  own SHA-256 digest. Triggers refuse updates and deletes of stops and of the identity row.
+- **An append-only chain of stops.** A consent revocation (`consent_revoked`) has a caller-chosen stop id
+  (`vst_` and 32 hex digits) and a consent id. An individual end (`reference_ended`) has a reference id and reason.
+  Both use the same sequence, witness clock, previous digest and SHA-256 chain. Triggers refuse updates and deletes.
 
 ## Operations
 
@@ -27,10 +27,23 @@ or deployment step, and it never reads the main Agentch database, a recording ar
 | `initialize_revocation_witness` | Creates the file once and syncs the directory. It refuses an existing file and removes what it created if it fails. Initialize the witness before the store. |
 | `open_revocation_witness` | Opens the file read-write without creating or repairing it. It verifies the schema text, the store id, the genesis and the whole chain. |
 | `publish_consent_revocation` | Appends one stop directly after `expected_head` and returns after a durable COMMIT. |
+| `publish_reference_ends` | Appends 1–500 distinct reference ends after `expected_head` in one transaction. A stale head or repeated reference rolls back the batch. |
 | `read_stamp` | Returns the verified head and the clock time. With it, the witness serves as the store's `TrustedCheckpointSource`. |
 | `head`, `checkpoint_at`, `list_stops`, `stop_for_consent` | Bounded verified reads. `list_stops` returns at most 1,000 stops per call. |
 | `replay_stops` | Applies, in chain order, at most `max_stops` stops that the store lacks, one store transaction per stop. |
 | `ReferenceStore.apply_consent_revocation` | Commits the tombstones, the consent revocation, envelope deletion and the applied checkpoint together. It applies a stop only directly after its predecessor. |
+| `ReferenceStore.apply_reference_end` | Records the end even if a restored store lacks the id, deletes its encrypted envelope and advances the checkpoint together. Siblings keep their consent. |
+
+### Compatibility and recovery
+
+Opening an existing file or revoking consent leaves the original schema intact. The first explicit reference
+end adds `wtn_reference_ends` and its triggers in the same transaction as the stops. Older readers refuse this
+extended schema. To roll back, disable the pilot and keep the latest witness separate. Use a compatible reader
+to replay stops before resuming. Never drop the extension or replace the witness with an older copy.
+
+After an uncertain publication, replay first, then select again from live references. When rebuilding a store
+from scratch against an extended witness, replay starts at genesis so a missing id cannot be reused. This
+removes active envelopes logically. Old SQLite pages, backups and copies need separate retention controls.
 
 Every witness operation runs in one short SQLite transaction with the rollback journal (WAL is refused) and
 `synchronous = FULL`. Writers are serialized by `BEGIN IMMEDIATE` and a busy timeout (5 seconds by default, at most
@@ -49,7 +62,7 @@ Every witness operation runs in one short SQLite transaction with the rollback j
 | Another writer holds the lock past the timeout | `WitnessError`. Nothing is written. |
 | The process stops after publication and before the store applies the stop | The store refuses access with `store_behind_authority` until `replay_stops` runs. |
 | The store transaction fails before COMMIT | Nothing in the store changes. Replay converges later. |
-| The store is restored from a backup, alone or with a recording archive | The store refuses access and new retains with `store_behind_authority`. Replay revokes the consent again, after which a retain is refused with `reuse_consent_revoked`. |
+| A pre-stop store is restored, alone or with a recording archive | The store refuses access and new retains with `store_behind_authority` until replay. It then refuses a revoked consent with `reuse_consent_revoked` and a stopped reference with `reference_ended`. |
 | The witness is restored to an older copy, or re-initialized | The store refuses access with `checkpoint_mismatch`, and replay raises `ReplayRefused`. The witness never adopts the store's checkpoint. An open handle refuses a head older than one it already verified. |
 | The store's checkpoint is not on the chain, or the store has another store id | `ReplayRefused`. Nothing is applied. |
 
@@ -74,7 +87,7 @@ shows this case.
 
 ## Not covered
 
-Production key provisioning, scheduling, HTTP, CLI, deployment and human enrollment. Other stop kinds, erasure,
+Production key provisioning, scheduling, HTTP, deployment and human enrollment. Physical erasure,
 witness authentication, several stores sharing one witness, and remote or replicated witnesses. The tests do not
 kill an operating system process or simulate power loss, so they do not verify durability on disk.
 
