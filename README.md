@@ -107,6 +107,8 @@ The [offline benchmark](docs/worker-restart-benchmark.md) uses 1, 12 or 18 hours
 
 After a restart during WAV writing, the worker reuses the analysis and rewrites the interrupted file from the start. It skips chunks whose results have been saved and holds uncertain requests for operator review.
 
+A separate [Japanese speech test](docs/japanese-review-benchmark.md) runs local speaker matching on repeated synthetic phrases. After a restart, the 18 h review recomputed one page of eight intervals and delivered all 1,080 once. The models missed the enrolled voice in 324 of 432 clean intervals. These repeated samples cannot predict accuracy on real conversations.
+
 ### MCP
 
 ```sh
