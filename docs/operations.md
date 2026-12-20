@@ -208,6 +208,30 @@ clients do not consult this local index. Check task status and operator correcti
 and deletion records independently before serving any restored archive or rolling
 back the client.
 
+### Checking edits in a restored feed
+
+Run a poll before using an upgraded replica. It builds `source_history` in the private
+`transcripts.sqlite3` from the surviving full text. Only recordings with a clock correction,
+an individual erasure or a text revision need a row. The row stores the effective start and
+end, clock revision, erasure count, surviving segment IDs, observed edit numbers and
+comparison tags for the current words of revised segments. Treat the tags as sensitive.
+They are local to the replica. A later segment erasure removes its tag. A whole transcript
+erasure removes the row and leaves the separate recording stop in force.
+
+When the feed returns another version, the reader checks for a clock or text revision going
+backward, different values at the same revision, a missing erasure or a different set of
+survivors. A newer explicit correction, clear or further erasure is allowed. A check before
+reusing the text may need a full reread if the server reports a different version for a
+previously edited recording. The normal unchanged path still uses validity metadata only.
+
+On a history conflict the poll fails and its checkpoint does not advance. Keep the
+replica, stop serving the restored archive, reconcile the operator's clock, erasure and
+correction records, then repeat the poll. The reader cannot prove ancestry for an
+unobserved edit or a branch with a higher counter. Do not reuse the old reader on the
+upgraded database. A rollback requires an independent copy of the changes before
+retiring this replica. These checks run in the feed reader, not on raw API requests.
+See `tests/test_source_history.py` for the offline restore and upgrade tests.
+
 ### Checking task history
 
 Upgrade the API first. Both `sync-once --refresh-summaries` and

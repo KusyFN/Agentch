@@ -20,6 +20,7 @@ from typing import Iterator
 
 import httpx
 
+from agentch import source_history
 from agentch.db import connect_readonly, transaction
 from agentch.feed_client import Completion, CursorLost, FeedClient, Json, SourceChanged, SyncError
 from agentch.transcript_feed import DEFAULT_PAGE_TEXT_BYTES, MAX_VALIDITY_SOURCES
@@ -39,6 +40,7 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS source_recordings (
          source_id TEXT PRIMARY KEY, recording_key TEXT NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS sources_by_recording ON source_recordings(recording_key)",
+    source_history.SCHEMA,
     "CREATE UNIQUE INDEX IF NOT EXISTS source_by_version ON sources(version) WHERE version IS NOT NULL",
 )
 
@@ -84,14 +86,16 @@ def _store(
     # failure rolls the whole pass back. No lock is held on the producer's archive.
     with private_connection(directory, "transcripts.sqlite3") as conn, transaction(conn):
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        previous = {"reader", "sources", "retired"}
-        if tables == previous and upgrade is None:
+        original = {"reader", "sources", "retired"}
+        previous = original | {"source_recordings"}
+        needs_upgrade = tables == original or tables == previous
+        if needs_upgrade and upgrade is None:
             raise SyncError("sync before using an older reader database")
-        if tables and tables != previous and tables != previous | {"source_recordings"}:
+        if tables and not needs_upgrade and tables != previous | {"source_history"}:
             raise SyncError("not a reader database")
         for sql in _SCHEMA:
             conn.execute(sql)
-        if tables == previous and upgrade is not None:
+        if needs_upgrade and upgrade is not None:
             upgrade(conn)
         yield conn
 
@@ -134,6 +138,7 @@ def _erase_recording(conn: sqlite3.Connection, key: str) -> None:
     # A server restored before completion can issue another random event id for
     # the same recording. All of its completions share a single permanent stop.
     same = "SELECT source_id FROM source_recordings WHERE recording_key=?"
+    conn.execute("DELETE FROM source_history WHERE recording_key=?", (key,))
     conn.execute(f"""INSERT OR IGNORE INTO retired SELECT version FROM sources
                      WHERE version IS NOT NULL AND source_id IN ({same})""", (key,))
     conn.execute(f"""UPDATE sources SET pending=1, version=NULL, payload=NULL, erased=1
@@ -169,6 +174,9 @@ def _save(conn: sqlite3.Connection, event: Completion) -> None:
         _erase_recording(conn, key)
         return
     if _invalidate(conn, event.source_id, event.state, event.version):
+        if event.payload is None:
+            raise SyncError("missing completed transcript")
+        source_history.observe(conn, key, event.payload)
         conn.execute(
             "UPDATE sources SET pending=1, replay=?, version=?, payload=? WHERE source_id=?",
             (event.replay_cursor, event.version, json.dumps(event.payload, ensure_ascii=False), event.source_id),
@@ -254,13 +262,14 @@ class FeedReader:
                 payload = json.loads(row["payload"])
                 if payload["source_id"] != row["source_id"]:
                     raise SyncError("stored source identity mismatch")
-                rid = payload["recording_id"]
-            else:
+                key = _bind_recording(conn, row["source_id"], payload["recording_id"])
+                source_history.observe(conn, key, payload)
+            elif not conn.execute("SELECT 1 FROM source_recordings WHERE source_id=?",
+                                  (row["source_id"],)).fetchone():
                 event = self._feed.completion(meta["feed_id"], row["replay"])
                 if event.source_id != row["source_id"]:
                     raise SyncError("cannot recover original recording identity")
-                rid = event.recording_id
-            _bind_recording(conn, row["source_id"], rid)
+                _bind_recording(conn, row["source_id"], event.recording_id)
         # Bind every event first: an older reader may already have downloaded
         # a second completion for the same recording after a server restore.
         stopped = conn.execute("""SELECT DISTINCT recording_key FROM source_recordings
@@ -314,12 +323,24 @@ class FeedReader:
         """Recheck before each use. Purge a stale copy, leaving its replacement to the next poll."""
         with _store(self._directory) as conn:
             row = conn.execute(
-                "SELECT feed_id, version, payload FROM reader CROSS JOIN sources WHERE source_id=?", (source_id,),
+                """SELECT feed_id, s.version, s.payload, s.replay, r.recording_key, h.version AS observed
+                   FROM reader CROSS JOIN sources s JOIN source_recordings r USING (source_id)
+                   LEFT JOIN source_history h USING (recording_key) WHERE s.source_id=?""", (source_id,),
             ).fetchone()
             if not row or row["payload"] is None:
                 return None
             (status,) = self._feed.validity(row["feed_id"], [source_id])
             if status["source_version"] != row["version"] or status["state"] != "available":
+                # A validity response only says the version changed. Before
+                # retiring a known edit, distinguish a new edit from a rewind.
+                version = status["source_version"]
+                if (row["observed"] and status["state"] == "available"
+                        and not conn.execute("SELECT 1 FROM retired WHERE version=?", (version,)).fetchone()):
+                    event = self._feed.completion(row["feed_id"], row["replay"])
+                    if (event.source_id != source_id or event.version != version or event.payload is None
+                            or recording_key(event.recording_id) != row["recording_key"]):
+                        raise SourceChanged("source changed during validation")
+                    source_history.observe(conn, row["recording_key"], event.payload)
                 _invalidate(conn, source_id, status["state"], status["source_version"])
                 return None
             payload = json.loads(row["payload"])
