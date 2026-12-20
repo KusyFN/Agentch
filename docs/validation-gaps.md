@@ -66,6 +66,30 @@ The saved path includes local MCP request handling. No network or model response
 This is a fixture for checking time coverage. It cannot predict which details matter to a user.
 The brief omits 12 segments and always needs a fresh text search for a specific question here.
 
+### Eight quotes across eighteen active hours
+
+Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_day_activity.py -k first_eight`.
+To reproduce the old selection, use the same test file with the source at `aac1a9f`.
+The two coverage assertions fail on that version after printing the measurements.
+One synthetic quote per hour from 05:00 to 22:00 JST includes six activity reports
+deliberately placed between the old evenly spaced choices. Among them are a shopping
+plan, a failed attempt and a later purchase. One other quote explicitly refers to
+video playback. Each row measures 30 local MCP answers after warm-up with the
+same TestClient setup as above. The saved path includes its version check.
+
+| Selection | Reads | Searches | Missing / 6 | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Even spacing, fresh | 1 | 1 | 6 | 2.54 | 2.77 |
+| Prioritize activities, fresh | 1 | 1 | 0 | 2.57 | 2.78 |
+| Even spacing, saved | 1 | 0 | 6 | 2.02 | 2.20 |
+| Prioritize activities, saved | 1 | 0 | 0 | 2.09 | 2.28 |
+
+Both answers omit ten quotes. This is a counterexample to even spacing, not a
+general recall rate. Unmarked playback, indirect wording and more reports than
+available slots can still obscure events. Use the returned `more` request or a
+topic search for detail. To revert the selection, roll the reader and API back
+together and revalidate any stored briefs. The timeline data does not change.
+
 ### Following a shopping plan across recordings
 
 Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_purchase_follow_up.py -k before_and_after`.

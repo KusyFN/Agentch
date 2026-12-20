@@ -182,10 +182,15 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   `omitted_segments` counts the eligible segments outside the sample. Even when `next_offset`
   is null, a positive omitted count means the sample is incomplete. Use the timeline for detail.
   Both views use `match=overview` and carry identical source fields.
-- The brief takes one quote per active JST hour per round. If only a few slots remain it
-  spreads them across the remaining hours, using the latest active hour for a single slot.
-  Within an hour it favors segments without playback cues, then Japanese activity words,
-  owner-marked speakers and later speech. Selection order does not imply truth or ownership.
+- The brief takes one quote per active JST hour per round. Within each hour it favors
+  segments without playback cues, then Japanese activity words, owner-marked speakers
+  and later speech. In a partial round, quotes with playback cues fill only spare places.
+  With two or more places it keeps the first and last available hours without such cues.
+  It favors activity words and then owner-marked speakers for the middle, spacing ties
+  across hours. A single place goes to the latest available hour without playback cues.
+  These rules also apply when shrinking a saved brief to eight quotes. A brief saved
+  before this change requires a fresh read. Timeline versions are unchanged.
+  Selection order does not imply truth or ownership.
   It returns selected quotes in order of the containing chunk's start. An hour may lose
   details or be omitted entirely. Neither a missing quote nor an isolated plan proves an outcome.
 - With `q` (1–200 characters, up to eight distinct whitespace-separated terms), each term needs
