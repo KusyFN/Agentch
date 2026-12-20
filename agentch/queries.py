@@ -20,6 +20,7 @@ from agentch.task_cancellation import (
     TASK_ACTIVE_SQL,
     TASK_CANCELED_SQL,
 )
+from agentch.task_extraction import has_playback_cue, speaker_owns_sentence
 from agentch.textutil import escape_like
 
 # Every date window and ordering below uses the effective (admin-corrected or ingest) clock.
@@ -80,8 +81,10 @@ FROM recordings AS r
 LEFT JOIN transcript_erasures AS te ON te.recording_id = r.id
 """
 
-_TASK_SELECT = f"""
-SELECT {_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment, t.owner_label, t.due_text, t.due_date,
+def _task_select(extra_columns: str = "") -> str:
+    return f"""
+SELECT {extra_columns}{_REVISION_COLUMNS}, t.id, t.recording_id, t.segment_id, t.text, t.kind, t.commitment,
+       t.owner_label, t.due_text, t.due_date,
        t.due_date_basis, t.review_state, t.review_note, t.reviewed_at_ms, t.created_at_ms,
        t.completed_at_ms, t.completion_note, t.due_date_reference, t.review_evidence_version, t.due_clock_revision,
        s.start_ms, s.end_ms, c.start_ms AS chunk_start_ms, c.end_ms AS chunk_end_ms,
@@ -103,6 +106,8 @@ LEFT JOIN recording_speakers AS ssp ON ssp.recording_id = s.recording_id AND ssp
 {_LATEST_REVISION_JOIN}
 {LATEST_CANCELLATION_JOIN}
 """
+
+_TASK_SELECT = _task_select()
 
 SPEAKER_UNKNOWN = "unknown"
 COMPLETION_OPEN = "open"
@@ -500,6 +505,37 @@ def list_follow_ups(
         f"{_TASK_SELECT} WHERE {' AND '.join(clauses)} ORDER BY t.due_date, t.id LIMIT ?",
         [*params, limit],
     ).fetchall()
+
+
+def personal_tasks(
+    conn: sqlite3.Connection, *, after_id: int, task_id: int | None, limit: int,
+) -> list[sqlite3.Row]:
+    """Explicit, active promises in the owner's own words, including unreviewed suggestions.
+
+    Recheck historical classification before counting a row toward the page. A previously
+    accepted third-party or video quote must not become the user's task after a speaker edit.
+    """
+    statement = _task_select("s.text AS source_text, ")
+    rows = conn.execute(
+        f"""{statement}
+            WHERE t.id > ? AND (? IS NULL OR t.id = ?)
+              AND t.commitment = 'explicit' AND t.kind = 'commitment'
+              AND t.review_state IN ('pending', 'accepted') AND t.completed_at_ms IS NULL
+              AND {TASK_ACTIVE_SQL} AND {FOLLOW_UP_EVIDENCE_OK}
+              AND r.status = 'transcribed' AND r.id = s.recording_id AND c.recording_id = r.id
+              AND t.owner_label = s.speaker_label AND sp.is_self = 1
+              AND instr(s.text, t.text) > 0
+            ORDER BY t.id""",
+        (after_id, task_id, task_id),
+    )
+    result = []
+    for row in rows:
+        if has_playback_cue(row["source_text"]) or not speaker_owns_sentence(row["text"]):
+            continue
+        result.append(row)
+        if len(result) == limit:
+            break
+    return result
 
 
 def list_confirmed_open_tasks(conn: sqlite3.Connection, *, limit: int, offset: int) -> list[sqlite3.Row]:

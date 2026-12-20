@@ -220,6 +220,27 @@ A reviewed task whose segment was never revised is unaffected (`needs_recheck: f
 
 A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<review_state>`). It stays the same across polls and changes only when the due date or review state changes. The adapter must store the keys it has delivered itself, because Agentch keeps no delivery state. Agentch does not choose a notification channel; the user must select one (for example chat, mail or a desktop notification) and configure it in the adapter.
 
+### Personal promises
+
+`GET /v1/tasks/mine` (read token, MCP `list_my_tasks`) answers “自分がやることは？” for the
+explicitly marked recording owner. Return `confirmed` as accepted promises and label
+`needs_review` separately as unreviewed candidates. Never infer that the user has no tasks
+from an empty result. Use `source.recorded_at`, `source.spoken_within` and `source.ref` for the
+citation. An undated recording has null clock fields even when a task has an explicit deadline.
+
+Both lists require an explicit, open, active commitment, a current source, a matching owner and
+source speaker slot, and that slot's admin-set self marker. The current sentence rules also run
+on old candidates before pagination. A playback cue anywhere in a segment conservatively holds
+the whole segment. First-person words, a speaker candidate or a name alone cannot establish
+ownership. Cues are lexical: unmarked playback and quotes across segments can still fool them,
+and valid promises in the same segment as a video can be missed. No external action is taken.
+
+The two arrays share `limit` (1–100, default 50). Pass `next_after_id` back as `after_id` until
+null. Recheck an individual promise with `task_id` and no cursor. Each poll starts from the first
+page because a review or reassignment can affect an earlier ID. A missing item no longer
+qualifies. Withheld deadline rules match confirmed open todos. To roll back, use the previous
+read client and inspect ownership and evidence manually. No database migration is needed.
+
 ### Confirmed open todos
 
 `GET /v1/tasks/confirmed-open?limit&offset` (MCP tool `list_confirmed_open_tasks`) answers "what are my confirmed open todos?". `GET /v1/tasks` is not suitable for that because it also lists accepted tasks whose source evidence is no longer valid. `GET /v1/follow-ups` is not suitable either because it omits tasks without a trusted due date and includes `pending` tasks. Both existing endpoints are unchanged.

@@ -44,9 +44,20 @@ _HEDGE = re.compile(
     re.IGNORECASE,
 )
 _THIRD_PARTY_SUBJECT = re.compile(
-    r"(?:さん|くん|君|様|部長|課長|先生)(?:が|は)|\b(?:he|she|they)(?:['’]ll| will)\b", re.IGNORECASE
+    # An unqualified leading noun + が, or a speaker tag, can identify another actor.
+    # Withhold ownership without attempting to infer a name.
+    r"^(?!(?:自分|当方)が)[一-龯]{2,6}が|^(?:[一-龯ァ-ヶ]{2,12}|[A-Z]):|"
+    r"(?:さん|くん|君|様|部長|課長|先生|母|父|兄|姉|弟|妹|両親|彼女?|同僚|上司|友人|友達|"
+    r"担当者|先方|相手|配信者|出演者|司会者)(?:が|は)|\b(?:he|she|they)(?:['’]ll| will)\b", re.IGNORECASE
 )
-_QUESTION = re.compile(r"(?:か|\?)\s*$")
+_QUESTION = re.compile(r"(?:か|\?)[。.!]*\s*$")
+# A playback introduction may be a separate sentence in the same provider chunk.
+# Avoid suppressing the object of a real promise such as 動画を送ります.
+_PLAYBACK = re.compile(
+    r"(?:動画|テレビ|ラジオ|放送|配信|YouTube)(?:で|から|の(?:中|声|音声|台詞|セリフ|せりふ|発言|ナレーション))"
+    r"|(?:動画|テレビ|ラジオ|配信)を(?:再生|流し|流す)|[\[【](?:動画|テレビ|音声|配信)[\]】]"
+    r"|\b(?:in the video|on TV|on the radio|video playback)\b", re.IGNORECASE,
+)
 
 # FR-06.1 boundary guards. These are surface-form markers only, not sentiment or intent
 # inference. A sentence with only a refusal or a finished report (no commitment/request
@@ -73,7 +84,10 @@ _COMPLETED = re.compile(
 _CHANGE = re.compile(
     r"変更|変わ|延期|延び|前倒し|\b(?:changed|moved|postponed|pushed back|rescheduled)\b", re.IGNORECASE
 )
-_REPORTED = re.compile(r"[「」『』\"“”]|って言|と言って|と言われ|\b(?:said|says|told)\b", re.IGNORECASE)
+_REPORTED = re.compile(
+    r"[「」『』\"“”]|って言|と言って|と言われ|と話し|とのこと|と聞(?:い|き)|\b(?:said|says|told)\b",
+    re.IGNORECASE,
+)
 _CONDITIONAL = re.compile(r"もし|(?<![ばけ])なら(?![なず])|\bif\b|\bunless\b|\bwould\b|\bin case\b", re.IGNORECASE)
 _REVERSAL = re.compile(
     r"やっぱ|やはり|取り消|\bactually\b|\binstead\b|\bnever ?mind\b|\bscratch that\b", re.IGNORECASE
@@ -224,11 +238,16 @@ def extract_task_candidates(segments: Iterable[SegmentText], reference: DueRefer
     drafts: list[TaskCandidateDraft] = []
     for segment in segments:
         reference_date = chunk_reference_date(reference, segment.chunk_start_ms, segment.chunk_end_ms)
+        playback = has_playback_cue(segment.text)
         for sentence in split_sentences(segment.text):
-            draft = _classify_sentence(segment, sentence, reference_date)
+            draft = _classify_sentence(segment, sentence, reference_date, playback=playback)
             if draft is not None:
                 drafts.append(draft)
     return drafts
+
+
+def has_playback_cue(segment_text: str) -> bool:
+    return bool(_PLAYBACK.search(unicodedata.normalize("NFKC", segment_text)))
 
 
 def speaker_owns_sentence(sentence: str) -> bool:
@@ -245,10 +264,12 @@ def speaker_owns_sentence(sentence: str) -> bool:
     # Quoted, conditional, superseded or mixed refusal/finished speech never gets a
     # speaker-derived owner, at extraction or on a later admin speaker reassignment.
     ambiguous = _guards(normalized).ambiguous
-    return first_person_commitment and not (third_party or question or ambiguous)
+    return first_person_commitment and not (third_party or question or ambiguous or _PLAYBACK.search(normalized))
 
 
-def _classify_sentence(segment: SegmentText, sentence: str, reference: ReferenceDate) -> TaskCandidateDraft | None:
+def _classify_sentence(
+    segment: SegmentText, sentence: str, reference: ReferenceDate, *, playback: bool,
+) -> TaskCandidateDraft | None:
     normalized = unicodedata.normalize("NFKC", sentence)
     first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
     group_commitment = bool(_COMMIT_EN_PLURAL.search(normalized))
@@ -269,8 +290,8 @@ def _classify_sentence(segment: SegmentText, sentence: str, reference: Reference
     third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
     hedged = bool(_HEDGE.search(normalized))
     question = bool(_QUESTION.search(normalized))
-    is_explicit = kind == "commitment" and not (third_party or hedged or question or guards.ambiguous)
-    speaker_owns_it = speaker_owns_sentence(sentence)
+    is_explicit = kind == "commitment" and not (third_party or hedged or question or guards.ambiguous or playback)
+    speaker_owns_it = not playback and speaker_owns_sentence(sentence)
     return TaskCandidateDraft(
         segment_id=segment.segment_id,
         text=sentence,

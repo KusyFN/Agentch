@@ -505,10 +505,10 @@ def _confirmed_due_view(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def confirmed_open_task_view(row: sqlite3.Row) -> dict[str, Any]:
-    """A task from queries.list_confirmed_open_tasks, reduced to what an assistant may rely on.
+def open_task_view(row: sqlite3.Row) -> dict[str, Any]:
+    """A task with an active source, reduced to what an assistant may rely on.
 
-    Every row already passed the server-side gates (accepted, open, not canceled, usable evidence),
+    Every row already passed the server-side gates (open, not canceled, usable evidence),
     so completion, cancellation and hold fields are omitted. Admin review/completion notes and the
     cancellation reason are never included. owner_relation is the explicit owner marker only.
     """

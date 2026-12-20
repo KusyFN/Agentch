@@ -109,6 +109,10 @@ AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
 
 MCPサーバーは日別の要約を最大7ページ分メモリに保存し、再利用の直前に `version` で更新の有無を確かめます。根拠が足りない場合は最新の文字起こしを検索します。省略された箇所は `get_segment_context` で確認してください。再起動後も要約を使うには[接続手順](docs/operations.md#daily-reads-for-dot-and-duet)に沿って接続先ごとに非公開の保存場所を用意します。今回の検証ではDotとDuetの実環境には接続していません。
 
+### 自分がやることの確認
+
+[`GET /v1/tasks/mine`](docs/api.md#personal-promises) または `list_my_tasks` で、管理者が録音者本人と指定した話者の明確な約束を調べられます。承認済みの約束（`confirmed`）と未確認の候補（`needs_review`）は出典を添えて別々に返します。動画の再生を示す言葉があると、その区間全体を除外することがあります。手がかりがないと動画の発言を本人の約束と誤認する可能性が残ります。この読み取りで通知は送りません。
+
 ## ドキュメント
 
 - [アーキテクチャ](docs/architecture.md)：構成要素、データモデル、処理の流れ、設計判断

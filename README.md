@@ -109,6 +109,10 @@ Use the read-only MCP tool `recall_day` or [`GET /v1/recall`](docs/api.md#daily-
 
 The MCP server keeps up to seven overview pages in memory and validates the saved `version` before reuse. If the evidence is insufficient, it searches the current text. Use `get_segment_context` for omitted details. Follow the [connector instructions](docs/operations.md#daily-reads-for-dot-and-duet) to use a private store across restarts. Live Dot and Duet connections have not been tested here.
 
+### What do I need to do?
+
+Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation. A playback cue can exclude a whole segment. Unmarked video speech can still be mistaken for a personal promise. The read itself never sends a notification.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions
