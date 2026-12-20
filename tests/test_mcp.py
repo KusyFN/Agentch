@@ -34,7 +34,7 @@ def test_initialize_and_list_read_only_tools(harness: Harness) -> None:
         "list_follow_ups", "get_segment_context", "get_segment_revision",
         # Schema 17: separate tools, so the pinned search_transcripts schema below is unchanged.
         "list_confirmed_people", "search_confirmed_person",
-        "list_confirmed_open_tasks",
+        "list_confirmed_open_tasks", "recall_day",
     }
     assert all(tool["annotations"]["readOnlyHint"] is True for tool in tools)
 

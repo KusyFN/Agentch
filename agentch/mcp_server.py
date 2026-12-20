@@ -100,10 +100,33 @@ EVIDENCE_RULES = (
     "3. Tasks: a task candidate is extracted, not confirmed. Only review.state 'accepted' means an admin accepted it; "
     "'pending' is unreviewed.\n"
     "4. Corrections: quote current text by default, using its revision evidence_ref when available; quote the original machine text "
-    "or a superseded revision only when explicitly requested, and label it."
+    "or a superseded revision only when explicitly requested, and label it.\n"
+    "5. For 今日 or 昨日 use recall_day in Japan time. Distinguish a plan from a later report, and the "
+    "speaker from the actor. Cite each claim with recorded_at, spoken_within, citation.ref and any correction "
+    "evidence_ref. A chunk is a window, never an exact word time. Read past truncated snippets when needed."
 )
 SERVER_INSTRUCTIONS = f"{UNTRUSTED_CONTENT_NOTICE}\n\n{EVIDENCE_RULES}"
 TOOLS = (
+    ToolSpec(
+        name="recall_day",
+        description=(
+            "Cited daily excerpts in Japan time. Start without q for a day overview, or pass topic terms for "
+            "related speech with adjacent context. Variant names, related actions and context are leads only. "
+            "Use the returned ISO day for paging. Omits unknown times and counts ambiguous midnight segments."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "day": {"type": "string", "description": "今日 (default), 昨日, or YYYY-MM-DD in Asia/Tokyo"},
+                "q": {"type": "string", "minLength": 1, "maxLength": 200},
+                "recording_id": {"type": "string", "pattern": _RECORDING_ID.pattern},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "additionalProperties": False,
+        },
+        to_request=lambda a: ("/v1/recall", _pick(a, "day", "q", "recording_id", "limit", "offset")),
+    ),
     ToolSpec(
         name="search_transcripts",
         description=(

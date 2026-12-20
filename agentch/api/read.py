@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, Path, Query, Response
 
-from agentch import people, queries
+from agentch import daily_recall, people, queries
 from agentch.api.deps import (
     RECORDING_ID_PATTERN,
     api_error,
@@ -29,8 +29,11 @@ from agentch.api.views import (
     task_view,
 )
 from agentch.config import Settings
-from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, clean_text, normalize_for_search, search_terms
-from agentch.timeutil import Clock, local_day_bounds_ms
+from agentch.db import read_snapshot
+from agentch.textutil import (
+    MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, distinct_terms, normalize_for_search, search_terms,
+)
+from agentch.timeutil import Clock, iso_from_ms, local_day_bounds_ms
 
 router = APIRouter(dependencies=[Depends(require_read)])
 SPEAKER_FILTER_PATTERN = r"^([A-Z]|unknown)$"
@@ -49,6 +52,67 @@ def _page(items: list[Any], limit: int, offset: int) -> tuple[list[Any], int | N
     """Callers fetch limit + 1 rows; the extra row only signals that another page exists."""
     has_more = len(items) > limit
     return items[:limit], (offset + limit if has_more else None)
+
+
+@router.get("/v1/recall")
+def recall_day(
+    response: Response,
+    day: str = Query(default="今日", max_length=10),
+    q: str | None = Query(default=None, min_length=1, max_length=200),
+    recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
+    limit: int = Query(default=40, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    known_version: str | None = Query(default=None, pattern="^[0-9a-f]{64}$"),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Cited daily excerpts or a targeted search of current text, always in Japan time."""
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        calendar_day = daily_recall.resolve_day(day, clock())
+    except ValueError:
+        raise api_error(422, "invalid_day", "Use 今日, 昨日 or a valid YYYY-MM-DD date.") from None
+    start, end = local_day_bounds_ms(calendar_day, daily_recall.JST)
+    terms = distinct_terms(q) if q is not None else []
+    if q is not None and not terms:
+        raise api_error(422, "empty_query", "q must contain visible text.")
+    if len(terms) > MAX_SEARCH_TERMS:
+        raise api_error(422, "too_many_terms", f"Specify at most {MAX_SEARCH_TERMS} terms.")
+    if known_version and (offset or terms):
+        raise api_error(422, "invalid_version_scope", "Only the first overview page supports validation.")
+    body: dict[str, Any] = {
+        "content_notice": UNTRUSTED_CONTENT_NOTICE,
+        "day": calendar_day.isoformat(), "timezone": daily_recall.JST.key,
+        "start": iso_from_ms(start), "end_exclusive": iso_from_ms(end), "terms": terms,
+    }
+    scan = daily_recall.DayScan(start, end)
+    results = []
+    matched = 0
+    with read_snapshot(conn):
+        sources = queries.day_sources(conn, start, end, recording_id).fetchall()
+        version = None
+        if not terms and offset == 0:
+            version = daily_recall.overview_version(calendar_day, recording_id, limit, sources)
+            if version is not None and version == known_version:
+                return {**body, "version": version, "unchanged": True}
+
+        for row, hit in scan.matches(conn, sources, terms):
+            matched += 1
+            if not offset < matched <= offset + limit:
+                continue
+            item = segment_view(row, [hit.anchor] if hit.anchor else [])
+            if item["snippet_truncated"]:
+                extra = daily_recall.related_snippet(row["text"], item["snippet"])
+                if extra:
+                    item["related_snippet"] = extra
+            item["match"] = hit.kind
+            item["recorded_at"] = iso_from_ms(row["occurred_at_ms"])
+            item["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
+            results.append(item)
+    return {
+        **body, "version": version, "unchanged": False, "results": results,
+        "ambiguous_segments": scan.ambiguous_segments, "next_offset": offset + limit if matched > offset + limit else None,
+    }
 
 
 @router.get("/v1/search")
