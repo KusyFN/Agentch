@@ -227,15 +227,18 @@ def day_sources(
     The measured duration covers the original timeline. With no measurement, check the
     actual chunks below instead of dropping a potentially relevant old recording.
     """
+    # An OR with a nullable parameter would force a full archive scan even for one id.
+    scope = "" if recording_id is None else "AND r.id = ?"
+    params = (end_ms, start_ms) if recording_id is None else (end_ms, start_ms, recording_id)
     return conn.execute(
         f"""SELECT r.id, v.version_id FROM recordings AS r
             LEFT JOIN transcript_feed_source_versions AS v ON v.recording_id = r.id
             WHERE r.status = 'transcribed' AND {EFFECTIVE_TRUSTED_SQL} = 1
               AND {EFFECTIVE_START_SQL} < ?
               AND (r.duration_ms IS NULL OR {EFFECTIVE_START_SQL} + r.duration_ms > ?)
-              AND (? IS NULL OR r.id = ?)
+              {scope}
             ORDER BY {EFFECTIVE_START_SQL}, r.id""",
-        (end_ms, start_ms, recording_id, recording_id),
+        params,
     )
 
 
@@ -589,9 +592,13 @@ def personal_tasks(
         "(SELECT v.version_id FROM transcript_feed_source_versions AS v WHERE v.recording_id = t.recording_id) "
         "AS source_version, "
     )
+    # Each reminder is checked individually. Let SQLite seek to that row, retaining
+    # the same evidence and owner predicates as for a full page.
+    scope = "" if task_id is None else "AND t.id = ?"
+    params = (after_id,) if task_id is None else (after_id, task_id)
     rows = conn.execute(
         f"""{statement}
-            WHERE t.id > ? AND (? IS NULL OR t.id = ?)
+            WHERE t.id > ? {scope}
               AND t.commitment = 'explicit' AND t.kind = 'commitment'
               AND t.review_state IN ('pending', 'accepted') AND t.completed_at_ms IS NULL
               AND {TASK_ACTIVE_SQL} AND {FOLLOW_UP_EVIDENCE_OK}
@@ -599,7 +606,7 @@ def personal_tasks(
               AND t.owner_label = s.speaker_label AND sp.is_self = 1
               AND instr(s.text, t.text) > 0
             ORDER BY t.id""",
-        (after_id, task_id, task_id),
+        params,
     )
     result = []
     for row in rows:

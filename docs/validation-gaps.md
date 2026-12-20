@@ -88,6 +88,26 @@ additional database pass for mentions within that day to handle overlapping reco
 The saved case filters a complete in-memory brief after one remote version check.
 No network or model latency is included.
 
+### Looking up a single recording or personal task
+
+Run `AGENTCH_READ_SCALE=1 python -m pytest -qs tests/test_read_scaling.py`. Each case
+adds 20,000 unrelated recordings and 20,000 dismissed tasks, then reads one item by
+id. The point query runs inside the same date or owner and evidence gates as a page.
+Before the change (`6a01b94`), an optional id expressed as an OR prevented a direct
+lookup. The comparison uses a warmed TestClient, 30 requests per case on macOS arm64,
+Python 3.12.13. All requests returned the expected item in a single read.
+
+| Read | SQLite progress callbacks before → after | Median ms before → after | p95 ms before → after |
+| --- | ---: | ---: | ---: |
+| `/v1/recall?recording_id=…` | 3,801 → 0 | 4.29 → 2.01 | 4.84 → 3.28 |
+| `/v1/tasks/mine?task_id=…` | 803 → 3 | 2.66 → 2.07 | 3.89 → 2.62 |
+
+The counter samples the specific SQL lookup every 100 SQLite VM instructions, so zero
+means fewer than 100. Timings cover the full local read. Neither figure measures
+unfiltered lists, real network traffic, a notification delivery or an assistant response.
+CI checks that the work stays bounded with 5,000 extra rows of each kind, without
+requiring a particular wall-clock time.
+
 ### Other search and task limits
 
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.
