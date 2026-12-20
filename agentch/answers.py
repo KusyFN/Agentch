@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any
 
-from agentch.daily_recall import JST
+from agentch.daily_recall import JST, purchase_question
 from agentch.day_brief import DayBrief
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, build_snippet, clean_text, normalize_for_search
 from agentch.timeutil import local_day_bounds_ms, parse_aware_timestamp, to_ms
@@ -76,7 +76,7 @@ def _request(args: Page) -> tuple[str, Page] | None:
         if topic:
             raise ValueError("conflicting topics")
         # A dated, specific question is passed to the same literal/variant matcher.
-        topic = question if "買" in phrase or "購入" in phrase else phrase
+        topic = purchase_question(question) if "買" in phrase or "購入" in phrase else phrase
     if topic:
         return "recall_day", {**scope, "day": day, "q": topic, "view": "highlights", "limit": _MAX_QUOTES}
     return "recall_day", {**scope, "day": day}
