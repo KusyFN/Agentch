@@ -178,10 +178,32 @@ unlabeled turns without treating them as one person.
 - Run `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_recall_comparison.py`. Three scripted questions cover a day, a plan followed by a purchase in a later recording and a one-kana store error. Four recordings on that day plus two distractors, 11 required quotations across questions. Each sample measures all three questions through in-process TestClient on macOS arm64 with Python 3.12, excluding setup and one warm-up, 30 samples. The old plan lists recordings then reads their segments, or searches literally then fetches neighbors. On `40629be` it made 8 reads (2 searches), missed 2/11, median 16.64 ms, p95 21.48 ms. Daily recall made 3 reads (3 searches), missed 0/11, median 6.23 ms, p95 6.71 ms. With the overview previously saved, 1 validation plus 2 searches missed 0/11, median 5.95 ms, p95 7.41 ms. These selected regression cases measure required quote recall. They do not measure irrelevant hits, model answers, network latency or a live assistant.
 - Task extraction uses fixed Japanese and English patterns. It will miss many phrasings and will produce some false positives. Year inference for dates like "12月15日" is a heuristic, and its basis is reported.
 
+## Compressed audio and original offsets
+
+Run `python -m pytest -q tests/test_compressed_timeline.py` on POSIX with FFmpeg
+including AAC and libopus encoders. The tests generate nine seconds of synthetic
+tones with peaks at 2–3 and 6–7 seconds, separated by silence over faint noise.
+The second tone is about −43 dBFS RMS. The recording starts four seconds before
+midnight in Japan and arrives at noon the next day. A fake provider supplies the
+words. These checks exercise decoding and citation offsets, not recognition.
+
+- The general multipart route accepts AAC in M4A (44.1 kHz stereo), ADTS AAC and
+  Ogg Opus (48 kHz mono). Both energy and preserve modes retain the quieter tone
+  on the second day. After an identical retry there are no extra transcription
+  calls. After the ten-day purge both citations still resolve without audio.
+- A ZIP containing an encoded M4A uses only an explicit timestamp mapping.
+  Re-import cannot change the clock. A date-like filename alone leaves it unknown.
+  The native asynchronous WAV route rejects compressed bytes, even under a WAV
+  filename. A header-only M4A on general intake is a receipt followed by a decode
+  failure, with no provider request.
+- On macOS with FFmpeg 9.0.2, preserve mode kept an extra 474 ms at the end
+  of the ADTS sample. The last partial frame and its 450 ms guard are deliberate.
+  A decoder or encoder can change padding. Count calls before and after a retry,
+  independently of the number of tone bursts.
+
 ## Not covered by automated tests
 
 - The Docker image build and the compose deployment.
 - Concurrent multi-worker operation, beyond the lease and duplicate-chunk guards in the code.
-- ffmpeg decoding of compressed formats (m4a/AAC, Opus). The single ffmpeg test uses WAV and is skipped when ffmpeg is absent.
 - Real-world Watch input quality, production concurrency and resource use are still unverified. The bounded worker was separately measured on generated 12- and 18-hour files using a fake provider; this does not establish actual Auday recording length or quality.
 - The ffmpeg `-protocol_whitelist` / `-format_whitelist` options with real ffmpeg on every accepted container. This is input restriction, not a verified hardening of ffmpeg itself.
