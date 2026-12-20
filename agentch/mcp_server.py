@@ -412,6 +412,46 @@ TOOLS = (
     ),
 )
 _TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
+_QUOTED_PAGES = {
+    "search_transcripts": ("results",), "search_confirmed_person": ("results",),
+    "list_my_tasks": ("confirmed", "needs_review"), "list_task_candidates": ("tasks",),
+    "list_confirmed_open_tasks": ("tasks",), "list_follow_ups": ("follow_ups",),
+}
+_SINGLE_RECORDING = {"get_transcript", "get_segment_context", "get_segment_revision"}
+
+
+def _single_source(name: str, payload: dict[str, Any], expected: str | None) -> set[str]:
+    if name == "get_segment_context":
+        context = payload["context"]
+        segments = [*context["before"], payload["segment"], *context["after"]]
+    elif name == "get_transcript":
+        segments = payload["segments"]
+    else:
+        segments = [payload]  # A numbered revision carries its citation at the top level.
+    if payload["recording_id"] != expected or any(s["citation"]["recording_id"] != expected for s in segments):
+        raise ValueError("mismatched recording citations")
+    return {payload["recording_id"]}
+
+
+def _checked_page(
+    reader: SavedBriefs, name: str, payload: dict[str, Any], expected: str | None,
+) -> dict[str, Any]:
+    """An older API may ignore the query switch. Require coverage of every cited recording."""
+    try:
+        if name in _SINGLE_RECORDING:
+            ids = _single_source(name, payload, expected)
+        else:
+            field = "citation" if name in {"search_transcripts", "search_confirmed_person"} else "source"
+            ids = {item[field]["recording_id"] for key in _QUOTED_PAGES[name] for item in payload[key]}
+            if expected is not None and ids - {expected}:
+                raise ValueError("unexpected recording")
+        versions = payload.pop("source_versions")
+        if not isinstance(versions, dict) or versions.keys() != ids:
+            raise ValueError("unverified recording versions")
+        reader.check_sources(versions)
+    except (KeyError, TypeError, AttributeError):
+        raise ValueError("missing recording versions") from None
+    return payload
 
 
 class McpServer:
@@ -485,7 +525,14 @@ class McpServer:
             return response.json()
 
         try:
-            payload = self._daily_memory.recall(fetch, query) if tool.name == "recall_day" else fetch(query)
+            if tool.name == "recall_day":
+                payload = self._daily_memory.recall(fetch, query)
+            elif (isinstance(self._daily_memory, SavedBriefs)
+                  and (tool.name in _QUOTED_PAGES or tool.name in _SINGLE_RECORDING)):
+                page = fetch({**query, "include_source_versions": True})
+                payload = _checked_page(self._daily_memory, tool.name, page, arguments.get("recording_id"))
+            else:
+                payload = fetch(query)
         except httpx.HTTPStatusError as exc:
             return _tool_error(f"Agentch API returned HTTP {exc.response.status_code}: {_error_code(exc.response)}")
         except httpx.HTTPError as exc:

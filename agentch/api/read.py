@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Literal
@@ -56,6 +58,23 @@ def _page(items: list[Any], limit: int, offset: int) -> tuple[list[Any], int | N
     """Callers fetch limit + 1 rows; the extra row only signals that another page exists."""
     has_more = len(items) > limit
     return items[:limit], (offset + limit if has_more else None)
+
+
+def _source_versions(
+    conn: sqlite3.Connection, enabled: bool, recording_ids: Iterable[str],
+) -> dict[str, dict[str, str | None]]:
+    """Return versions for exactly this page, in the same read snapshot as its quotations."""
+    if not enabled:
+        return {}
+    versions: dict[str, str | None] = dict.fromkeys(recording_ids)
+    if versions:
+        placeholders = ",".join("?" for _ in versions)
+        rows = conn.execute(
+            f"SELECT recording_id, version_id FROM transcript_feed_source_versions "
+            f"WHERE recording_id IN ({placeholders})", tuple(versions),
+        )
+        versions.update((row["recording_id"], row["version_id"]) for row in rows)
+    return {"source_versions": versions}
 
 
 def _recall_excerpt(
@@ -171,6 +190,7 @@ def search(
         default=False,
         description="Add confirmed_person ({person_id, display_name} or null) to each result. Off by default.",
     ),
+    include_source_versions: bool = False,
     conn: sqlite3.Connection = Depends(get_connection),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
@@ -193,7 +213,9 @@ def search(
         text_source=text_source,
         order=order,
     )
-    rows, next_offset = _page(queries.search_segments(conn, filters), limit, offset)
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        rows, next_offset = _page(queries.search_segments(conn, filters), limit, offset)
+        versions = _source_versions(conn, include_source_versions, (r["recording_id"] for r in rows))
     original = text_source == queries.TEXT_SOURCE_ORIGINAL
     results = [segment_view(row, terms, original=original) for row in rows]
     body: dict[str, Any] = {"content_notice": UNTRUSTED_CONTENT_NOTICE, "terms": terms, "text_source": text_source}
@@ -213,6 +235,7 @@ def search(
             result["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
     body["results"] = results
     body["next_offset"] = next_offset
+    body.update(versions)
     return body
 
 
@@ -293,14 +316,18 @@ def get_recording(
 @router.get("/v1/recordings/{recording_id}/segments")
 def list_segments(
     recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    include_source_versions: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
-    if queries.get_recording(conn, recording_id) is None:
-        raise api_error(404, "recording_not_found", "No recording with this id.")
-    rows, next_offset = _page(queries.list_segments(conn, recording_id, limit=limit + 1, offset=offset), limit, offset)
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        if queries.get_recording(conn, recording_id) is None:
+            raise api_error(404, "recording_not_found", "No recording with this id.")
+        rows, next_offset = _page(queries.list_segments(conn, recording_id, limit=limit + 1, offset=offset), limit, offset)
+        versions = _source_versions(conn, include_source_versions, [recording_id])
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "recording_id": recording_id,
         "segments": [segment_view(row) for row in rows],
@@ -314,6 +341,7 @@ MAX_CONTEXT_SEGMENTS = 3
 @router.get("/v1/recordings/{recording_id}/segments/{segment_id}")
 def get_segment_context(
     recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    include_source_versions: bool = False,
     segment_id: int = Path(ge=1),
     before: int = Query(default=1, ge=0, le=MAX_CONTEXT_SEGMENTS),
     after: int = Query(default=1, ge=0, le=MAX_CONTEXT_SEGMENTS),
@@ -323,11 +351,14 @@ def get_segment_context(
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
     """One cited segment's text with a small, capped window of neighbouring segments. Text only."""
-    row = queries.get_segment(conn, recording_id, segment_id)
-    if row is None:
-        raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
-    earlier, more_before, later, more_after = queries.segment_neighbors(conn, row, before=before, after=after)
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        row = queries.get_segment(conn, recording_id, segment_id)
+        if row is None:
+            raise api_error(404, "segment_not_found", "This recording has no segment with that id.")
+        earlier, more_before, later, more_after = queries.segment_neighbors(conn, row, before=before, after=after)
+        versions = _source_versions(conn, include_source_versions, [recording_id])
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "recording_id": recording_id,
         "segment": segment_view(row, include_original=include_original),
@@ -344,6 +375,7 @@ def get_segment_context(
 @router.get("/v1/recordings/{recording_id}/segments/{segment_id}/revisions/{version}")
 def get_segment_revision(
     recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
+    include_source_versions: bool = False,
     segment_id: int = Path(ge=1),
     version: int = Path(ge=1),
     conn: sqlite3.Connection = Depends(get_connection),
@@ -353,10 +385,13 @@ def get_segment_revision(
     The text is an untrusted human-entered quotation. A 'correction_cleared' event has no text.
     The admin note and the recording token are never returned.
     """
-    row = queries.get_segment_revision(conn, recording_id, segment_id, version)
-    if row is None:
-        raise api_error(404, "revision_not_found", "This segment of this recording has no revision with that version.")
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        row = queries.get_segment_revision(conn, recording_id, segment_id, version)
+        if row is None:
+            raise api_error(404, "revision_not_found", "This segment of this recording has no revision with that version.")
+        versions = _source_versions(conn, include_source_versions, [recording_id])
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "recording_id": recording_id,
         "citation": citation_view(recording_id, segment_id, row["start_ms"], row["end_ms"]),
@@ -396,6 +431,7 @@ def _parse_follow_up_cursor(cursor: str | None, actual_today: date) -> _FollowUp
 
 @router.get("/v1/follow-ups")
 def list_follow_ups(
+    include_source_versions: bool = False,
     due_within_days: int = Query(default=7, ge=0, le=30, description="Include tasks due today .. today+N."),
     overdue_days: int = Query(default=7, ge=0, le=30, description="Include overdue tasks at most N days late."),
     cursor: str | None = Query(default=None, max_length=40),
@@ -414,14 +450,17 @@ def list_follow_ups(
     today = parsed.today if parsed is not None else actual_today
     earliest = today - timedelta(days=overdue_days)
     latest = today + timedelta(days=due_within_days)
-    rows = queries.list_follow_ups(
-        conn, earliest_due=earliest.isoformat(), latest_due=latest.isoformat(),
-        after=parsed.after if parsed is not None else None, limit=limit + 1,
-    )
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        rows = queries.list_follow_ups(
+            conn, earliest_due=earliest.isoformat(), latest_due=latest.isoformat(),
+            after=parsed.after if parsed is not None else None, limit=limit + 1,
+        )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        versions = _source_versions(conn, include_source_versions, (r["recording_id"] for r in rows))
     next_cursor = f"{today.isoformat()}~{rows[-1]['due_date']}~{rows[-1]['id']}" if has_more else None
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "today": today.isoformat(),
         "timezone": settings.timezone,
@@ -433,6 +472,7 @@ def list_follow_ups(
 
 @router.get("/v1/tasks")
 def list_tasks(
+    include_source_versions: bool = False,
     review_state: Literal["pending", "accepted", "dismissed"] | None = None,
     commitment: Literal["explicit", "uncertain"] | None = None,
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
@@ -448,12 +488,15 @@ def list_tasks(
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
-    rows = queries.list_tasks(
-        conn, review_state=review_state, commitment=commitment, recording_id=recording_id,
-        completion=completion, limit=limit + 1, offset=offset, cancellation=cancellation,
-    )
-    rows, next_offset = _page(rows, limit, offset)
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        rows = queries.list_tasks(
+            conn, review_state=review_state, commitment=commitment, recording_id=recording_id,
+            completion=completion, limit=limit + 1, offset=offset, cancellation=cancellation,
+        )
+        rows, next_offset = _page(rows, limit, offset)
+        versions = _source_versions(conn, include_source_versions, (r["recording_id"] for r in rows))
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "tasks": [task_view(row) for row in rows],
         "next_offset": next_offset,
@@ -463,6 +506,7 @@ def list_tasks(
 @router.get("/v1/tasks/mine")
 def list_my_tasks(
     response: Response,
+    include_source_versions: bool = False,
     limit: int = Query(default=50, ge=1, le=100),
     after_id: int = Query(default=0, ge=0, le=2**63 - 1),
     task_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
@@ -491,10 +535,14 @@ def list_my_tasks(
             confirmed.append(item)
         else:
             needs_review.append(item)
-    return {
+    body = {
         "content_notice": UNTRUSTED_CONTENT_NOTICE, "confirmed": confirmed, "needs_review": needs_review,
         "next_after_id": rows[limit - 1]["id"] if len(rows) > limit else None,
     }
+    if include_source_versions:
+        # This query already selects each version in the statement that reads the evidence.
+        body["source_versions"] = {row["recording_id"]: row["source_version"] for row in rows[:limit]}
+    return body
 
 
 # Cap the number of rows a client can ask to skip. This is not a database scan bound.
@@ -503,6 +551,7 @@ CONFIRMED_OPEN_MAX_OFFSET = 10_000
 
 @router.get("/v1/tasks/confirmed-open")
 def list_confirmed_open_tasks(
+    include_source_versions: bool = False,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=CONFIRMED_OPEN_MAX_OFFSET),
     conn: sqlite3.Connection = Depends(get_connection),
@@ -513,10 +562,13 @@ def list_confirmed_open_tasks(
     trusted due date are included; their computed date is withheld (see open_task_view).
     owner_relation 'unknown' tasks are included and must not be treated as the user's.
     """
-    rows = queries.list_confirmed_open_tasks(conn, limit=limit + 1, offset=offset)
-    rows, next_offset = _page(rows, limit, offset)
+    with read_snapshot(conn) if include_source_versions else nullcontext():
+        rows = queries.list_confirmed_open_tasks(conn, limit=limit + 1, offset=offset)
+        rows, next_offset = _page(rows, limit, offset)
+        versions = _source_versions(conn, include_source_versions, (r["recording_id"] for r in rows))
     capped = next_offset is not None and next_offset > CONFIRMED_OPEN_MAX_OFFSET
     return {
+        **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "tasks": [open_task_view(row) for row in rows],
         "next_offset": None if capped else next_offset,

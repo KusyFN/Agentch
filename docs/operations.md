@@ -151,16 +151,22 @@ Keep both private client stores separate from server backups. Refresh from the
 reader again if either step fails or the process stops between commits.
 
 With `--summary-dir`, `recall_day` checks all returned quotes against this index
-after server validation, including targeted searches and cached results. On a
-match it withholds the entire answer. A refresh also rejects such a pair. Stop
+after server validation, including targeted searches and cached results.
+Transcript and person searches, segment lists, context, numbered revisions,
+task lists and follow-ups check the same index via the optional
+[source versions](api.md#optional-source-versions-for-quotation-readers) field.
+An older API that lacks this field cannot serve those tools in this mode.
+On a match the client withholds the entire answer. A refresh also rejects such a pair. Stop
 using a restored archive until you reconcile the affected revisions and repeat
 the poll. Do not clear the reader to force acceptance.
 
 This guard only covers changes the reader learned and copied. It cannot detect
 edits lost before a poll, pre-feed recordings, loss of both client stores or
-rollback of the reader itself. Other tools, raw API calls and RAM-only clients
-do not consult this local index. Check the operator correction and deletion
-records independently before serving any restored archive or rolling back the client.
+rollback of the reader itself. A task-only change such as cancellation does
+not change the transcript version. Metadata tools, raw API calls and RAM-only
+clients do not consult this local index. Check task status and operator correction
+and deletion records independently before serving any restored archive or rolling
+back the client.
 
 ## One-shot sync check
 

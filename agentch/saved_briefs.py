@@ -6,6 +6,7 @@ Neither the API archive nor the incremental feed contains this client cache.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import date, timedelta
 import hmac
@@ -63,10 +64,13 @@ def _check_page(page: Page) -> date:
 
 def _check_retirements(conn: sqlite3.Connection, page: Page) -> None:
     """A restored server can attest to an old version. Never quote a known withdrawn source."""
+    _check_versions(conn, (item["source_version"] for item in page["results"]), allow_unversioned=page["version"] is None)
+
+
+def _check_versions(conn: sqlite3.Connection, values: Iterable[str | None], *, allow_unversioned: bool) -> None:
     versions = set()
-    for item in page["results"]:
-        version = item["source_version"]
-        if version is None and page["version"] is None:
+    for version in values:
+        if version is None and allow_unversioned:
             # A recording completed before feed support has no comparable version. Never cache it.
             continue
         if not isinstance(version, str) or not re.fullmatch(r"tfv_[0-9a-f]{32}", version):
@@ -153,6 +157,15 @@ class SavedBriefs:
                         "validated": sum(page["retrieval"] == "saved" for page in pair)}
         except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, OverflowError, SyncError):
             raise SyncError("daily summaries unavailable") from None
+
+    def check_sources(self, sources: dict[str, str | None]) -> None:
+        """Apply the same local withdrawals to a live response from another quotation tool."""
+        try:
+            with _open(self._directory, read_only=True) as conn:
+                self._load(conn)
+                _check_versions(conn, sources.values(), allow_unversioned=True)
+        except SyncError:
+            raise InvalidOverview from None
 
     def recall(self, fetch: Fetch, params: Page) -> Page:
         """Reload a committed pair on change. Validation failures cannot fall back to cached text."""

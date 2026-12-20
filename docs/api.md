@@ -5,7 +5,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`. E
 | Scope | Allowed |
 | --- | --- |
 | `ingest` | `POST /v1/audio/transcriptions` only. It cannot read anything back. |
-| `read` | `GET /v1/search`, `/v1/recordings…`, `/v1/tasks`, `/v1/tasks/confirmed-open` and `/v1/follow-ups`. It cannot write. |
+| `read` | `GET /v1/recall`, `/v1/search`, `/v1/recordings…`, `/v1/people…`, `/v1/intake/status`, `/v1/tasks`, `/v1/tasks/mine`, `/v1/tasks/confirmed-open` and `/v1/follow-ups`. It cannot write. |
 | `admin` | `/v1/admin/*`. It cannot read transcripts through the agent endpoints. |
 
 Errors use `{"detail": {"code": "...", "message": "..."}}`. 401 Unauthorized means the token is missing, unknown or revoked. 403 Forbidden (`insufficient_scope`) means the token is valid but has the wrong scope. 422 Unprocessable Entity means the input is invalid.
@@ -129,6 +129,25 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   A changed source, newly completed recording, erasure or clock move invalidates the version.
   Days with unversioned pre-feed sources always require a fresh read. Never use cached answers
   on validation failure. No transcript content goes into the version.
+
+### Optional source versions for quotation readers
+
+Pass `include_source_versions=true` on search, transcript segment lists, segment context,
+numbered revisions, tasks (including mine and confirmed-open) and follow-ups. These read
+endpoints add one top-level `source_versions` object. The default shapes are unchanged.
+Daily recall already includes the version on each quotation.
+
+Each key is a recording id from the returned page, or the one recording requested for a
+transcript, context or revision. The value is the opaque feed version from the **same
+snapshot** as the text, or null for a pre-feed recording. A multi-recording page with no
+results has an empty object. The version covers the recording as a whole. It does not
+identify a particular edit or prove that a task is still open.
+
+Clients using a [surviving reader](operations.md#restoring-a-server-with-a-surviving-reader)
+must check every cited recording before quoting any part of the response. Withhold the
+page on a known withdrawal, invalid version or missing coverage, including when an old
+server ignores the query parameter. An explicitly requested historical revision still
+represents history, even when its containing recording has the latest version.
 
 ### `GET /v1/search`
 
