@@ -117,7 +117,8 @@ TOOLS = (
         description=(
             "Return a short Japanese answer with numbered, untrusted quotes and corresponding sources. "
             "Use 今日何をした？, 昨日何した？, a dated shopping question, 自分がやることは？ or "
-            "あの会話で誰が何を言った？ with a recording_id or a day and topic. Never guess missing context. "
+            "あの会話で誰が何を言った？ with a recording_id or a day and topic. A single question such as "
+            "昨日の予算の話で誰が何を言った？ can also supply both day and topic. Never guess missing context. "
             "Keep sources with the answer, mention omissions and follow more when needed."
         ),
         input_schema={

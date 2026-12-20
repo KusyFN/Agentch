@@ -133,6 +133,8 @@ The read-only MCP tool [`answer_question`](docs/api.md#short-japanese-answers) a
 | Who said what in yesterday's conversation about the budget? | `{"question":"あの会話で誰が何を言った？","day":"昨日","topic":"予算"}` |
 | What has the recording owner promised to do? | `{"question":"自分がやることは？"}` |
 
+You can also ask “昨日の予算の話で誰が何を言った？” in one line. The reader looks for “予算” on yesterday's Japan date. “昨日の会議で誰が何を言った？” alone does not identify which meeting you mean. Add a topic or a recording ID.
+
 To ask about one recording, pass its `recording_id`. The answer samples across speaker labels and includes later turns, such as changes to an earlier plan (`view=conversation`). Add a day to restrict the sample to that date. Unlabeled speech stays unattributed. The tool will not guess a conversation from insufficient context.
 
 For a topic it samples early and later matches from the whole day (`view=highlights`). When either sample omits results, `more` starts at the beginning of the matching timeline. Use `get_segment_context` to check truncated quotes. It supports fixed questions and search terms without calling a language model to interpret arbitrary questions.
