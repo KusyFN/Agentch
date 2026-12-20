@@ -12,6 +12,7 @@ reference steps by hand. It connects the existing library gates. It does not add
 | `enroll` | [`enroll_reference`](voice-reference-enrollment.md) with the bounded local extractor |
 | `candidate` | [`propose_speaker_candidate`](voice-speaker-candidate.md) with the [archive-checked store source](voice-reference-snapshot.md) |
 | `chunk-hint-candidate` | `agentch.voice_chunk_hint_span`, then `propose_chunk_hint_candidate` with the same source (see 6b) |
+| `review-recording` | Verify and screen short windows of a later recording using local models, then check their candidates together (see 6c). |
 | `revoke-consent` | `RevocationWitness.publish_consent_revocation`, then `replay_stops` |
 | `replay` | `replay_stops` |
 
@@ -165,6 +166,49 @@ A successful answer looks like
 one segment with the existing `PUT /v1/admin/recordings/{id}/segments/{segment_id}/speaker`; the proposal is never
 copied to other segments with the same hint key.
 
+## 6c. Review a later recording without choosing a speaker or time range
+
+Keep the pilot isolated and use generated fixtures only. With the same synthetic
+person explicitly linked and enrolled in two other recordings, try:
+
+```sh
+export AGENTCH_DIARIZER=sherpa-onnx
+export AGENTCH_DIARIZER_SEGMENTATION_MODEL=/absolute/path/to/segmentation.onnx
+export AGENTCH_DIARIZER_EMBEDDING_MODEL=/absolute/path/to/embedding.onnx
+agentch voice-reference-pilot review-recording --config pilot.json --recording-id rec_... --limit 8
+```
+
+Set these variables only for the operator process. The embedding file must match
+the pilot config and fingerprint. The local diarizer must allow at least 15 s.
+Transcription and the worker's 300 s diarization cap are unchanged. The streaming
+worker must have captured block commitments when writing the chunks. There is
+no read from the original upload, provider call or retroactive attestation.
+
+The archive opens read-only. Each segment, even without a label, is divided into
+windows of at most 15 s. The offsets `start_ms` (inclusive) and `end_ms` (exclusive)
+are relative to the original recording. Cite the returned recording ID, segment ID,
+recording start (null if unknown) and this exact interval. Never extend a result
+to a surrounding conversation. A human assignment (`manual`) takes precedence.
+Only a provisional `candidate` includes a person ID. Short, weak, overlapping,
+noisy or ambiguous speech can be `unknown`. See [the synthetic evaluation](speaker-screen.md)
+for the high miss rate. No link, new reference, owner flag or notification is created.
+
+Request 1–32 windows per page. Repeat with `--cursor` set to `next_cursor` until
+it is null. On `stale_cursor` or `authorization_changed`, discard provisional results
+and start again. Do not save or reuse old candidates. A page is a point-in-time
+review, not a grant for a later action. On `references_unavailable`, check the
+current archive intents, consent and restore state before retrying. After a
+restore, replay published stops. An expired recording cannot be compared.
+
+For an isolated replay, use the setup in [speaker-screen.md](speaker-screen.md),
+install the `dev` and `voice-references` extras, then run
+`AGENTCH_EVAL_SPEAKER_CLI=1 python -m pytest -q tests/test_voice_review_models.py`.
+The real models process a selected synthetic phrase with fake transcription
+and fixture labels. The test checks the suggestion and its disappearance
+after revocation. This is a functional check, not an accuracy estimate.
+To roll back, stop running the command, unset its three model variables and
+follow step 7 for any test references you retained.
+
 ## 7. Revoke and replay
 
 ```sh
@@ -200,10 +244,10 @@ Each step prints one JSON object with ids and fixed codes only, never a key, vec
   is refused until `replay` succeeds.
 - Revoking an intent is not yet routed to the witness. The store keeps the reference until its consent is revoked;
   the archive gate only blocks candidates in the meantime.
-- The query span is assumed to be single-speaker and clean once the transcript shows no overlapping segment. No
-  noise or speaker-count detector exists.
+- The original `candidate` and `chunk-hint-candidate` commands rely on the operator to choose
+  clean, single-speaker spans. Only `review-recording` checks the signal and local turns.
 - For `chunk-hint-candidate`, the span is chosen by the provider's unverified grouping and time stamps. A provider
   error inside one segment (two voices under one ordinal, or a turn placed too late) is not detected. One query
   covers one span of one segment; there is no aggregation over several segments or chunks.
-- No real model, real recording or long-running deployment was exercised. The tests use a stand-in embedding
-  backend, synthetic tones and isolated SQLite files.
+- Real conversations and long-running deployments remain untested. Regular tests use stand-ins,
+  synthetic tones and isolated SQLite files. Step 6c includes an opt-in real-model check.

@@ -258,8 +258,8 @@ def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
         help="default-off local operator pilot for consented voice references (needs the voice-references extra)",
         description=(
             "Local, operator-run steps for retained voice references (Issue #66): init, authorize-retention, enroll, "
-            "candidate, chunk-hint-candidate, revoke-consent, replay. Every step except new-id needs --config, a "
-            "pilot config JSON owned by you. init, authorize-retention, enroll, candidate and chunk-hint-candidate "
+            "candidate, chunk-hint-candidate, review-recording, revoke-consent, replay. Every step except new-id "
+            "needs --config, a pilot config JSON owned by you. init, authorize-retention, enroll and all candidate commands "
             "also need \"enabled\": true in that config and "
             "AGENTCH_VOICE_REFERENCE_INTENTS_ENABLED=1. revoke-consent and replay are never blocked by those "
             "switches. The key is read only from the config's key_file and is never printed. Nothing here links, "
@@ -326,6 +326,15 @@ def _add_voice_reference_pilot(commands: argparse._SubParsersAction) -> None:
     hint_candidate.add_argument("--end-cs", type=int, required=True, help="span end, centiseconds (3-15 s after start)")
     hint_candidate.set_defaults(handler=_voice_pilot, pilot_action="chunk-hint-candidate")
 
+    review = actions.add_parser(
+        "review-recording", parents=[with_config],
+        help="review one page of local 3–15 s comparisons without assigning or enrolling speakers",
+    )
+    review.add_argument("--recording-id", required=True)
+    review.add_argument("--limit", type=int, default=8, help="maximum windows, 1–32 (default 8)")
+    review.add_argument("--cursor", help="next_cursor of the same recording at the same source version")
+    review.set_defaults(handler=_voice_pilot, pilot_action="review-recording")
+
     revoke = actions.add_parser("revoke-consent", parents=[with_config],
                                 help="publish a consent stop to the witness and apply it to the store")
     revoke.add_argument("--consent-id", required=True)
@@ -379,6 +388,9 @@ def _voice_pilot(args: argparse.Namespace) -> int:
         elif action == "candidate":
             query = QuerySpan(args.recording_id, args.label, args.start_cs, args.end_cs)
             result = pilot.candidate(config, settings, deps, query=query)
+        elif action == "review-recording":
+            result = pilot.review_recording(config, settings, deps, recording_id=args.recording_id,
+                                            limit=args.limit, cursor=args.cursor)
         elif action == "chunk-hint-candidate":
             hint_query = ChunkHintSpan(args.recording_id, args.chunk_index, args.ordinal, args.start_cs, args.end_cs)
             result = pilot.chunk_hint_candidate(config, settings, deps, query=hint_query)
