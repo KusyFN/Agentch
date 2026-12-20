@@ -123,6 +123,8 @@ This starts a stdio MCP server with read-only tools for search, recording and tr
 
 For a quick answer to “What happened today?”, call `recall_day` with `{"day":"今日","view":"brief"}`. The result draws quotes from across the day and includes a count of omitted segments (`omitted_segments`). If any are missing, leave out `view` and search for the topic or read the full timeline. A speaker's statement alone does not establish who took the action.
 
+For a question such as `ソラマートで牛乳買った？`, the search can also surface later remarks that omit the shop. A later quote naming milk (`later_item`) is stronger evidence than “I bought it” without an item (`later_unspecified`). Check both the speaker and the full quote. Neither establishes where someone shopped.
+
 Use the read-only MCP tool `recall_day` or [`GET /v1/recall`](docs/api.md#daily-recall). Set `day` to `今日`, `昨日` or a date such as `2026-12-01` in Japan time. For a particular conversation, pass its `recording_id`. Add `q` to find a topic. Similar kana spellings, related purchase expressions and neighboring quotes are leads. Check who spoke and distinguish a plan from a purchase or a failed attempt. Cite the recording start, speech window, segment reference and any correction reference. A segment crossing midnight has no definite day. Receipt time never supplies a missing recording time.
 
 The MCP server keeps up to seven overview pages in memory and validates the saved `version` before reuse. If the evidence is insufficient, it searches the current text. Use `get_segment_context` for omitted details.

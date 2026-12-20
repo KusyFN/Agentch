@@ -250,6 +250,24 @@ def overlapping_segments(conn: sqlite3.Connection, recording_id: str, start_ms: 
     )
 
 
+def possible_shopping_plans(
+    conn: sqlite3.Connection, recording_id: str, start_ms: int, end_ms: int,
+) -> sqlite3.Cursor:
+    """Read only current purchase mentions wholly inside the day, before any outcome is selected."""
+    return conn.execute(
+        f"""SELECT CASE WHEN rv.action = 'correct' THEN rv.text ELSE s.text END AS text,
+                   {EFFECTIVE_START_SQL} + c.end_ms AS window_end
+            FROM segments AS s
+            JOIN recordings AS r ON r.id = s.recording_id
+            JOIN chunks AS c ON c.id = s.chunk_id AND c.recording_id = s.recording_id
+            {_LATEST_REVISION_JOIN}
+            WHERE s.recording_id = ? AND {EFFECTIVE_TRUSTED_SQL} = 1
+              AND {EFFECTIVE_START_SQL} + c.start_ms >= ? AND {EFFECTIVE_START_SQL} + c.end_ms <= ?
+              AND (instr(({CURRENT_TEXT_NORM}), '買') OR instr(({CURRENT_TEXT_NORM}), '購入'))""",
+        (recording_id, start_ms, end_ms),
+    )
+
+
 def selected_segments(conn: sqlite3.Connection, segment_ids: list[int]) -> dict[int, sqlite3.Row]:
     """Reload a bounded set of excerpt ids from the same snapshot used for selection."""
     if not segment_ids:

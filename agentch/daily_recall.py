@@ -12,15 +12,39 @@ from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 from agentch import queries
-from agentch.textutil import normalize_for_search, snippet_at
+from agentch.task_extraction import has_playback_cue
+from agentch.textutil import distinct_terms, normalize_for_search, snippet_at
+from agentch.timeutil import iso_from_ms
 
 JST = ZoneInfo("Asia/Tokyo")
 MAX_GAP_MS = 5 * 60 * 1000
 _KANA = str.maketrans({n: n + 96 for n in range(ord("ぁ"), ord("ゖ") + 1)})
-_PURCHASE = re.compile(
-    r"買(?:いに行[くき]|う|った|いました|ってきた|って来た|い物|わなかった|えなかった|いません|わない)"
-    r"|購入(?:した|しました|する|できなかった|しなかった)?"
+_PLAN = r"(?:買(?:いに[行い](?:く|きます|った|きました)|う|います|ってくる)|購入(?:する|します))"
+_OUTCOME = (
+    r"(?:買(?:った|いました|って[き来](?:た|ました)|ってい?ない|わなかった|えなかった|[いえ]ませんでした)"
+    r"|購入(?:した|しました|できなかった|しなかった|できませんでした))"
 )
+_PURCHASE = re.compile(rf"{_PLAN}|{_OUTCOME}|買(?:い物|いません|わない)|購入")
+_ITEM = r"(?P<item>[一-龯々ァ-ヶーa-z0-9]{1,24})"
+_PLAN_ITEM = re.compile(rf"{_ITEM}[をもは]{_PLAN}(?:予定(?:です)?|つもり(?:です)?)?[よねぞ]?$")
+_ADVERB = r"(?:(?:さっき|もう|無事に?|結局|売り切れで|やっと|先ほど)[、 ]?){0,2}"
+_ITEM_REPORT = re.compile(rf"{_ITEM}[をもはが]{_ADVERB}{_OUTCOME}(?:んだ|んです)?[よね]?$")
+_BARE_REPORT = re.compile(rf"{_ADVERB}{_OUTCOME}(?:んだ|んです)?[よね]?[。!！]?$")
+_QUESTION = re.compile(
+    rf"(?:(?P<shop>[一-龯々ァ-ヶーa-z0-9]{{2,24}})[でへに])?{_ITEM}[をは]?(?P<action>{_OUTCOME}|{_PLAN})\?"
+)
+_BREAKS = re.compile(r"[。!\n]|(?<=\?)")
+_QUOTED = re.compile(r'[「」『』“”"]')
+
+
+def recall_terms(query: str) -> list[str]:
+    """Split only an explicit Japanese shopping question. Leave literal search and quoted phrases alone."""
+    terms = distinct_terms(query)
+    if len(terms) == 1 and not terms[0].startswith(("今日", "昨日")):
+        question = _QUESTION.fullmatch(terms[0])
+        if question:
+            return list(dict.fromkeys(word for word in question.groups() if word))
+    return terms
 
 
 def related_snippet(text: str, shown: str) -> str | None:
@@ -84,6 +108,45 @@ class Match:
 class Matcher:
     def __init__(self, terms: list[str]) -> None:
         self.terms = [(term, _kana_variant(term)) for term in terms]
+        self.track_plans = bool(terms) and not all(_PURCHASE.fullmatch(t) for t in terms) and any(
+            variant or _PURCHASE.fullmatch(term) or term.endswith("店") for term, variant in self.terms
+        )
+        self._plan_ends: dict[str, str] = {}
+        self._first_end: str | None = None
+
+    def note_plans(self, text: str, window_end: str) -> None:
+        """Index only matching plans by item. Times are canonical UTC strings from the read projection."""
+        if not self.track_plans or ("買" not in text and "購入" not in text):
+            return
+        if has_playback_cue(text) or _QUOTED.search(text):
+            return
+        for clause in _BREAKS.split(normalize_for_search(text)):
+            plan = _PLAN_ITEM.search(clause.strip())
+            if plan and self.match(clause):
+                item = plan["item"]
+                self._plan_ends[item] = min(self._plan_ends.get(item, window_end), window_end)
+                self._first_end = min(self._first_end or window_end, window_end)
+
+    def later_report(self, row: sqlite3.Row | dict[str, Any]) -> Match | None:
+        """A later quote is a lead only. Never transfer the plan's speaker, shop or item to it."""
+        text = row["text"]
+        if not self._first_end or ("買" not in text and "購入" not in text):
+            return None
+        if has_playback_cue(text) or _QUOTED.search(text):
+            return None
+        start = (row["item"]["spoken_within"]["start"] if isinstance(row, dict)
+                 else iso_from_ms(row["occurred_at_ms"] + row["chunk_start_ms"]))
+        if not start or start < self._first_end:
+            return None
+        norm = normalize_for_search(text).strip()
+        for clause in _BREAKS.split(norm):
+            if action := _ITEM_REPORT.search(clause.strip()):
+                end = self._plan_ends.get(action["item"])
+                if end and start >= end:
+                    return Match("later_item", action.group())
+        if _BARE_REPORT.fullmatch(norm):
+            return Match("later_unspecified", norm)
+        return None
 
     def match(self, text: str) -> Match | None:
         if not self.terms:
@@ -119,9 +182,10 @@ def with_context(rows: Iterable[_Row], matcher: Matcher) -> Iterator[tuple[_Row,
         close = previous is not None and row["start_ms"] - previous["end_ms"] <= MAX_GAP_MS
         if hit and close and previous is not None and not emitted:
             yield previous, Match("context")
-        emitted = bool(hit or (previous_hit and close))
-        if emitted:
-            yield row, hit or Match("context")
+        selected = hit or (Match("context") if previous_hit and close else matcher.later_report(row))
+        emitted = selected is not None
+        if selected:
+            yield row, selected
         previous, previous_hit = row, hit is not None
 
 
@@ -143,6 +207,13 @@ class DayScan:
         self, conn: sqlite3.Connection, sources: list[sqlite3.Row], terms: list[str],
     ) -> Iterator[tuple[sqlite3.Row, Match]]:
         matcher = Matcher(terms)
+        if matcher.track_plans:
+            # Recordings can overlap. A later result may appear first in recording order.
+            for source in sources:
+                for row in queries.possible_shopping_plans(conn, source["id"], self.start_ms, self.end_ms):
+                    end = iso_from_ms(row["window_end"])
+                    if end is not None:
+                        matcher.note_plans(row["text"], end)
         for source in sources:
             rows = queries.overlapping_segments(conn, source["id"], self.start_ms, self.end_ms)
             yield from with_context(self._within_day(rows), matcher)

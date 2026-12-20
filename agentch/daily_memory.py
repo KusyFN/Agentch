@@ -7,8 +7,8 @@ from collections.abc import Callable, MutableMapping
 from itertools import groupby
 from typing import Any
 
-from agentch.daily_recall import Matcher, with_context
-from agentch.textutil import MAX_SEARCH_TERMS, distinct_terms
+from agentch.daily_recall import Matcher, recall_terms, with_context
+from agentch.textutil import MAX_SEARCH_TERMS
 
 Page = dict[str, Any]
 Fetch = Callable[[dict[str, Any]], Page]
@@ -35,7 +35,7 @@ def _cited(hit: Page) -> bool:
 
 def _topic(saved: Page, q: str) -> Page | None:
     """Only a complete set of unabridged quotes can stand in for a new topic search."""
-    terms = distinct_terms(q)
+    terms = recall_terms(q)
     if not (1 <= len(q) <= 200 and 1 <= len(terms) <= MAX_SEARCH_TERMS):
         return None
     if saved["next_offset"] is not None or saved.get("omitted_segments", 0):
@@ -51,6 +51,9 @@ def _topic(saved: Page, q: str) -> Page | None:
         ))
     matches = []
     matcher = Matcher(terms)
+    if matcher.track_plans:
+        for hit in hits:
+            matcher.note_plans(hit["snippet"], hit["spoken_within"]["end"])
     for _, group in groupby(hits, key=lambda h: h["citation"]["recording_id"]):
         rows = ({"text": hit["snippet"], "item": hit, **hit["citation"]} for hit in group)
         for row, match in with_context(rows, matcher):
