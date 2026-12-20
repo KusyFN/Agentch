@@ -64,7 +64,7 @@ $DC up -d --build
 | No provider key anywhere | `$DC exec worker sh -c 'test -z "$OPENAI_API_KEY" && test -z "$OPENAI_API_KEY_FILE"'` |
 | Contract | Steps 2–7 of [offline staging acceptance](auday-async.md#offline-staging-acceptance) against `http://127.0.0.1:PORT`, with tokens from `$DC exec -T api agentch token create --scope … --name …` captured into shell variables |
 | Restart | `$DC restart api worker`; the same result token returns a byte-identical body (compare hashes, not text) |
-| Logs | `$DC logs api` shows `/jobs/<redacted>/…` paths only and no bodies |
+| Logs | Use a synthetic request to [check the application and proxy logs](operations.md#request-logs) for leaks. Expect no request targets, tokens, headers or bodies. The CLI disables Uvicorn access logs. |
 
 ### 1.4 Rollback and no-impact proof
 
@@ -160,14 +160,14 @@ task ids, result tokens, bearer values or device identifiers.
 
 | Stage of delivery | Source |
 | --- | --- |
-| **Received** | Count POST 202 responses separately from new recording/job counts (duplicates also return 202); `GET /v1/admin/jobs` lists at most 200 recent jobs per response |
+| **Received** | Use [`GET /v1/intake/status`](api.md#intake-status) with the intended lookback window. Keep its receipt bounds. It counts each recording once. If the test client exposes POST 202 counts, record them separately because retries can also return 202. |
 | **Completed / failed** | Compare job status per window; use `GET /v1/admin/usage/report` for provider duration and calls, not invoices |
-| **Successful result reads (not distinct jobs)** | Count of `GET …/jobs/<redacted>/result 200` lines in `$DC logs api` |
+| **Successful result reads (not distinct jobs)** | Use the test client's count of HTTP 200 responses from the result endpoint if available. Otherwise mark this measure **unmeasured**. Missing access logs do not mean zero reads. |
 | **Displayed** | operator count of transcripts visible in the app |
 
-Report counts and total audio duration. Log-based reads include repeated GETs: two successful
-reads for two jobs can be the same job fetched twice. Do not use the read count as a percentage of
-jobs fetched, as proof of delivery, or to match a particular result. Keep capability redaction intact.
+Report counts and total audio duration. Two successful reads can be the same job fetched twice.
+Do not use the read count as a percentage of jobs fetched, as proof of delivery, or to match a
+particular result. Keep request logging off. Never save the result URL to count reads.
 If the initial test window has exactly one eligible result and no unfinished earlier jobs, reconcile
 it with the one transcript in the app. If several recordings are queued together, the run can still
 show the upload behavior, but do not claim complete end-to-end delivery unless the operator can
@@ -179,7 +179,7 @@ Server completion is not the same event as app display.
 Use the locked-device scenario in [auday-validation.md](auday-validation.md#case-b--iphone-locked-watch-still-recording)
 as a starting point, using the native async stack in this guide rather than that document’s generic
 202 stack. Add an iPhone-only network interruption and reconnect; do not interrupt the server or
-other devices for this check. Record, per window, receipts / result reads / displayed counts
-before and after unlock and after reconnect. One device and one app version prove only that
+other devices for this check. Record receipts, available read counts and displayed counts per
+window before and after unlock and after reconnect. One device and one app version prove only that
 combination: report "observed on one device", never general device coverage. The pending items in
 [auday-async.md](auday-async.md#idempotency-and-interrupted-receipts) stay pending unless observed.
