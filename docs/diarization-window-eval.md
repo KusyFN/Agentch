@@ -46,6 +46,44 @@ Turn times are converted from the engine's window-relative seconds directly to s
 (`round(s * 16000)`) after the short adapter’s conservative millisecond-based validation;
 only the final offset conversion is sample-based.
 
+## Recording-local anonymous speaker timeline preview
+
+`agentch/diarization_recording_timeline.py` gets each window's links from the unchanged
+`link_adjacent_windows` once and builds a preview timeline for the run. The report adds one
+`speaker_preview` object containing counters only: `covered_samples`, `segment_count`,
+`candidate_count`, `linked_nodes`, `unlinked_nodes`, and sample counts for silence,
+candidates and three kinds of unknown audio (`unlinked`, `overlap`, `disagreement`). Every
+existing field stays as it was. Candidate IDs, cluster numbers and segments are never printed.
+
+How it works:
+
+* Windows must come from one scope and be consecutive. The first window must start at
+  sample 0. Windows must be contiguous (no gap) and no sample can fall in three windows.
+  The preview fails closed with no report on malformed geometry, mixed scopes, skipped
+  windows, links to clusters that are not active, or a cluster that is linked twice.
+* A chain is a run of confirmed links between directly adjacent windows. Each chain with
+  two or more nodes is one anonymous candidate. A cluster with no confirmed link is
+  `unknown`, even within its own window. Silence, ambiguous overlaps and missed links break
+  a chain. Chains are never joined across those breaks or across recordings.
+* Each sample is labelled exactly once. Window *i* covers `[first_new_i, end_i)` and
+  therefore includes its overlap with the next window. If two or more clusters are active at
+  once, the sample is unknown. In the overlap, both windows must agree: both silent, or one
+  linked cluster each. Any other overlap sample is `disagreement`, so one window cannot
+  decide the label by itself.
+* Limits: at most 180 windows (the harness ceiling) and 50,000 segments. Window turn and
+  cluster limits come from `diarization_window_links`. The preview uses no dense
+  per-sample arrays and holds metadata for at most two windows at once. Candidate IDs exist
+  only inside one preview object. No audio, embeddings or names are stored.
+
+What the counts do not mean: `candidate_count` is not a count of people. One voice can split
+into several candidates, and the conservative link rule cannot prove that two candidates
+belong to different people. A candidate is not an identity either. These are counts from
+synthetic data, not accuracy estimates.
+
+Next integration step (not done here): map candidates to transcript segments or task
+owners. That needs a product decision, evaluation on real recordings with consent, and an
+identity and retention design. The worker, API, MCP, DB and defaults are unchanged.
+
 ## Limitations
 
 * No quality claim. A link on synthetic tones only shows the plumbing works; it says nothing
@@ -54,10 +92,10 @@ only the final offset conversion is sample-based.
   real-model test is skipped unless `AGENTCH_EVAL_SEGMENTATION_MODEL` and
   `AGENTCH_EVAL_EMBEDDING_MODEL` are set.
 * The [Linux model smoke CI](diarization-model-smoke.md) also runs this harness, installed in
-  the offline worker image, on an 18 s generated WAV (layout and silent-overlap checks only).
+  the offline worker image, on an 18 s generated WAV (layout, sample accounting, and silent-overlap checks).
   It counts as Linux evidence only after a passing workflow run.
-* Only directly adjacent windows are linked; there is no stitching into recording-wide
-  labels.
+* Only directly adjacent windows are linked. The speaker timeline preview above chains those
+  links inside one run, but it does not produce recording-wide speaker labels.
 * The timeout bounds wall-clock time but not memory; there is no RSS limit on the child.
 
 ## Synthetic Japanese spot check
@@ -75,6 +113,10 @@ the repository, and no cloud transcription provider was called.
   11 candidate links across 10 of 15 boundaries. The other five had either no detected
   activity in the overlap (three) or uncertain matching despite detected activity (two).
   Multiple candidate links at one boundary count as separate pairs.
+
+Running that 125 s fixture through the preview covered all 2,007,205 samples exactly once
+and returned nine disconnected candidates from the two generated voices. The count is a
+measure of separate supported chains, not of distinct speakers.
 
 These are observations from one generated fixture, not precision/recall estimates.
 No recording-wide speaker labels or worker integration are produced by this harness.
