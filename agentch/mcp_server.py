@@ -14,12 +14,14 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, TextIO
 
 import httpx
 
 from agentch import __version__
 from agentch.daily_memory import DailyMemory
+from agentch.saved_briefs import SavedBriefs
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -412,10 +414,10 @@ _TOOLS_BY_NAME = {tool.name: tool for tool in TOOLS}
 
 
 class McpServer:
-    def __init__(self, client: httpx.Client, read_token: str) -> None:
+    def __init__(self, client: httpx.Client, read_token: str, *, summary_dir: Path | None = None) -> None:
         self._client = client
         self._read_token = read_token
-        self._daily_memory = DailyMemory()
+        self._daily_memory = SavedBriefs(summary_dir, client, read_token) if summary_dir else DailyMemory()
 
     def serve(self, input_stream: TextIO, output_stream: TextIO) -> None:
         for line in input_stream:

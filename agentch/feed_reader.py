@@ -17,7 +17,7 @@ from typing import Iterator
 
 import httpx
 
-from agentch.db import transaction
+from agentch.db import connect_readonly, transaction
 from agentch.feed_client import Completion, CursorLost, FeedClient, Json, SourceChanged, SyncError
 from agentch.transcript_feed import DEFAULT_PAGE_TEXT_BYTES, MAX_VALIDITY_SOURCES
 
@@ -38,17 +38,19 @@ _SCHEMA = (
 
 
 @contextmanager
-def private_connection(directory: Path, filename: str) -> Iterator[sqlite3.Connection]:
+def private_connection(directory: Path, filename: str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """Client-only SQLite file in an owner-only directory. Caller owns schema and transactions."""
-    if filename not in {"transcripts.sqlite3", "receipts.sqlite3"}:
+    if filename not in {"transcripts.sqlite3", "receipts.sqlite3", "summaries.sqlite3"}:
         raise ValueError("invalid reader database name")
     try:
-        directory.mkdir(mode=0o700, exist_ok=True)
+        if not read_only:
+            directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise SyncError("reader directory must be private and owned by this user")
         path = directory / filename
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        flags = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -56,9 +58,11 @@ def private_connection(directory: Path, filename: str) -> Iterator[sqlite3.Conne
                 raise SyncError("unsafe reader database")
         finally:
             os.close(fd)
-        with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA secure_delete = ON")
+        connection = connect_readonly(path) if read_only else sqlite3.connect(path, isolation_level=None)
+        with closing(connection) as conn:
+            if not read_only:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA secure_delete = ON")
             yield conn
     except (sqlite3.Error, OSError):
         raise SyncError("reader storage unavailable") from None

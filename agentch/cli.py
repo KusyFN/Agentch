@@ -92,6 +92,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--minutes", type=int, default=60, help="look back 1 to 1440 minutes for Auday receipts")
     sync.add_argument("--expected", type=int, help="known number of distinct Auday recordings expected")
     sync.add_argument("--preview-reminders", action="store_true", help="record local mock receipts only")
+    sync.add_argument("--refresh-summaries", action="store_true", help="save two private JST briefs for MCP")
     sync.set_defaults(handler=_sync_once)
 
     feed_credential = commands.add_parser(
@@ -243,6 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
     manifest_apply.set_defaults(handler=_manifest_apply)
 
     mcp = commands.add_parser("mcp", help="run the read-only MCP server on stdio")
+    mcp.add_argument("--summary-dir", type=Path, help="private summaries subdirectory populated by sync-once")
     mcp.set_defaults(handler=_mcp)
 
     _add_voice_reference_pilot(commands)
@@ -489,6 +491,7 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
 
     # A separate client per credential, with fixed loopback hosts even if API_URL or a proxy is set.
     preview_status: dict[str, int] | None = None
+    summaries: dict[str, int] | None = None
     with (
         httpx.Client(base_url=f"http://127.0.0.1:{args.api_port}", trust_env=False, timeout=20) as api,
         httpx.Client(base_url=f"http://127.0.0.1:{args.feed_port}", trust_env=False, timeout=20) as feed,
@@ -500,6 +503,13 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         except SyncError as exc:
             print(f"sync failed: {exc}", file=sys.stderr)
             changes = None
+        if args.refresh_summaries and changes is not None and intake is not None:
+            from agentch.saved_briefs import SavedBriefs
+
+            try:
+                summaries = SavedBriefs(args.reader_dir / "summaries", api, read_token).refresh()
+            except SyncError as exc:
+                print(f"summary refresh failed: {exc}", file=sys.stderr)
         if args.preview_reminders and changes is not None and intake is not None:
             from agentch.reminder_preview import preview
 
@@ -521,8 +531,11 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         "rewound": changes.rewound if changes else None,
         "intake": intake,
         **({"preview": preview_status} if args.preview_reminders else {}),
+        **({"summaries": summaries} if args.refresh_summaries else {}),
     }))
-    ok = intake is not None and changes is not None and (not args.preview_reminders or preview_status is not None)
+    ok = (intake is not None and changes is not None
+          and (not args.preview_reminders or preview_status is not None)
+          and (not args.refresh_summaries or summaries is not None))
     return 0 if ok else 1
 
 
@@ -780,5 +793,5 @@ def _mcp(args: argparse.Namespace) -> int:
     logging.getLogger().handlers[:] = [logging.StreamHandler(sys.stderr)]
     api_url = os.environ.get("AGENTCH_API_URL", DEFAULT_API_URL).rstrip("/")
     with httpx.Client(base_url=api_url, timeout=30.0) as client:
-        McpServer(client, token).serve(sys.stdin, sys.stdout)
+        McpServer(client, token, summary_dir=args.summary_dir).serve(sys.stdin, sys.stdout)
     return 0
