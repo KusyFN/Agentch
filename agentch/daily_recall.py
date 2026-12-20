@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any, TypeVar
 from zoneinfo import ZoneInfo
 
 from agentch import queries
@@ -101,9 +102,12 @@ class Matcher:
         return Match(kind, anchor)
 
 
-def _with_context(rows: Iterable[sqlite3.Row], matcher: Matcher) -> Iterator[tuple[sqlite3.Row, Match]]:
+_Row = TypeVar("_Row", sqlite3.Row, dict[str, Any])
+
+
+def with_context(rows: Iterable[_Row], matcher: Matcher) -> Iterator[tuple[_Row, Match]]:
     """One neighbor on each side, within the same recording and day. Context never seeds more context."""
-    previous: sqlite3.Row | None = None
+    previous: _Row | None = None
     previous_hit = False
     emitted = False
     for row in rows:
@@ -137,4 +141,4 @@ class DayScan:
         matcher = Matcher(terms)
         for source in sources:
             rows = queries.overlapping_segments(conn, source["id"], self.start_ms, self.end_ms)
-            yield from _with_context(self._within_day(rows), matcher)
+            yield from with_context(self._within_day(rows), matcher)
