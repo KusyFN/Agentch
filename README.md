@@ -6,7 +6,9 @@ A self-hosted, AI-agent-first conversation archive for wearable audio.
 
 Agentch receives audio from a wearable (or a manual upload), drops long silences while keeping soft speech, transcribes the speech, and keeps searchable text after the audio itself expires. It has **no web UI and no playback**. Agents use a read-only HTTP API or an MCP server.
 
-> **Status: v0.1, early development.** The public tests do not establish Apple Watch / Auday compatibility or confirm a live deployment. Manual checks of live transcription and the optional local diarizer use a few synthetic samples only. Accuracy on real conversations remains unverified. A synthetic Claude Code MCP lookup has passed. The automated tests run offline. See [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
+> **Status: v0.1, early development.** The operator reports automatic Watch-to-iPhone sync, transcription and date lookup for recordings that reached Agentch, and hourly retrieval and search by Dot without a Mac. These observations do not establish which build is running on the VPS. Use of the new saved briefs by Dot, direct access from Duet and live notification delivery remain unverified. See [rollout checks](docs/operations.md#checking-an-upgrade), [validation gaps](docs/validation-gaps.md) and the [v0.2 acceptance matrix](docs/requirements-v0.2.md).
+
+For a first answer with sources, see [Japanese questions](#short-answers-with-sources). On the API host, `agentch ask` reads one question from standard input. Connectors can use the same read-only MCP tool. The [hourly handoff](docs/operations.md#private-briefs-across-restarts) runs separately from the question.
 
 ## What v0.1 does
 
@@ -62,7 +64,7 @@ Search terms and feed cursors appear in request URLs. The built-in API and feed 
 
 Set `AGENTCH_TRANSCRIPTION_PROVIDER=openai`. The model defaults to `gpt-transcribe`; set `AGENTCH_OPENAI_MODEL` to use another one. The worker reads `OPENAI_API_KEY` (or `OPENAI_API_KEY_FILE`) from **its own** environment. The API process never needs the key. Agentch does not enforce a spending cap; set limits in your provider account. See [docs/operations.md](docs/operations.md).
 
-Experimental and opt-in: `AGENTCH_OPENAI_MODEL=gpt-4o-transcribe-diarize` adds anonymous speaker hints that are valid only within one chunk. It is not deployed to production, the provider has announced the model's shutdown for 2027-02-26, and the model doesn't provide stable speaker identities across chunks or recordings. Names and confirmed matches stay local and are set only by an admin. See [docs/cloud-speaker-hints.md](docs/cloud-speaker-hints.md).
+Keep `gpt-transcribe` for transcription. The experimental `gpt-4o-transcribe-diarize` mode gives anonymous hints within a single chunk. OpenAI [lists its shutdown on 2027-02-26](https://developers.openai.com/api/docs/deprecations). Do not migrate to it or treat repeated labels as one person. Use the optional local review below for suggestions. An admin confirms names and links locally. See [chunk-local hints](docs/cloud-speaker-hints.md).
 
 ### Optional local diarizer
 
