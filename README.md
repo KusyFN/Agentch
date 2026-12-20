@@ -151,7 +151,7 @@ The MCP server keeps up to seven overview pages in memory and validates the save
 
 To reuse today's and yesterday's briefs after a restart, run `sync-once --refresh-summaries` with a private reader directory, then start `agentch mcp --summary-dir` with its `summaries` subdirectory. The optional [local handoff](docs/operations.md#private-briefs-across-restarts) stores sensitive plaintext excerpts. It still requires an online version check for each use. Live Dot and Duet connections have not been tested here.
 
-With that directory, the client records version IDs superseded by edits or erasures during sync. Answers, searches, transcript reads and task lists withhold a page that quotes any such version. After a [server restore](docs/operations.md#restoring-a-server-with-a-surviving-reader) reconcile any edits or erasures the reader may have missed and check task cancellations.
+With that directory, the client records version IDs superseded by edits or erasures during sync. After a whole transcript is erased, the client also blocks previously unseen versions of the same recording. Answers, searches, transcript reads and task lists withhold a page that quotes any such version. After a [server restore](docs/operations.md#restoring-a-server-with-a-surviving-reader) reconcile any edits or erasures the reader may have missed and check task cancellations.
 
 ### What do I need to do?
 
