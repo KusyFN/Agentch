@@ -13,6 +13,7 @@ import dataclasses
 import hashlib
 import logging
 import os
+import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing
@@ -42,6 +43,7 @@ from test_voice_reference_intents import (  # noqa: E402
 )
 from test_voice_reference_probe import _process_streamed  # noqa: E402
 
+from agentch import voice_reference_revocation_witness as authority  # noqa: E402
 from agentch.db import connect  # noqa: E402
 from agentch.timeutil import to_ms  # noqa: E402
 from agentch.voice_match_preview import ExtractorSpec, SpanQuality  # noqa: E402
@@ -493,6 +495,147 @@ def test_an_unavailable_trusted_clock_refuses_before_extraction(world: World) ->
 
 
 # --- restart, replay and no resurrection ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_restoring_a_store_from_before_enrollment_cannot_reuse_an_intent_after_revocation(world, rebuild):
+    assert world.register().changed
+    before = world.tmp_path / "before-enrollment.sqlite3"
+    shutil.copyfile(world.store_path, before)
+    assert world.enroll("first") == ENROLLED
+    world.publish_revocation()
+    world.replay()
+    world.close_handles()
+    if rebuild:
+        world.store_path.unlink()
+        with open_revocation_witness(world.witness_dir, store_id=STORE_ID, store_path=world.store_path,
+                                     clock_ms=world.clock_ms) as witness:
+            initialize_reference_store(world.store_path, store_id=STORE_ID, trusted_source=witness,
+                                       clock_ms=world.clock_ms)
+    else:
+        shutil.copyfile(before, world.store_path)
+    world.open_handles()
+    world.replay()
+    assert world.register(world.consent(consent_id=NEW_CONSENT)).changed
+    backend = SyntheticVoiceBackend()
+    assert world.enroll("first", backend, reference_id=REF_3, consent_id=NEW_CONSENT) == _refused(
+        "intent_already_used")
+    assert world.enroll("second", backend, reference_id=REF_1, consent_id=NEW_CONSENT) == _refused(
+        "reference_id_conflict")
+    assert world.enroll("first", backend, reference_id=REF_1, consent_id=NEW_CONSENT) == _refused(
+        "reference_id_conflict")
+    assert backend.calls == 0
+    assert world.enroll("second", backend, reference_id=REF_3, consent_id=NEW_CONSENT) == ENROLLED
+    assert backend.calls == 1
+
+
+def test_restored_unfinished_enrollment_must_retry_the_exact_binding(world):
+    assert world.register().changed
+    before = world.tmp_path / "before-enrollment.sqlite3"
+    shutil.copyfile(world.store_path, before)
+    assert world.enroll("first") == ENROLLED
+    world.close_handles()
+    shutil.copyfile(before, world.store_path)
+    world.open_handles()
+    backend = SyntheticVoiceBackend()
+    assert world.enroll("first", backend, reference_id=REF_2) == _refused("intent_already_used")
+    assert backend.calls == 0
+    assert world.enroll("first", backend) == ENROLLED
+    assert world.enroll("first", backend) == ALREADY_ENROLLED
+    assert backend.calls == 1
+
+
+def test_interrupted_store_commit_reserves_only_the_exact_retry(world, monkeypatch):
+    assert world.register().changed
+    genesis = world.witness.head()
+
+    def fail_store_commit(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic interrupted commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "retain", fail_store_commit)
+        with pytest.raises(sqlite3.OperationalError, match="interrupted commit"):
+            world.enroll("first")
+    world.restart()
+    assert world.references() == []
+    assert world.witness.head() == genesis == world.store.applied_checkpoint()
+    backend = SyntheticVoiceBackend()
+    assert world.enroll("first", backend, reference_id=REF_2) == _refused("intent_already_used")
+    assert world.enroll("second", backend) == _refused("reference_id_conflict")
+    assert backend.calls == 0
+    assert world.enroll("first", backend) == ENROLLED
+    assert world.enroll("first", backend) == ALREADY_ENROLLED
+    assert backend.calls == 1
+    assert world.witness.head() == genesis
+    path = world.witness_dir / authority.WITNESS_FILENAME
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM wtn_reservations").fetchone() == (1,)
+    contents = path.read_bytes()
+    identifiers = (world.person["person_id"], world.recordings[0], world.intents["first"], CONSENT, REF_1, KEY_ID)
+    assert not any(identifier.encode() in contents for identifier in identifiers)
+    assert world.key not in contents
+
+
+def test_reservation_rejects_competing_stop_and_retry_respects_consent(world, monkeypatch):
+    assert world.register().changed
+    original = world.witness.reserve_enrollment
+
+    def stop_first(binding, *, expected_head):
+        world.publish_revocation()
+        return original(binding, expected_head=expected_head)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.witness, "reserve_enrollment", stop_first)
+        with pytest.raises(authority.StaleWitnessHead):
+            world.enroll("first")
+    assert world.references() == []
+    world.replay()
+    assert world.enroll("first") == _refused("reuse_consent_revoked")
+    assert world.register(world.consent(consent_id=NEW_CONSENT)).changed
+    assert world.enroll("first", reference_id=REF_2, consent_id=NEW_CONSENT) == ENROLLED
+
+
+def test_failed_extraction_never_spends_a_grant_or_changes_witness_format(world):
+    assert world.register().changed
+    path = world.witness_dir / authority.WITNESS_FILENAME
+    original = path.read_bytes()
+    assert world.enroll("first", SyntheticVoiceBackend(error=RuntimeError("failed"))) == _refused("extraction_refused")
+    assert path.read_bytes() == original
+    assert world.enroll("first", reference_id=REF_2) == ENROLLED
+
+
+def test_damaged_or_incomplete_reservation_log_is_refused_on_reopen(world):
+    assert world.register().changed
+    assert world.enroll("first") == ENROLLED
+    assert world.enroll("second", reference_id=REF_2) == ENROLLED
+    path = world.witness_dir / authority.WITNESS_FILENAME
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM wtn_reservations")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE wtn_reservations SET binding_tag = binding_tag")
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'wtn_reservations_no_update'").fetchone()[0]
+        conn.execute("DROP TRIGGER wtn_reservations_no_update")
+        with pytest.raises(authority.WitnessError):
+            world.witness.head()
+        conn.execute("UPDATE wtn_reservations SET binding_tag = ? WHERE position = 1", ("f" * 64,))
+        conn.execute(trigger)
+    with pytest.raises(authority.WitnessError):
+        open_revocation_witness(world.witness_dir, store_id=STORE_ID, store_path=world.store_path,
+                                clock_ms=world.clock_ms)
+
+
+def test_capacity_applies_only_to_new_reservations_and_does_not_block_revocation(world, monkeypatch):
+    monkeypatch.setattr(authority, "MAX_ENROLLMENT_RESERVATIONS", 1)
+    assert world.register().changed
+    assert world.enroll("first") == ENROLLED
+    assert world.enroll("first") == ALREADY_ENROLLED
+    with pytest.raises(authority.WitnessError, match="maximum"):
+        world.enroll("second", reference_id=REF_2)
+    assert world.store_rows("SELECT reference_id FROM vrs_envelopes") == [(REF_1,)]
+    world.publish_revocation()
+    world.replay()
+    assert world.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(0,)]
 
 
 def test_restart_replay_is_idempotent_and_a_stopped_reference_never_returns(world: World) -> None:

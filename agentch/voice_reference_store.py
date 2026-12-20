@@ -65,7 +65,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from agentch.voice_match_preview import ExtractorSpec
 from agentch.voice_reference_eligibility import (
@@ -210,6 +210,15 @@ class TrustedCheckpointSource(Protocol):
     """Reads the authoritative checkpoint from outside every restorable copy of the store. Injected by the caller."""
 
     def read_stamp(self, store_id: str) -> TrustedCheckpointStamp: ...
+
+
+@runtime_checkable
+class EnrollmentWitness(TrustedCheckpointSource, Protocol):
+    """A trusted source that can remember a one-use intent independently of store backups."""
+
+    def enrollment_conflict(self, binding: ReferenceBinding) -> str | None: ...
+
+    def reserve_enrollment(self, binding: ReferenceBinding, *, expected_head: LedgerCheckpoint) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -367,6 +376,13 @@ class ReferenceStore:
     @property
     def store_id(self) -> str:
         return self._store_id
+
+    @property
+    def enrollment_witness(self) -> EnrollmentWitness:
+        """Require durable intent reservations when deriving new references through the enrollment API."""
+        if not isinstance(self._source, EnrollmentWitness):
+            raise ReferenceStoreError("enrollment requires a witness that supports single-use intents")
+        return self._source
 
     def close(self) -> None:
         self._conn.close()
