@@ -47,13 +47,16 @@ def resolve_day(day: str, now: datetime) -> date:
     return value
 
 
-def overview_version(day: date, recording_id: str | None, limit: int, sources: Iterable[sqlite3.Row]) -> str | None:
+def overview_version(
+    day: date, recording_id: str | None, limit: int, sources: Iterable[sqlite3.Row], *, brief: bool = False,
+) -> str | None:
     """Bind the first overview page to the full source set, including late arrivals and clock moves.
 
     Only opaque per-recording random versions enter the digest, never transcript content.
     Pre-feed recordings have no reliable change marker; always re-read a day containing one.
     """
-    digest = hashlib.sha256(f"overview-v1/{day}/{recording_id}/{limit}".encode())
+    selection = "brief-v1" if brief else "overview-v1"
+    digest = hashlib.sha256(f"{selection}/{day}/{recording_id}/{limit}".encode())
     for row in sources:
         if row["version_id"] is None:
             return None

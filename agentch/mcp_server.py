@@ -102,7 +102,8 @@ EVIDENCE_RULES = (
     "'pending' is unreviewed.\n"
     "4. Corrections: quote current text by default, using its revision evidence_ref when available; quote the original machine text "
     "or a superseded revision only when explicitly requested, and label it.\n"
-    "5. For 今日 or 昨日 use recall_day in Japan time. Distinguish a plan from a later report, and the "
+    "5. For 今日 or 昨日 use recall_day in Japan time. For a whole-day overview start with view=brief. "
+    "When omitted_segments is positive, search the timeline for specifics. Distinguish a plan from a later report, and the "
     "speaker from the actor. Cite each claim with recorded_at, spoken_within, citation.ref and any correction "
     "evidence_ref. A chunk is a window, never an exact word time. Read past truncated snippets when needed."
 )
@@ -111,8 +112,8 @@ TOOLS = (
     ToolSpec(
         name="recall_day",
         description=(
-            "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Start without q for "
-            "a day overview, or pass topic terms for "
+            "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Use view=brief without "
+            "q or offset to sample the whole day. Use the default timeline to page or pass topic terms for "
             "related speech with adjacent context. Variant names, related actions and context are leads only. "
             "Use the returned ISO day for paging. Omits unknown times and counts ambiguous midnight segments."
         ),
@@ -120,6 +121,7 @@ TOOLS = (
             "type": "object",
             "properties": {
                 "day": {"type": "string", "description": "今日 (default), 昨日, or YYYY-MM-DD in Asia/Tokyo"},
+                "view": {"type": "string", "enum": ["timeline", "brief"]},
                 "q": {"type": "string", "minLength": 1, "maxLength": 200},
                 "recording_id": {"type": "string", "pattern": _RECORDING_ID.pattern},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -127,7 +129,7 @@ TOOLS = (
             },
             "additionalProperties": False,
         },
-        to_request=lambda a: ("/v1/recall", _pick(a, "day", "q", "recording_id", "limit", "offset")),
+        to_request=lambda a: ("/v1/recall", _pick(a, "day", "view", "q", "recording_id", "limit", "offset")),
     ),
     ToolSpec(
         name="search_transcripts",

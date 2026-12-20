@@ -250,6 +250,15 @@ def overlapping_segments(conn: sqlite3.Connection, recording_id: str, start_ms: 
     )
 
 
+def selected_segments(conn: sqlite3.Connection, segment_ids: list[int]) -> dict[int, sqlite3.Row]:
+    """Reload a bounded set of excerpt ids from the same snapshot used for selection."""
+    if not segment_ids:
+        return {}
+    placeholders = ",".join("?" for _ in segment_ids)
+    rows = conn.execute(f"{_SEGMENT_SELECT} WHERE s.id IN ({placeholders})", segment_ids)
+    return {row["segment_id"]: row for row in rows}
+
+
 def receipt_counts(
     conn: sqlite3.Connection, *, source: str, since_ms: int, through_ms: int,
 ) -> list[sqlite3.Row]:

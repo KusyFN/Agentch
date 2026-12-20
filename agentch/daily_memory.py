@@ -38,17 +38,27 @@ def _topic(saved: Page, q: str) -> Page | None:
     terms = distinct_terms(q)
     if not (1 <= len(q) <= 200 and 1 <= len(terms) <= MAX_SEARCH_TERMS):
         return None
-    if saved["next_offset"] is not None or any(hit["snippet_truncated"] for hit in saved["results"]):
+    if saved["next_offset"] is not None or saved.get("omitted_segments", 0):
         return None
+    hits = saved["results"]
+    if any(hit["snippet_truncated"] for hit in hits):
+        return None
+    if saved.get("view") == "brief":
+        # A brief interleaves overlapping recordings. Reconstruct timeline order before
+        # looking for neighbors, which must belong to the same conversation.
+        hits = sorted(hits, key=lambda h: (
+            h["recorded_at"], h["citation"]["recording_id"], h["citation"]["start_ms"], h["citation"]["segment_id"],
+        ))
     matches = []
     matcher = Matcher(terms)
-    for _, group in groupby(saved["results"], key=lambda h: h["citation"]["recording_id"]):
+    for _, group in groupby(hits, key=lambda h: h["citation"]["recording_id"]):
         rows = ({"text": hit["snippet"], "item": hit, **hit["citation"]} for hit in group)
         for row, match in with_context(rows, matcher):
             matches.append({**row["item"], "match": match.kind})
     if not matches:
         return None
-    return {**saved, "terms": terms, "results": matches, "version": None}
+    page = {k: v for k, v in saved.items() if k not in {"view", "eligible_segments", "omitted_segments"}}
+    return {**page, "terms": terms, "results": matches, "version": None}
 
 
 class DailyMemory:
@@ -70,18 +80,24 @@ class DailyMemory:
             del self._saved[next(iter(self._saved))]
 
     @staticmethod
-    def _page(body: Page, *, topic: bool) -> Page:
+    def _page(body: Page, *, topic: bool, view: str = "timeline") -> Page:
         if (not isinstance(body, dict) or body.get("unchanged") is not False
-                or not isinstance(body.get("results"), list) or not isinstance(body.get("day"), str)):
+                or not isinstance(body.get("results"), list) or not isinstance(body.get("day"), str)
+                or body.get("view", "timeline") != view):
             raise InvalidOverview
+        if view == "brief":
+            eligible, omitted = body.get("eligible_segments"), body.get("omitted_segments")
+            if (type(eligible) is not int or type(omitted) is not int or omitted < 0
+                    or len(body["results"]) + omitted != eligible or body.get("next_offset") is not None):
+                raise InvalidOverview
         return {**body, "retrieval": "search" if topic else "overview"}
 
-    def _lookup(self, key: str, q: str | None) -> tuple[Page, Page] | None:
+    def _lookup(self, key: str, q: str | None, view: str) -> tuple[Page, Page] | None:
         raw = self._saved.get(key)
         if raw is None:
             return None
         try:
-            saved = self._page(json.loads(raw), topic=False)
+            saved = self._page(json.loads(raw), topic=False, view=view)
             if not saved.get("version") or saved.get("terms") != [] or not all(map(_cited, saved["results"])):
                 raise InvalidOverview
             candidate = saved if q is None else _topic(saved, q)
@@ -96,25 +112,35 @@ class DailyMemory:
         q = params.get("q")
         if q is not None and not isinstance(q, str):
             raise InvalidOverview
+        view = params.get("view", "timeline")
+        if view not in ("timeline", "brief") or (view == "brief" and (q is not None or params.get("offset", 0))):
+            raise InvalidOverview
         if params.get("offset", 0) != 0:
             return self._page(fetch(params), topic=q is not None)
-        key = json.dumps([params.get("day", "今日"), params.get("recording_id"), params.get("limit", 40)])
-        entry = self._lookup(key, q)
+        base = [params.get("day", "今日"), params.get("recording_id"), params.get("limit", 40)]
+        key = json.dumps(base + (["brief"] if view == "brief" else []))
+        entry = self._lookup(key, q, view)
+        if q is not None and entry is None:
+            key = json.dumps([*base, "brief"])
+            entry = self._lookup(key, q, "brief")
         if entry is None:
-            page = self._page(fetch(params), topic=q is not None)
+            page = self._page(fetch(params), topic=q is not None, view=view)
             if q is None:
                 self._remember(key, page)
             return page
 
         saved, candidate = entry
         scope = {k: v for k, v in params.items() if k != "q"}
+        if saved.get("view") == "brief":
+            scope["view"] = "brief"
         current = fetch({**scope, "known_version": saved["version"]})
         if isinstance(current, dict) and current.get("unchanged") is True:
-            if current.get("version") != saved["version"] or current.get("day") != saved["day"]:
+            if (current.get("version") != saved["version"] or current.get("day") != saved["day"]
+                    or current.get("view") != saved.get("view")):
                 raise InvalidOverview
             return {**candidate, "retrieval": "saved"}
 
-        page = self._page(current, topic=False)
+        page = self._page(current, topic=False, view=scope.get("view", "timeline"))
         self._remember(key, page)
         if q is None:
             return page
