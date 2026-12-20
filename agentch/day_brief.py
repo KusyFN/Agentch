@@ -6,6 +6,7 @@ import heapq
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from agentch import queries
 from agentch.task_extraction import has_playback_cue
@@ -19,12 +20,41 @@ _ACTIVITY = re.compile(
 )
 
 
+class _Priority(NamedTuple):
+    no_playback_cue: bool
+    activity: bool
+    is_self: bool
+
+
 @dataclass(frozen=True, order=True)
 class _Choice:
     # Higher values win inside an hour. Absolute times make overlapping recordings comparable.
-    priority: tuple[bool, bool, bool]
+    priority: _Priority
     spoken_ms: int
     segment_id: int
+
+
+def _spread(hours: list[_Choice], limit: int) -> list[_Choice]:
+    if limit == 1:
+        return hours[-1:]
+    return [hours[round(i * (len(hours) - 1) / (limit - 1))] for i in range(limit)]
+
+
+def _partial_round(hours: list[_Choice], limit: int) -> list[_Choice]:
+    """Reserve the edges of the day. Fill the middle by relevance, spacing ties across hours."""
+    ordinary = [hour for hour in hours if hour.priority.no_playback_cue]
+    if len(ordinary) < limit:
+        playback = [hour for hour in hours if not hour.priority.no_playback_cue]
+        return ordinary + _spread(playback, limit - len(ordinary))
+    if limit <= 2 or len({hour.priority for hour in ordinary}) == 1:
+        return _spread(ordinary, limit)
+
+    middle = ordinary[1:-1]
+    slots = limit - 2
+    cutoff = sorted((hour.priority for hour in middle), reverse=True)[slots - 1]
+    stronger = [hour for hour in middle if hour.priority > cutoff]
+    tied = [hour for hour in middle if hour.priority == cutoff]
+    return [ordinary[0], *stronger, *_spread(tied, slots - len(stronger)), ordinary[-1]]
 
 
 @dataclass
@@ -45,7 +75,7 @@ class DayBrief:
         hour = (spoken_ms - self.start_ms) // _HOUR_MS
         self.eligible += 1
         choices = self._hours.setdefault(hour, [])
-        priority = (not has_playback_cue(text), bool(_ACTIVITY.search(text)), is_self)
+        priority = _Priority(not has_playback_cue(text), bool(_ACTIVITY.search(text)), is_self)
         choice = _Choice(priority, spoken_ms, segment_id)
         if len(choices) < self.limit:
             heapq.heappush(choices, choice)
@@ -62,12 +92,7 @@ class DayBrief:
                 chosen.extend(queue.pop() for queue in queues)
                 queues = [queue for queue in queues if queue]
                 continue
-            if left == 1:
-                chosen.append(queues[-1].pop())
-            elif left > 1:
-                for step in range(left):
-                    index = round(step * (len(queues) - 1) / (left - 1))
-                    chosen.append(queues[index].pop())
+            chosen.extend(_partial_round([queue[-1] for queue in queues], left))
             break
         return [c.segment_id for c in sorted(chosen, key=lambda c: (c.spoken_ms, c.segment_id))]
 
