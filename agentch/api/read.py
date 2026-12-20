@@ -34,7 +34,7 @@ from agentch.db import read_snapshot
 from agentch.textutil import (
     MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, distinct_terms, normalize_for_search, search_terms,
 )
-from agentch.timeutil import Clock, iso_from_ms, local_day_bounds_ms
+from agentch.timeutil import Clock, iso_from_ms, local_day_bounds_ms, to_ms
 
 router = APIRouter(dependencies=[Depends(require_read)])
 SPEAKER_FILTER_PATTERN = r"^([A-Z]|unknown)$"
@@ -209,6 +209,32 @@ def get_person(
     if row is None:
         raise api_error(404, "person_not_found", "No confirmed person with this id.")
     return people.read_view(row["person_id"], row["display_name"])  # type: ignore[return-value]
+
+
+@router.get("/v1/intake/status")
+def intake_status(
+    response: Response,
+    source: Literal["auday", "manual"] = "auday",
+    minutes: int = Query(default=60, ge=1, le=1440),
+    expected: int | None = Query(default=None, ge=1, le=2**31 - 1),
+    conn: sqlite3.Connection = Depends(get_connection),
+    clock: Clock = Depends(get_clock),
+) -> dict[str, Any]:
+    """Receipt time only. The server cannot know whether the device had audio to upload."""
+    response.headers["Cache-Control"] = "private, no-store"
+    through_ms = to_ms(clock())
+    since_ms = through_ms - minutes * 60_000
+    older = {"queued": 0, "processing": 0, "failed": 0}
+    counts = {**older, "transcribed": 0}
+    for row in queries.receipt_counts(conn, source=source, since_ms=since_ms, through_ms=through_ms):
+        bucket = counts if row["recent"] else older
+        bucket[row["status"]] = row["total"]
+    received = sum(counts.values())
+    return {
+        "source": source, "since_exclusive": iso_from_ms(since_ms), "through": iso_from_ms(through_ms),
+        "received": received, "counts": counts, "older": older, "expected": expected,
+        "missing": max(0, expected - received) if expected is not None else None,
+    }
 
 
 @router.get("/v1/recordings")

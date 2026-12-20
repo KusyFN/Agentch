@@ -75,6 +75,38 @@ an active Dot or Duet session. In the [request comparison](validation-gaps.md), 
 saved fixture needed three validations and zero searches for three questions (30 samples,
 median 6.05 ms, p95 6.90 ms, 0/11 required quotes missed). Large days can require fresh reads.
 
+## One-shot sync check
+
+Use a test archive with the [opt-in feed](transcript-feed.md) and main API on the same
+host. Confirm that both processes point to that archive. Inject separate
+`AGENTCH_FEED_TOKEN` and `AGENTCH_READ_TOKEN` secrets into the environment. The following
+command **writes private plaintext transcripts** to the owner-only reader directory.
+It only reads the server. It does not acknowledge pending digests or send notifications.
+
+```sh
+agentch sync-once --reader-dir "$HOME/.agentch-reader" --minutes 60
+```
+
+Use `--expected N` only for a known count of unique Auday receipts in this interval.
+The command uses 127.0.0.1 with `--api-port 8080` and `--feed-port 8090` by default.
+It ignores proxy settings and `AGENTCH_API_URL` and refuses redirects. A separate private
+connector may call the [status API](api.md#intake-status) and the reader library directly.
+
+| Observation | Interpretation and next action |
+| --- | --- |
+| `sync=new` or `no_new` | `added` counts newly available sources since the checkpoint across both upload paths. Check `updated`, `removed` and `reader.pending()` even on a quiet hour. |
+| `intake.missing > 0` | Fewer Auday recordings arrived than expected. Check the sender and transport separately. A null shortfall means the expected count is unknown. |
+| `intake.counts.queued` or `processing` | The server accepted the recording. Inspect the worker and retry schedule before sending the same file again. |
+| `intake.counts.failed` | Check failure details with an authorized operator. `intake.older` shows earlier unresolved work separately. |
+| `sync=sync_failed` | The completion count is unknown. Keep the checkpoint, check the feed, credentials and private directory, then retry. |
+| `intake=null` | Receipt status is unavailable. A successful feed commit remains valid. Check the read API separately. |
+
+Exit code 0 means both reads succeeded, even if the worker reports failed recordings.
+Code 1 signals a failed read and 2 a usage or configuration error. The two HTTP reads
+are separate snapshots; a completion between them may appear in the next check.
+To roll back, stop calling the command and follow the reader's private-copy and digest
+cleanup instructions. No deployment, service configuration or scheduler is installed.
+
 ## Configuration
 
 Agentch reads environment variables only. `.env` is loaded by Docker Compose, not by Agentch itself.

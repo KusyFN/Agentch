@@ -250,6 +250,19 @@ def overlapping_segments(conn: sqlite3.Connection, recording_id: str, start_ms: 
     )
 
 
+def receipt_counts(
+    conn: sqlite3.Connection, *, source: str, since_ms: int, through_ms: int,
+) -> list[sqlite3.Row]:
+    """Unique recordings received in (since, through] plus older unresolved work at the same snapshot."""
+    return conn.execute(
+        """SELECT received_at_ms > ? AS recent, status, count(*) AS total
+           FROM recordings
+           WHERE source = ? AND received_at_ms <= ? AND (received_at_ms > ? OR status != 'transcribed')
+           GROUP BY recent, status""",
+        (since_ms, source, through_ms, since_ms),
+    ).fetchall()
+
+
 def list_recordings(
     conn: sqlite3.Connection, *, start_ms: int | None, end_ms: int | None, limit: int, offset: int
 ) -> list[sqlite3.Row]:

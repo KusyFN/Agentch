@@ -218,6 +218,24 @@ TOOLS = (
         ),
     ),
     ToolSpec(
+        name="intake_status",
+        description=(
+            "Check server receipt and processing counts by upload source, including older unresolved recordings. "
+            "Pass expected only for a known number of distinct uploads. Never infer a device fault, recording "
+            "date or connector sync outcome from these counts."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "enum": ["auday", "manual"], "default": "auday"},
+                "minutes": {"type": "integer", "minimum": 1, "maximum": 1440, "default": 60},
+                "expected": {"type": "integer", "minimum": 1, "maximum": 2**31 - 1},
+            },
+            "additionalProperties": False,
+        },
+        to_request=lambda a: ("/v1/intake/status", _pick(a, "source", "minutes", "expected")),
+    ),
+    ToolSpec(
         name="list_recordings",
         description=(
             "List recordings with time, status, speaker diarization status and audio retention metadata. "

@@ -83,6 +83,16 @@ def _build_parser() -> argparse.ArgumentParser:
     serve_feed.add_argument("--port", type=int, default=8090)
     serve_feed.set_defaults(handler=_serve_feed)
 
+    sync = commands.add_parser(
+        "sync-once", help="read the loopback feed once and print counts only; never sends a notification",
+    )
+    sync.add_argument("--reader-dir", type=Path, required=True, help="dedicated, private consumer directory")
+    sync.add_argument("--api-port", type=int, default=8080)
+    sync.add_argument("--feed-port", type=int, default=8090)
+    sync.add_argument("--minutes", type=int, default=60, help="look back 1 to 1440 minutes for Auday receipts")
+    sync.add_argument("--expected", type=int, help="known number of distinct Auday recordings expected")
+    sync.set_defaults(handler=_sync_once)
+
     feed_credential = commands.add_parser(
         "feed-credential", help="manage the single transcript feed credential (separate from API tokens)"
     )
@@ -402,6 +412,91 @@ def _serve_feed(args: argparse.Namespace) -> int:
     host = require_loopback_host(args.host)
     uvicorn.run(create_feed_app(Settings.from_env()), host=host, port=args.port)
     return 0
+
+
+def _receipt_report(
+    client: httpx.Client, token: str, minutes: int, expected: int | None,
+) -> dict[str, object] | None:
+    """Project only counts and canonical window bounds. A failed check is never a zero count."""
+    params = {"minutes": minutes}
+    if expected is not None:
+        params["expected"] = expected
+    try:
+        response = client.get(
+            "/v1/intake/status", params=params, headers={"Authorization": f"Bearer {token}"},
+            follow_redirects=False,
+        )
+        if response.status_code != 200:
+            return None
+        data = response.json()
+        active = ("queued", "processing", "failed")
+        counts = {key: data["counts"][key] for key in (*active, "transcribed")}
+        older = {key: data["older"][key] for key in active}
+        if not all(type(n) is int and n >= 0 for n in (*counts.values(), *older.values())):
+            return None
+        since = parse_aware_timestamp(data["since_exclusive"])
+        through = parse_aware_timestamp(data["through"])
+        if since is None or through is None or to_ms(through) - to_ms(since) != minutes * 60_000:
+            return None
+        received = sum(counts.values())
+        missing = max(0, expected - received) if expected is not None else None
+        if (data["source"], data["received"], data["expected"], data["missing"]) != (
+            "auday", received, expected, missing,
+        ):
+            return None
+        return {
+            "source": "auday", "since_exclusive": iso_from_ms(to_ms(since)), "through": iso_from_ms(to_ms(through)),
+            "received": received, "counts": counts, "older": older, "expected": expected, "missing": missing,
+        }
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        return None
+
+
+def _sync_once(args: argparse.Namespace) -> int:
+    read_token = os.environ.get("AGENTCH_READ_TOKEN", "").strip()
+    feed_token = os.environ.get("AGENTCH_FEED_TOKEN", "").strip()
+    if not read_token or not feed_token or read_token == feed_token:
+        raise ConfigError("set distinct AGENTCH_FEED_TOKEN and AGENTCH_READ_TOKEN credentials")
+    if not (1 <= args.api_port <= 65535 and 1 <= args.feed_port <= 65535 and args.feed_port != args.api_port):
+        raise ConfigError("provide two distinct loopback ports")
+    if not 1 <= args.minutes <= 1440 or (args.expected is not None and not 1 <= args.expected < 2**31):
+        raise ConfigError("invalid receipt window or expected count")
+    # httpx INFO includes the full query string, including cursors and validity source ids.
+    logger = logging.getLogger("httpx")
+    previous = logger.level
+    logger.setLevel(max(logging.WARNING, logger.getEffectiveLevel()))
+    try:
+        return _poll_loopback(args, read_token, feed_token)
+    finally:
+        logger.setLevel(previous)
+
+
+def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -> int:
+    from agentch.feed_reader import FeedReader, SyncError
+
+    # A separate client per credential, with fixed loopback hosts even if API_URL or a proxy is set.
+    with httpx.Client(base_url=f"http://127.0.0.1:{args.api_port}", trust_env=False, timeout=20) as api:
+        intake = _receipt_report(api, read_token, args.minutes, args.expected)
+    with httpx.Client(base_url=f"http://127.0.0.1:{args.feed_port}", trust_env=False, timeout=20) as feed:
+        try:
+            changes = FeedReader(feed, feed_token, args.reader_dir).sync()
+        except SyncError as exc:
+            print(f"sync failed: {exc}", file=sys.stderr)
+            changes = None
+    if intake is None:
+        print("intake status unavailable", file=sys.stderr)
+    outcome = "sync_failed"
+    if changes is not None:
+        outcome = "new" if changes.added else "no_new"
+    print(json.dumps({
+        "sync": outcome,
+        "added": len(changes.added) if changes else None,
+        "updated": len(changes.updated) if changes else None,
+        "removed": len(changes.removed) if changes else None,
+        "rewound": changes.rewound if changes else None,
+        "intake": intake,
+    }))
+    return 0 if intake is not None and changes is not None else 1
 
 
 def _feed_credential_create(args: argparse.Namespace) -> int:

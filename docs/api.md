@@ -51,6 +51,26 @@ Transcription is asynchronous. The response is intentionally **not** a transcrip
 
 Every response that contains transcript or task text includes `content_notice`. That text is **untrusted quoted data**.
 
+### Intake status
+
+`GET /v1/intake/status` and MCP `intake_status` use a **read** credential. This endpoint
+counts distinct recordings, including ones whose recording time is unknown. It accepts
+`source` (`auday` by default or `manual`), `minutes` (1–1440, default 60) and optionally
+`expected` (1–2147483647). It returns no recording ids, text, audio, filenames or error details.
+
+- The UTC interval is `(since_exclusive, through]` on the server's **receipt** clock.
+  `received` is the sum of `counts` for queued (including retry waits), processing,
+  transcribed and failed recordings in that interval. Duplicate uploads count once.
+- `older` separately counts earlier queued, processing and failed recordings. These can
+  include long-standing failures. They do not indicate that a new upload failed.
+- Without a known number of expected recordings, `expected` and `missing` are null.
+  Otherwise `missing = max(0, expected - received)`. This is a shortfall in the total.
+  It cannot prove that a specific file arrived or that a Watch or phone failed. A batch import
+  labeled `auday` also counts as an Auday receipt.
+
+The feed measures completions. The [one-shot check](operations.md#one-shot-sync-check)
+keeps its outcome independent of these receipt counts.
+
 ### Daily recall
 
 `GET /v1/recall` requires a read token. MCP exposes `recall_day` with the same arguments except
