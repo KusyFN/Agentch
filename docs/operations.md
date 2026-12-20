@@ -58,13 +58,58 @@ upload of the same bytes. See the [compressed audio checks](validation-gaps.md#c
 
 This is a manual fallback. It does not show that Auday works unattended or that a physical device is compatible (see [auday-validation.md](auday-validation.md)).
 
+## Checking an upgrade
+
+Track the repository revision, the version running on the server and the active
+connector configuration separately. A merged change or a green CI job establishes
+neither deployment nor delivery. The [acceptance matrix](requirements-v0.2.md)
+separates previous operator observations from reproducible tests.
+
+Run `python -m pytest -q tests/test_reader_loopback.py` for an isolated check.
+It starts two HTTP servers bound to 127.0.0.1 on temporary ports. Separate
+processes exercise `sync-once`, `ask` and stdio MCP. The test sets a synthetic
+receipt expectation of three, submits two recordings and confirms that the
+shortfall is still visible on a retry with no new completions. All notification
+receipts stay in a local test directory.
+
+For a separate staging check, start the API and worker, then [activate the feed](transcript-feed.md#enabling-it-on-a-test-host)
+**before** submitting the test clips. A newly issued feed credential cannot
+retrieve older completions. Use ordinary search for those.
+
+| Check on a disposable archive | Evidence to keep privately | If the check fails |
+| --- | --- | --- |
+| Use the intended API and worker build together. Upload a generated clip with a known recording time, then another with no clock. | Check that only the first appears on its JST day and that the second keeps its offsets with null absolute times. | Verify the clock source rather than copying the receipt time. Check the [Auday modes](auday-validation.md) separately. |
+| Once both clips complete, run the [one-shot check](#one-shot-sync-check) twice with the same reader. | The first successful poll records both completions. With no further activity, the second reports no additions. Counts are sufficient. | Check activation, token scopes, the reader directory and intake status. Preserve the last good checkpoint. |
+| [Refresh both daily briefs](#private-briefs-across-restarts) and ask the three [example questions](api.md#short-japanese-answers) in a fresh read-only process. | Confirm the source IDs and offsets on the test archive. A complete brief can answer a matching topic after a version check. An incomplete brief must fall back to search for that topic. | If the API lacks the required views, upgrade it first. Do not answer from an old copy during an outage. |
+| Correct a quote, erase it, and repeat the read and poll after each change. | The old quote must disappear. A previously issued receipt must not generate a second [mock reminder](#local-reminder-rehearsal) on retry. | Stop reading the replica and follow [restore checks](#restoring-a-server-with-a-surviving-reader). Keep the withdrawal, task and mock receipt histories separate from the archive restore. |
+
+Run the connector checks separately for Dot and Duet. Use a distinct directory
+per connector and a read-only question process. Keep feed access in the poller.
+The command is a single run. The connector owns hourly scheduling, downstream
+storage and any delivery policy. A successful local run says nothing about
+those settings. Do not expose the loopback feed to a public network.
+
+Only use available metadata. The reader assembles the current full text, offsets,
+source time, speaker information and correction references where present. Raw
+Watch marks are unavailable (`watch_marks: null`). Neither a generated highlight
+nor recording receipt can supply a missing mark or speech time. Never put audio,
+audio links, voice features or credentials into a summary or a notification.
+
+For rollback, stop the poller and reader before changing builds. Keep an
+independent copy of their recovery history. Disable summary reuse, verify the
+archive with a compatible server and use the ordinary read-only timeline while
+reconciling edits. Never restore a client from a backup that predates known
+deletions and then trust its contents. The separate voice pilot has its own
+[witness compatibility constraints](voice-reference-revocation-witness.md#compatibility-and-recovery).
+
 ## Daily reads for Dot and Duet
 
 Both connectors can use the read-only [daily recall API](api.md#daily-recall). Keep the read
 token and any private cache in the connector's own environment. Do not share an overview
 between accounts, archives or credentials. The following is a synchronous adapter for a
 trusted private endpoint. The caller owns a dedicated, insertion-ordered string mapping.
-Discard the mapping on account changes, credential revocation, restores or rollback.
+Discard only this example mapping on account changes, credential revocation, restores or
+rollback. Retain the independent histories used by the persistent reader below.
 
 ```python
 from agentch.daily_memory import DailyMemory

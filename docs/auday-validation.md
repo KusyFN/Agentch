@@ -1,6 +1,6 @@
 # Auday compatibility and device validation
 
-**Status:** not verified on an Apple Watch or iPhone. Agentch is not affiliated with Auday or Apple.
+**Device evidence.** The operator reports automatic transfer from Apple Watch to iPhone and successful transcription and date search for recordings received from the phone. Those observations do not identify the running build, exact adapter or clock provenance. The public tests below exercise the server with synthetic data. They do not reproduce the device or network. Agentch is not affiliated with Auday or Apple.
 
 Auday's [FAQ](https://auday.ai/faq) advertises Cloud & self-hosted transcription and scheduled transcription via Shortcuts. It also describes an optional read-only, same-network Auday Skill that needs the connection page open. These are different interfaces. A successful generic multipart request to Agentch does not validate either Auday interface. [Release notes](https://auday.ai/releases) describe server-dependent recovery, timestamp handling and FLAC/WAV uploads; a single synchronous OpenAI-style endpoint may not be sufficient.
 
@@ -85,6 +85,13 @@ curl -sS -H "Authorization: Bearer $READ_TOKEN" "$AGENTCH_API_URL/v1/recordings/
 Record only field values needed for the sheet (status, timestamps, counts, offsets). Do not log request bodies, headers or audio. Agentch does not infer a recording time from file names or receipt; if `recording_time.source_start` is null (`trust` = `unknown`), record "unknown", not an estimate.
 
 ### Case A — unlocked, standard setting, generic async 202
+
+This older case covers the generic intake contract only. Identify the request
+mode before interpreting the status. For `verbose_json`, follow the
+[short synchronous](auday-sync.md) or [native asynchronous](auday-async.md)
+contract that was actually enabled. A generic receipt cannot stand in for a
+successful synchronous probe or a completed transcript. Locked-iPhone
+behavior is a separate app test, outside the server-side acceptance checks.
 
 1. iPhone unlocked, Auday's standard self-hosted transcription setting pointed at the private endpoint. Record one purpose-made short clip on Watch.
 2. Agentch answers `202` with job metadata and **no `text` field** — it does not return an empty or placeholder final transcript. Observe whether the client accepts the 202, then polls/retries, shows an error, or treats it as an empty result.
