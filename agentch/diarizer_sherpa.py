@@ -35,6 +35,7 @@ from agentch.config import DIARIZER_MAX_AUDIO_SECONDS_CEILING, ConfigError, Sett
 from agentch.diarization import (
     MAX_DIARIZATION_TURNS,
     DiarizationError,
+    DiarizationTurn,
     SegmentSpan,
     align_turns_to_spans,
     normalize_pcm,
@@ -134,6 +135,10 @@ class SherpaOnnxDiarizer:
         self._max_samples = max_samples_for_duration(max_audio_seconds)
 
     def assign(self, pcm: PcmAudio, segments: Sequence[SegmentSpan]) -> list[int | None]:
+        return align_turns_to_spans(self.detect(pcm), segments)
+
+    def detect(self, pcm: PcmAudio) -> list[DiarizationTurn]:
+        """Anonymous turns on this input's timeline. Never compare cluster ids between calls."""
         audio = normalize_pcm(pcm, max_samples=self._max_samples)
         try:
             result = self._engine.process(audio).sort_by_start_time()
@@ -146,8 +151,7 @@ class SherpaOnnxDiarizer:
             raise
         except Exception as exc:  # noqa: BLE001 - binding errors may echo model paths: keep the type only
             raise DiarizationError(f"sherpa-onnx inference failed ({type(exc).__name__})") from None
-        turns = validate_turns(raw, duration_ms=pcm.duration_ms)
-        return align_turns_to_spans(turns, segments)
+        return validate_turns(raw, duration_ms=pcm.duration_ms)
 
 
 def build_sherpa_onnx_diarizer(options: SherpaOnnxOptions, module: ModuleType | Any | None = None) -> SherpaOnnxDiarizer:
