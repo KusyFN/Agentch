@@ -155,6 +155,8 @@ With that directory, the client records version IDs superseded by edits or erasu
 
 The client also [checks individual quotes](docs/operations.md#checking-edits-in-a-restored-feed) against observed edits and erasures. If the recording version changes after a clock correction or a revised quote has the same revision number on a different version, sync again before using the affected answer.
 
+After you enable summaries or reminder previews, keep using the same reader directory. A plain `sync-once` also checks existing task history and drops saved days that quote withdrawn evidence. It does not fetch new briefs or run a preview. If it reports `history=failed`, [check the local files and task history](docs/operations.md#checking-task-history) before resuming.
+
 ### What do I need to do?
 
 Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation.

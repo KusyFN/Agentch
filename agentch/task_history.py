@@ -13,7 +13,7 @@ from agentch.db import transaction
 from agentch.feed_reader import SyncError, private_connection
 from agentch.task_progress import task_key
 
-_DB = "task-progress.sqlite3"
+TASK_HISTORY_DB = "task-progress.sqlite3"
 _SCHEMA = """CREATE TABLE IF NOT EXISTS observed (
     key TEXT PRIMARY KEY, generation INTEGER NOT NULL, cancellation INTEGER NOT NULL, state_id TEXT NOT NULL)"""
 _PAGE_SIZE = 200
@@ -80,7 +80,7 @@ def refresh_task_history(directory: Path, api: httpx.Client, token: str) -> None
             after = row["task_id"]
         if cursor is not None and (type(cursor) is not int or not rows or cursor != after):
             raise SyncError("invalid task progress cursor")
-        with private_connection(directory, _DB) as conn, transaction(conn):
+        with private_connection(directory, TASK_HISTORY_DB) as conn, transaction(conn):
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if tables - {"observed"}:
                 raise SyncError("not a task progress database")
@@ -103,7 +103,7 @@ def check_task_page(directory: Path, page: Row, groups: tuple[str, ...]) -> None
         expected = {t["task_id"]: task_key(t["source"]["recording_id"], t["task_id"]) for t in tasks}
         if len(expected) != len(tasks):
             raise SyncError("unexpected duplicate task")
-        with private_connection(directory, _DB, read_only=True) as conn:
+        with private_connection(directory, TASK_HISTORY_DB, read_only=True) as conn:
             for row in stamps:
                 _validate(row)
                 if expected.pop(row["task_id"], None) != row["key"]:

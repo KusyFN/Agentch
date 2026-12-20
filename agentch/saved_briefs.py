@@ -19,9 +19,9 @@ import httpx
 
 from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
 from agentch.db import transaction
-from agentch.feed_reader import FeedReader, SyncError, private_connection, recording_key
+from agentch.feed_reader import FeedReader, SyncError, private_connection, reader_file_exists, recording_key
 from agentch.source_history import MAX_COUNTER
-from agentch.task_history import TaskConflict, check_task_page, refresh_task_history
+from agentch.task_history import TASK_HISTORY_DB, TaskConflict, check_task_page, refresh_task_history
 
 _DB = "summaries.sqlite3"
 Citation = tuple[str, int, int | None]  # recording ID, segment ID, latest revision (including a clear)
@@ -183,24 +183,54 @@ class SavedBriefs:
             raise InvalidOverview
         return response.json()
 
+    def _save(self, conn: sqlite3.Connection, saved: dict[str, str]) -> None:
+        payload = json.dumps(saved, ensure_ascii=False)
+        conn.execute("INSERT OR REPLACE INTO snapshot VALUES (1,?,?)", (payload, self._tag(payload)))
+
+    def _publish_withdrawals(self, reader: FeedReader) -> None:
+        # A later API failure must not roll back an edit or erasure the feed
+        # confirmed. MCP never needs the feed token or transcript replica.
+        with _open(self._directory, read_only=False) as conn, transaction(conn):
+            conn.execute(_SCHEMA)
+            conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE IF NOT EXISTS erased_recordings (key TEXT PRIMARY KEY)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS citation_history (
+                         key TEXT PRIMARY KEY, version TEXT NOT NULL, clock_changed INTEGER NOT NULL,
+                         revisions TEXT NOT NULL)""")
+            conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
+            conn.executemany("INSERT OR IGNORE INTO erased_recordings VALUES (?)",
+                             ((k,) for k in reader.erased_recordings()))
+            conn.executemany("INSERT OR REPLACE INTO citation_history VALUES (?,?,?,?)", reader.citation_history())
+            conn.execute("DELETE FROM citation_history WHERE key IN (SELECT key FROM erased_recordings)")
+
+    def maintain_history(self, reader: FeedReader, *, preview: bool) -> None:
+        """Keep prior opt-ins current without fetching briefs or recording any mock delivery."""
+        has_briefs = reader_file_exists(self._directory, _DB)
+        if has_briefs:
+            self._publish_withdrawals(reader)
+            # Keep the stops even if this is an unreadable or wrongly scoped
+            # snapshot. Never re-sign another credential's cached excerpts.
+            with _open(self._directory, read_only=False) as conn, transaction(conn):
+                _, saved = self._load(conn)
+                retained = {}
+                for key, raw in saved.items():
+                    try:
+                        _check_retirements(conn, json.loads(raw))
+                    except InvalidOverview:
+                        continue
+                    retained[key] = raw
+                if len(retained) != len(saved):
+                    self._save(conn, retained)
+        has_tasks = reader_file_exists(self._directory, TASK_HISTORY_DB)
+        if has_briefs and not has_tasks:
+            raise SyncError("missing task history; reconcile before refreshing summaries")
+        if preview or has_tasks:
+            refresh_task_history(self._directory, self._api, self._token)
+
     def refresh(self, reader: FeedReader) -> dict[str, int]:
         """Serialize overlapping polls on the client file. No writer lock on the API archive."""
         try:
-            # Publish withdrawals independently. A failure reading either day must not
-            # roll back a retirement the feed has already confirmed. MCP never needs
-            # the feed token or access to the separate transcript replica.
-            with _open(self._directory, read_only=False) as conn, transaction(conn):
-                conn.execute(_SCHEMA)
-                conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
-                conn.execute("CREATE TABLE IF NOT EXISTS erased_recordings (key TEXT PRIMARY KEY)")
-                conn.execute("""CREATE TABLE IF NOT EXISTS citation_history (
-                             key TEXT PRIMARY KEY, version TEXT NOT NULL, clock_changed INTEGER NOT NULL,
-                             revisions TEXT NOT NULL)""")
-                conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
-                conn.executemany("INSERT OR IGNORE INTO erased_recordings VALUES (?)",
-                                 ((k,) for k in reader.erased_recordings()))
-                conn.executemany("INSERT OR REPLACE INTO citation_history VALUES (?,?,?,?)", reader.citation_history())
-                conn.execute("DELETE FROM citation_history WHERE key IN (SELECT key FROM erased_recordings)")
+            self._publish_withdrawals(reader)
             refresh_task_history(self._directory, self._api, self._token)
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 try:
@@ -220,8 +250,7 @@ class SavedBriefs:
                     raise InvalidOverview
                 for page in pair:
                     _check_retirements(conn, page)
-                payload = json.dumps(saved, ensure_ascii=False)
-                conn.execute("INSERT OR REPLACE INTO snapshot VALUES (1,?,?)", (payload, self._tag(payload)))
+                self._save(conn, saved)
                 return {"saved": len(saved), "uncacheable": 2 - len(saved),
                         "validated": sum(page["retrieval"] == "saved" for page in pair)}
         except TaskConflict:
