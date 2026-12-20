@@ -107,20 +107,21 @@ The gate writes nothing and changes no threshold.
 
 These checks narrow the race with archive writes. They do not make the store and the main database atomic: an
 intent that ends after the second check is not seen by a caller that already holds the candidate. A refused
-reference keeps blocking every candidate until the store ends it, and no stop for ended intents exists yet.
+reference keeps blocking every candidate until the store ends it. Use
+[`purge-references --include-ended`](voice-reference-pilot.md#7b-remove-expired-or-ended-references)
+to preview the affected references before applying stops.
 `StoreAuthorizedReferenceSource` without a gate still skips this check.
 
 ## Remaining gaps
 
-- **Intent revocation after enrollment is only checked, not applied.** The archive gate above refuses a candidate
-  while a reference's intent is ended, but nothing tombstones that reference in the store or publishes a stop
-  through the witness. Separate retention-consent revocations are enforced by the witness.
+- Archive edits and individual stops are separate operations. An operator must publish the stop before restoring
+  an older archive. The witness still enforces revocations of retention consent independently.
 - **Intent reuse is detected only from this store's rows.** A store rebuilt from nothing has no rows. The old
   consent stays stopped through the witness, but a new consent could then enroll the old intent again.
 - No production caller, setting or opt-in flow. Wiring this into the service needs its own review and its own
   default-off persistence setting, as the reuse policy requires.
 - The maximum period of consent B is still an open question, so only an expiry in the future is required.
-- Key management, calibration and stops for unlink, reassignment or erasure are not implemented.
+- Production key management and calibration are still open.
 
 ## Tests
 

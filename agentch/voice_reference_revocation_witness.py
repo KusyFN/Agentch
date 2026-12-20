@@ -341,16 +341,18 @@ class RevocationWitness:
     # --- publication ----------------------------------------------------------------------------------------------
 
     def publish_reference_ends(
-        self, entries: tuple[tuple[str, EndedReason], ...], *, expected_head: LedgerCheckpoint
+        self, entries: tuple[tuple[str, EndedReason], ...], *, expected_head: LedgerCheckpoint, not_before_ms: int = 0
     ) -> tuple[ReferenceEndStop, ...]:
         """Permanently stop 1..500 distinct references together, in the caller's order.
 
-        The operator first selects terminal references under the pilot lock. A stale plan or an id
+        The operator first selects terminal references at or before ``not_before_ms``. A stale plan or an id
         already stopped individually aborts the entire publication. After a lost answer, replay and
         select again from the remaining live references. A consent revocation always uses its own API.
         """
         if not _checkpoint_is_well_formed(expected_head):
             raise ValueError("expected_head must be a well-formed LedgerCheckpoint")
+        if not _is_ms(not_before_ms):
+            raise ValueError("not_before_ms must be a non-negative integer")
         if not isinstance(entries, tuple) or not 1 <= len(entries) <= PROPOSED_MAX_REFERENCES_TOTAL:
             raise ValueError("invalid number of reference ends")
         seen = set()
@@ -365,6 +367,8 @@ class RevocationWitness:
         with self._transaction("BEGIN IMMEDIATE"):
             head = self._verify()
             published_at_ms = self._publication_time(head, expected_head, len(entries))
+            if published_at_ms < not_before_ms:
+                raise WitnessClockError("witness clock moved backwards after selection")
             if self._journal == _CONSENT_JOURNAL:
                 for _, _, statement in _END_OBJECTS:
                     self._conn.execute(statement)

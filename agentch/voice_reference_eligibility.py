@@ -78,6 +78,7 @@ MAX_TOMBSTONES = 100_000
 
 EndedReason = Literal[
     "erased",
+    "intent_ended",
     "unlinked",
     "reassigned",
     "profile_withdrawn",
