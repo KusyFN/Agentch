@@ -97,7 +97,7 @@ def _recall_excerpt(
 def recall_day(
     response: Response,
     day: str = Query(default="今日", max_length=10),
-    view: Literal["timeline", "brief"] = Query(default="timeline"),
+    view: Literal["timeline", "brief", "highlights"] = Query(default="timeline"),
     q: str | None = Query(default=None, min_length=1, max_length=200),
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
     limit: int = Query(default=40, ge=1, le=100),
@@ -122,6 +122,8 @@ def recall_day(
         raise api_error(422, "invalid_version_scope", "Only the first overview page supports validation.")
     if view == "brief" and (offset or terms):
         raise api_error(422, "invalid_brief_scope", "Use the timeline for paging or topic searches.")
+    if view == "highlights" and (offset or not terms):
+        raise api_error(422, "invalid_highlight_scope", "Highlights require a topic without an offset.")
     body: dict[str, Any] = {
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "day": calendar_day.isoformat(), "timezone": daily_recall.JST.key,
@@ -129,7 +131,8 @@ def recall_day(
     }
     scan = daily_recall.DayScan(start, end)
     brief = DayBrief(start, limit) if view == "brief" else None
-    if brief is not None:
+    highlights = daily_recall.TopicHighlights(limit, terms) if view == "highlights" else None
+    if brief is not None or highlights is not None:
         body["view"] = view
     results = []
     matched = 0
@@ -146,6 +149,11 @@ def recall_day(
             if brief is not None:
                 brief.consider(row)
                 continue
+            if highlights is not None:
+                highlights.consider(
+                    row["segment_id"], row["occurred_at_ms"] + row["chunk_start_ms"], hit, row["text"],
+                )
+                continue
             matched += 1
             if not offset < matched <= offset + limit:
                 continue
@@ -157,6 +165,12 @@ def recall_day(
             ]
             body["eligible_segments"] = brief.eligible
             body["omitted_segments"] = brief.eligible - len(results)
+        if highlights is not None:
+            selected = highlights.selected()
+            chosen = queries.selected_segments(conn, [item.segment_id for item in selected])
+            results = [_recall_excerpt(chosen[item.segment_id], item.match, versions) for item in selected]
+            body["eligible_segments"] = highlights.eligible
+            body["omitted_segments"] = highlights.eligible - len(results)
     return {
         **body, "version": version, "unchanged": False, "results": results,
         "ambiguous_segments": scan.ambiguous_segments, "next_offset": offset + limit if matched > offset + limit else None,

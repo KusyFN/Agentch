@@ -107,8 +107,9 @@ quote remains available via its citation. The answer normalizes whitespace and b
 There are at most eight quotations per answer. `answered` indicates available evidence,
 `no_evidence` means this read found none, and `partial` signals omissions, truncated
 quotes or ambiguous midnight windows. When `more` is present, call its tool with the
-supplied arguments. For a sampled brief, it starts the full timeline from the beginning
-on the returned ISO day. For other pages it continues after the displayed entries.
+supplied arguments. For a sampled brief or topic answer, it starts at the beginning of
+the timeline on the returned ISO day, preserving the topic and any recording filter.
+For other pages it continues after the displayed entries.
 Resolve a truncated quote with `get_segment_context` using its recording and segment IDs.
 Absence from a sample or from a search does not establish that an event did not happen.
 
@@ -154,6 +155,16 @@ completion. Distinguish the speaker, any confirmed identity and the person actin
   `related` expands a limited set of purchase expressions including negative reports.
   `context` adds at most one adjacent segment per side within five minutes in that recording.
   These leads do not confirm a store name, a specific purchase or semantic equivalence.
+- To see both ends of a busy topic in one read, use `view=highlights` with `q`, for example
+  `{"day":"昨日","q":"ソラマードで牛乳買った？","view":"highlights","limit":8}`. The sample
+  favors early and late matches, explicit purchase outcomes and reports naming the item
+  over plain neighbors. It orders selected quotes by the start of their speech windows.
+  Adjacent reports naming the planned item can appear as `later_item` in both search views.
+  A bare neighbor still has the `context` label. `eligible_segments` counts matching leads,
+  including neighbors, and `omitted_segments` counts leads outside the sample. The sample
+  has no continuation offset or version. Use the default timeline with the same query
+  for a full walk. The MCP reader can sample a complete, unabridged, validated overview
+  with a matching scope. Otherwise it requests a fresh sample from the API.
 - A matching Japanese plan with an explicit item can surface later statements without the
   store name. `later_item` repeats the item's wording and can report success or failure.
   `later_unspecified` is a short remark without an item. Never use it to assign a purchase

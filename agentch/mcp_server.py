@@ -136,7 +136,8 @@ TOOLS = (
         name="recall_day",
         description=(
             "Cited daily excerpts in Japan time. Validates saved evidence before reuse. Use view=brief without "
-            "q or offset to sample the whole day. Use the default timeline to page or pass topic terms for "
+            "q or offset to sample the whole day. Use view=highlights with q to sample early and later matches. "
+            "Use the default timeline to page or pass topic terms for "
             "related speech with adjacent context. A later_item quote names the planned item. A later_unspecified "
             "quote names none. Neither confirms the same actor, item or store. Variants and context are leads only. "
             "Use the returned ISO day for paging. Omits unknown times and counts ambiguous midnight segments."
@@ -145,7 +146,7 @@ TOOLS = (
             "type": "object",
             "properties": {
                 "day": {"type": "string", "description": "今日 (default), 昨日, or YYYY-MM-DD in Asia/Tokyo"},
-                "view": {"type": "string", "enum": ["timeline", "brief"]},
+                "view": {"type": "string", "enum": ["timeline", "brief", "highlights"]},
                 "q": {"type": "string", "minLength": 1, "maxLength": 200},
                 "recording_id": {"type": "string", "pattern": _RECORDING_ID.pattern},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
