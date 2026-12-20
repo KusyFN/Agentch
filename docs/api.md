@@ -85,6 +85,15 @@ Use one of these argument shapes.
 | `{"question":"あの会話で誰が何を言った？","recording_id":"rec_…"}` | Reads that recording directly. Unknown time stays unknown. Adding a day restricts it to speech on that day. |
 | `{"question":"自分がやることは？"}` | Uses the [priority sample](#personal-promises) of current open owner promises, without a date filter. Accepted and pending items have separate headings and omission counts. |
 
+The single line `昨日の予算の話で誰が何を言った？` is equivalent to passing
+`day="昨日"` and `topic="予算"` with the conversation question. Other examples
+include `今日、予算について誰が何を話した？`, `昨日は何があった？` and
+`自分のやることは？`. Supply a single date. A generic reference such as
+`昨日の会議で誰が何を言った？` still needs a topic or recording ID. Conflicting
+explicit and inline filters cause an error before any read. The keyword may
+match several conversations. Use a recording ID to narrow the scope.
+To use an older client, pass the date and topic explicitly as in the table.
+
 Use the actual recording ID from a citation. The underlying `get_transcript` tool and
 `GET /v1/recordings/{recording_id}/segments` accept `include_evidence=true` to include
 the trusted `recorded_at` (null if unknown) and each segment's `confirmed_person`

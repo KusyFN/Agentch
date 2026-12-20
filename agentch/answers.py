@@ -22,13 +22,40 @@ Read = Callable[[str, Page], Page]
 _MAX_QUOTES = 8
 _DISPLAY = str.maketrans("「」［］", "『』〔〕", "".join(chr(c) for c in range(128, 160)))
 _DAY = re.compile(r"今日|昨日|[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_OVERVIEW = re.compile(r"(?:何を?(?:した|しましたか|してた|していた)|出来事|まとめ|振り返り)")
-_CONVERSATION = re.compile(r"(?:あの会話で|この会話で)?誰が何を?(?:言った|話した|言いましたか|話しましたか)")
-_TASKS = {"自分がやることは", "私がやることは", "自分のタスクは", "私のタスクは", "やることは"}
+_OVERVIEW = re.compile(
+    r"(?:(?:何を?(?:した|しましたか|してた|していた)|何があった|どんな一日だった)(?:っけ|の)?"
+    r"|(?:出来事|まとめ|振り返り)(?:を教えて)?)"
+)
+_CONVERSATION = re.compile(
+    r"誰が(?:何を?(?:言った|話した|言いましたか|話しましたか)|(?:何と|何て|なんて)(?:言ってた|言っていましたか))"
+    r"(?:っけ|の)?$"
+)
+_GENERIC_SCOPE = re.compile(r"(?:あの|その|この)?(?:会話|会議|話|件|打ち合わせ)(?:で|について)")
+_SUBJECT = re.compile(r"(.+?)(?:の(?:会話|会議|話|件|打ち合わせ)で|について|で)")
+_TASKS = re.compile(
+    r"(?:(?:(?:自分|私)[がの])?やること|(?:自分|私)の(?:タスク|todo))"
+    r"(?:は(?:何だっけ)?|を教えて)"
+)
 _LEADS = {
     "context": "前後の発言", "variant": "似た表現", "related": "関連する発言",
     "later_item": "後の発言", "later_unspecified": "後の発言・品物は不明",
 }
+
+
+def _conversation_topic(lead: str) -> str | None:
+    """An empty topic needs an explicit filter. An unclear scope must never broaden the read."""
+    lead = lead.rstrip(" 、,")
+    if not lead or _GENERIC_SCOPE.fullmatch(lead):
+        return ""
+    subject = _SUBJECT.fullmatch(lead)
+    if not subject or _DAY.search(lead):
+        return None
+    value = subject[1].strip()
+    if value.startswith("「") and value.endswith("」"):
+        value = value[1:-1].strip()
+    if not value or any(c in value for c in "「」?。"):
+        return None
+    return value
 
 
 def _request(args: Page) -> tuple[str, Page] | None:
@@ -36,7 +63,7 @@ def _request(args: Page) -> tuple[str, Page] | None:
         raise ValueError("unsupported filter")
     if any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in args.values()):
         raise ValueError("invalid question or filter")
-    question = normalize_for_search(args["question"].strip())
+    question = normalize_for_search(args["question"].strip()).removesuffix("。").strip()
     day = args.get("day")
     if day is not None and not _DAY.fullmatch(day):
         raise ValueError("invalid date")
@@ -45,9 +72,16 @@ def _request(args: Page) -> tuple[str, Page] | None:
         if day is not None and day != prefix.group():
             raise ValueError("conflicting dates")
         day = prefix.group()
-        question = question[prefix.end():].lstrip(" 、,")
-        if question.startswith("は") or question.startswith("の") and _OVERVIEW.fullmatch(question[1:].rstrip("?")):
-            question = question[1:].lstrip(" 、,")
+        question = question[prefix.end():]
+        # Only a particle attached to the date can be removed. In
+        # 今日、はさみの件で and 今日、のりの件で the first kana names the item.
+        if question.startswith("は"):
+            question = question[1:]
+        elif question.startswith("の"):
+            rest = question[1:].strip().removesuffix("?").strip()
+            if _OVERVIEW.fullmatch(rest) or _CONVERSATION.search(rest):
+                question = question[1:]
+        question = question.lstrip(" 、,")
     if day and day not in ("今日", "昨日"):
         date.fromisoformat(day)
     recording_id = args.get("recording_id")
@@ -55,12 +89,20 @@ def _request(args: Page) -> tuple[str, Page] | None:
         raise ValueError("invalid recording id")
     topic = args.get("topic")
     phrase = question.removesuffix("?").strip()
-    if phrase in _TASKS:
+    if _TASKS.fullmatch(phrase):
         if day or topic or recording_id:
             raise ValueError("personal tasks are an open list, not a dated recording")
         return "list_my_tasks", {"view": "priorities", "limit": _MAX_QUOTES}
     scope = {"recording_id": recording_id} if recording_id else {}
-    if _CONVERSATION.fullmatch(phrase):
+    conversation = _CONVERSATION.search(phrase)
+    if conversation:
+        inline = _conversation_topic(phrase[:conversation.start()])
+        if inline is None:
+            return None
+        if inline:
+            if topic and normalize_for_search(topic.strip()) != inline:
+                raise ValueError("conflicting topics")
+            topic = inline
         if recording_id and not day and not topic:
             return "get_transcript", {**scope, "include_evidence": True, "view": "conversation", "limit": _MAX_QUOTES}
         if not day or not (recording_id or topic):
