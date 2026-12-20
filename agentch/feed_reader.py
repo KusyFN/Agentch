@@ -45,6 +45,24 @@ _SCHEMA = (
 )
 
 
+def _check_directory(directory: Path) -> None:
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SyncError("reader directory must be private and owned by this user")
+
+
+def reader_file_exists(directory: Path, filename: str) -> bool:
+    """Probe optional state without creating it. A broken link must still trigger an open and refusal."""
+    try:
+        _check_directory(directory)
+        (directory / filename).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise SyncError("reader storage unavailable") from None
+
+
 @contextmanager
 def private_connection(directory: Path, filename: str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """Client-only SQLite file in an owner-only directory. Caller owns schema and transactions."""
@@ -53,9 +71,7 @@ def private_connection(directory: Path, filename: str, *, read_only: bool = Fals
     try:
         if not read_only:
             directory.mkdir(mode=0o700, exist_ok=True)
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise SyncError("reader directory must be private and owned by this user")
+        _check_directory(directory)
         path = directory / filename
         flags = os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)

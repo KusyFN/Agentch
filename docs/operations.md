@@ -114,7 +114,7 @@ Only the poll writes `summaries/summaries.sqlite3`. Like the transcript replica,
 contains **plaintext**. A local integrity tag binds both days to the API URL and read
 credential. It does not encrypt them. Only the default 40-excerpt briefs for 今日 and
 昨日 can persist. No queries, custom recording views or bearer tokens are saved.
-The poll checks both days even without new completions, retries the pair once if
+The poll with `--refresh-summaries` checks both days even without new completions, retries the pair once if
 midnight intervenes and commits them together. It replaces unversioned days with
 no saved entry. No scheduler is installed.
 
@@ -174,10 +174,12 @@ the next poll and stopped returning erased text. This does not test a hosted ass
 ### Restoring a server with a surviving reader
 
 Upgrade the server and run `sync-once --refresh-summaries` before enabling the new
-MCP client. Each successful feed poll with that option first copies the reader's
+MCP client. Once the brief store exists, each successful feed poll copies the reader's
 retired version IDs and the recording tags of erased transcripts to a local index
 in the summaries directory. This commit
-survives a failure to refresh either day. The index contains no transcript text.
+survives a failure to refresh either day. Without the refresh option, the poll
+discards any day containing a withdrawn quote and leaves unaffected days in place.
+It makes no daily recall requests. The index contains no transcript text.
 Keep both private client stores separate from server backups. Refresh from the
 reader again if either step fails or the process stops between commits.
 
@@ -255,6 +257,17 @@ The client stores opaque task keys, two counters and state IDs in the private
 `summaries/task-progress.sqlite3` file. A preview without summary refresh does
 not save any daily quotes. Standalone library previews keep an independent file
 beside their mock receipts. Keep the same directory on every retry.
+
+Once this file exists, even a plain `sync-once` checks task progress. A new plain
+reader makes no such request and creates neither optional file. Without
+`--refresh-summaries`, a failure to update existing history sets `history` to
+`failed`, returns exit code 1 and holds any requested preview. The `sync` field
+still describes the independent transcript commit. With the refresh option,
+check for `summaries=null`. If the task file is missing beside a brief store,
+stop answering and restore the missing history from a trusted copy. If upgrading
+from before task history existed, reconcile outstanding tasks independently
+before opting in with `--refresh-summaries`. Never initialize a new file just
+to bypass a missing cancellation. See `tests/test_existing_reader_history.py`.
 
 - Each validated page commits independently. Later page failure keeps earlier
   observations. Retry the full poll. A failed requested summary refresh also holds

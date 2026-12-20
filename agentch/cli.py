@@ -540,23 +540,24 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
             print(f"sync failed: {exc}", file=sys.stderr)
             changes = None
         history = args.reader_dir / "summaries"
-        if args.refresh_summaries and changes is not None:
+        history_failed = False
+        if changes is not None:
             from agentch.saved_briefs import SavedBriefs
 
+            saved = SavedBriefs(history, api, read_token)
             try:
-                summaries = SavedBriefs(history, api, read_token).refresh(reader)
+                if args.refresh_summaries:
+                    summaries = saved.refresh(reader)
+                else:
+                    saved.maintain_history(reader, preview=args.preview_reminders)
             except SyncError as exc:
-                print(f"summary refresh failed: {exc}", file=sys.stderr)
-        # Both opt-in modes use the same task observations across restarts. A failed
-        # requested refresh cannot be bypassed by also asking for a reminder preview.
-        refreshed = not args.refresh_summaries or summaries is not None
-        if args.preview_reminders and changes is not None and intake is not None and refreshed:
+                history_failed = True
+                phase = "summary refresh" if args.refresh_summaries else "reader history"
+                print(f"{phase} failed: {exc}", file=sys.stderr)
+        if args.preview_reminders and changes is not None and intake is not None and not history_failed:
             from agentch.reminder_preview import preview
-            from agentch.task_history import refresh_task_history
 
             try:
-                if not args.refresh_summaries:
-                    refresh_task_history(history, api, read_token)
                 result = preview(api, read_token, reader, args.reader_dir / "preview",
                                  prepared_history=history, clock=utc_now)
                 preview_status = {"recorded": result.recorded, "duplicates": result.duplicates}
@@ -574,10 +575,11 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         "removed": len(changes.removed) if changes else None,
         "rewound": changes.rewound if changes else None,
         "intake": intake,
+        **({"history": "failed"} if history_failed and not args.refresh_summaries else {}),
         **({"preview": preview_status} if args.preview_reminders else {}),
         **({"summaries": summaries} if args.refresh_summaries else {}),
     }))
-    ok = (intake is not None and changes is not None
+    ok = (intake is not None and changes is not None and not history_failed
           and (not args.preview_reminders or preview_status is not None)
           and (not args.refresh_summaries or summaries is not None))
     return 0 if ok else 1
