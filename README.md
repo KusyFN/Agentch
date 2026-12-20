@@ -101,6 +101,12 @@ Notes:
 - In this mode, `speech_ms` (the "kept" figure) means *retained* ms, which includes noise. It is not measured speech.
 - Switching modes affects new preprocessing only. An unfinished pass-1 checkpoint from the other mode is discarded and analysed again. Recordings whose chunks are already registered are never re-chunked or retranscribed.
 
+### Checking long recordings and restarts
+
+The [offline benchmark](docs/worker-restart-benchmark.md) uses 1, 12 or 18 hours of generated tones and a fake provider. For the 18 h input, `AGENTCH_VAD_MODE=preserve` kept all 108 quiet test tones. The default energy mode missed all 108. These measurements exclude the Watch, real speech, the network and cloud inference.
+
+After a restart during WAV writing, the worker reuses the analysis and rewrites the interrupted file from the start. It skips chunks whose results have been saved and holds uncertain requests for operator review.
+
 ### MCP
 
 ```sh
