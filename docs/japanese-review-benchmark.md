@@ -24,6 +24,21 @@ done
 ```
 
 The `generated_review` line reports counts, time, memory and the final offset.
+Two example recordings are enrolled by default. To compare the allowed counts
+on the same one-hour speech, use the following after setting both model paths.
+
+```sh
+for count in 2 3 4 5
+do
+  AGENTCH_EVAL_SPEAKER_CLI=1 AGENTCH_EVAL_LONG_REVIEW_HOURS=1 \
+    AGENTCH_EVAL_REVIEW_REFERENCES="$count" \
+    python -m pytest -s -q tests/test_voice_review_models.py -k restarting_local
+done
+```
+
+Every example uses a separate generated recording, simulated confirmation and
+intent. The test verifies the number of encrypted references before and after
+review. No probe can add a reference. The pilot limits each person to five.
 The long test never uses the operator's archive or pilot files. Stop running the
 test to roll back. Keep any leftover pytest directory private and remove only
 your own disposable test data.
@@ -33,7 +48,7 @@ your own disposable test data.
 - The ten-minute fixture places one Japanese synthetic utterance five seconds
   into each minute. It repeats the same ten lines to cover the entire timeline.
   The first four use the enrolled voice reading different phrases from its
-  two examples. The next four are unenrolled voices. The ninth mixes two
+  examples. The next four are unenrolled voices. The ninth mixes two
   voices and the last attenuates the enrolled voice to −58 dBFS RMS.
 - The real streaming worker uses the preserve mode, captures WAV commitments
   and sends only retained intervals to a local fake provider. A check requires
@@ -56,7 +71,8 @@ your own disposable test data.
 
 ## Local observations
 
-Mac arm64, Python 3.12.13, FFmpeg 9.0.2, sherpa-onnx 1.13.7. One measured run per duration.
+Mac arm64, Python 3.12.13, FFmpeg 9.0.2, sherpa-onnx 1.13.7. The following tables
+show one measured run per duration with two reference recordings.
 
 | Hours | Delivered | Retained seconds | Worker s | Worker peak MiB | FFmpeg peak MiB | Review s before + after restart | Review peak MiB before / after |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -74,6 +90,39 @@ Every quiet line yielded a segment but no identity suggestion. The worker made
 one fake request per delivered segment. The restart interrupted review only.
 No transcript or confirmation changed during the replay. In the 18 h run the
 last window ended 64752.27 s after the recording began.
+
+## Additional examples on the same timeline
+
+On a second series of one-hour replays we changed only the set of confirmed
+examples. The first two phrases stayed fixed. We added one new clip at a time
+in the order used by the [short experiment](speaker-screen.md#changing-the-number-of-confirmed-examples).
+Each trial had 60 windows, 24 of them clean and from the enrolled voice.
+
+| Examples | Correct | Missed | Wrong / other or mixed | Suggested / quiet | Recomputed | Duplicate deliveries |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 6 | 18 | 0 / 30 | 0 / 6 | 8 | 0 |
+| 3 | 0 | 24 | 0 / 30 | 0 / 6 | 8 | 0 |
+| 4 | 6 | 18 | 0 / 30 | 0 / 6 | 8 | 0 |
+| 5 | 6 | 18 | 0 / 30 | 0 / 6 | 8 | 0 |
+
+The extra reference phrases did not improve this one-hour fixture. All three
+extra examples came from the same synthetic voice. More examples can change
+the average agreement among references as well as the match to the query.
+
+Run the first loop with `AGENTCH_EVAL_REVIEW_REFERENCES=4` to repeat the
+four-example condition for all durations. The following measurements used
+the same Mac and versions as above. Some offline tests ran concurrently on
+the host. The timing differences between runs do not measure a speedup.
+
+| Hours | Worker s | Worker peak MiB | FFmpeg peak MiB | Review s before + after restart | Review peak MiB before / after | Missed clean | Wrong / other or mixed |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.887 | 46.05 | 13.92 | 2.928 + 4.927 | 371.92 / 373.95 | 18 / 24 | 0 / 30 |
+| 12 | 9.861 | 73.66 | 13.88 | 3.088 + 79.309 | 364.92 / 375.78 | 216 / 288 | 0 / 360 |
+| 18 | 15.937 | 88.33 | 13.89 | 3.061 + 132.670 | 373.53 / 373.86 | 324 / 432 | 0 / 540 |
+
+The four-example runs delivered 60, 720 and 1,080 windows in order. Each run
+recomputed eight and delivered zero duplicates. All quiet windows survived at
+their original positions without an identity suggestion.
 
 These repeated lines are a load test. They do not estimate false-positive or
 false-negative rates on independent recordings. A missed match remains unknown,
