@@ -51,6 +51,11 @@ Auday documents a batch export as a ZIP with one M4A file per hour. It documents
 - Members are streamed one at a time into a private (0700) temporary directory under a generated name, then removed. Archive paths are never used on disk.
 - The command prints a JSON receipt (sanitized member names, status, reason, SHA-256, `recording_id`, `time_basis`) and exits 1 if any member failed or was rejected, or 2 if the mapping file is invalid. A 401/403 stops the import.
 
+An upload receipt covers the file transfer. Check the job status before relying on
+the transcript. A damaged audio file inside an intact ZIP can pass extraction and
+fail later at the worker. Check `intake_status` for a failed job and avoid another
+upload of the same bytes. See the [compressed audio checks](validation-gaps.md#compressed-audio-and-original-offsets).
+
 This is a manual fallback. It does not show that Auday works unattended or that a physical device is compatible (see [auday-validation.md](auday-validation.md)).
 
 ## Daily reads for Dot and Duet
