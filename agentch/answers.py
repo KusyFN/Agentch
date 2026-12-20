@@ -14,6 +14,7 @@ from typing import Any
 
 from agentch.daily_recall import JST, purchase_question
 from agentch.day_brief import DayBrief
+from agentch.quote_source import checked_quote, checked_source
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, build_snippet, clean_text, normalize_for_search
 from agentch.timeutil import local_day_bounds_ms, parse_aware_timestamp, to_ms
 
@@ -163,24 +164,6 @@ def _speaker(speaker: Page, person: Page | None, recording_number: int) -> str:
     return f"録音{recording_number}の話者{speaker['label']}{name}"
 
 
-def _source(citation: Page, recorded_at: str | None, window: Page, revision: str | None) -> Page:
-    rid, sid = citation["recording_id"], citation["segment_id"]
-    start, end = citation["start_ms"], citation["end_ms"]
-    expected = f"agentch:{rid}/segments/{sid}"
-    if (not re.fullmatch("rec_[0-9a-f]{32}", rid) or type(sid) is not int or sid < 1 or not 0 <= start < end
-            or citation["ref"] != f"{expected}@{start}-{end}ms"
-            or revision is not None and not re.fullmatch(rf"{expected}/revisions/[1-9][0-9]*", revision)):
-        raise ValueError("invalid citation")
-    if recorded_at is not None:
-        _moment(recorded_at)
-    if window["start"] is not None or window["end"] is not None:
-        if recorded_at is None or not _moment(recorded_at) <= _moment(window["start"]) < _moment(window["end"]):
-            raise ValueError("invalid speech window")
-    return {"ref": citation["ref"], "recording_id": rid, "segment_id": sid,
-            "start_ms": start, "end_ms": end, "recorded_at": recorded_at,
-            "spoken_within": window, "evidence_ref": revision}
-
-
 def _deadline_label(due: Page, today: date) -> str:
     if due["date"] is None:
         return "期限不明"
@@ -221,7 +204,7 @@ def _task_lines(page: Page, sources: list[Page]) -> list[str]:
                 or not (history["latest_revision_ref"] or "").endswith(f"/revisions/{latest}")
             ):
                 raise ValueError("unreviewed evidence")
-            evidence = _source(src, src["recorded_at"], src["spoken_within"], history["latest_revision_ref"])
+            evidence = checked_source(src, src["recorded_at"], src, history["latest_revision_ref"])
             sources.append({**evidence, "task_id": item["task_id"], "review": state, "speaker": item["source_speaker"]})
             deadline = _deadline_label(item["due"], today)
             recorded = src["recorded_at"]
@@ -251,11 +234,6 @@ def _speech_lines(page: Page, items: list[Page], sources: list[Page]) -> list[st
     lines = []
     recording_numbers: dict[str, int] = {}
     for item in items:
-        transcript = item["transcript"]
-        revision = transcript["evidence_ref"]
-        kind = "human_correction" if revision else "machine_transcript"
-        if transcript["source"] != "current" or transcript["superseded"] or transcript["kind"] != kind:
-            raise ValueError("not current evidence")
         if "segments" in page:
             text, truncated = build_snippet(item["text"], [])
             recorded_at = page["recorded_at"]
@@ -264,7 +242,8 @@ def _speech_lines(page: Page, items: list[Page], sources: list[Page]) -> list[st
             recorded_at = item["recorded_at"]
         speaker, person = item["speaker"], item["confirmed_person"]
         window = item["spoken_within"]
-        source = _source(item["citation"], recorded_at, window, revision)
+        source = checked_quote(item, recorded_at)
+        revision = source["evidence_ref"]
         number = recording_numbers.setdefault(source["recording_id"], len(recording_numbers) + 1)
         if "segments" in page:
             when = _moment(window["start"]).strftime("%Y-%m-%d %H:%M") if window["start"] else "時刻不明"
@@ -407,7 +386,7 @@ def format_answer(answer: Page) -> str:
         recorded = f"録音開始 {_timestamp(recorded_at)}" if recorded_at else "録音時刻不明"
         speech = "発言区間不明"
         if window["start"]:
-            speech = f"発言区間 {_timestamp(window['start'])} ～ {_timestamp(window['end'])}"
+            speech = f"発言区間（文字起こし単位） {_timestamp(window['start'])} ～ {_timestamp(window['end'])}"
         lines.append(f"［{number}］{recorded}　{speech}")
         lines.append(f"    {source['ref']}")
         if source["evidence_ref"]:
