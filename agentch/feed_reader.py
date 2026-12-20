@@ -40,7 +40,7 @@ _SCHEMA = (
 @contextmanager
 def private_connection(directory: Path, filename: str, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     """Client-only SQLite file in an owner-only directory. Caller owns schema and transactions."""
-    if filename not in {"transcripts.sqlite3", "receipts.sqlite3", "summaries.sqlite3"}:
+    if filename not in {"transcripts.sqlite3", "receipts.sqlite3", "summaries.sqlite3", "task-progress.sqlite3"}:
         raise ValueError("invalid reader database name")
     try:
         if not read_only:

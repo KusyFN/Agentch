@@ -165,6 +165,8 @@ Run [`agentch sync-once`](docs/operations.md#one-shot-sync-check) on the loopbac
 
 With [`--preview-reminders`](docs/operations.md#local-reminder-rehearsal), the same command checks accepted owner promises due today or tomorrow in Japan time against current evidence. A local mock recipient counts duplicates. Nothing is sent.
 
+`--refresh-summaries` and `--preview-reminders` keep the same private task counters. If a server restore appears to have lost a completion or cancellation, task reads using that directory and reminder previews are held. Keep the counters and follow the [restore instructions](docs/operations.md#checking-task-history). Unobserved changes and loss of both copies cannot be detected.
+
 A date such as `2027年1月9日` retains the stated year. In “今日の会議の資料を明日までに送ります”, the deadline is tomorrow. When the year is inferred or dates compete, check the quote before treating a date as a deadline.
 
 ## Documentation

@@ -21,6 +21,7 @@ import httpx
 from agentch.daily_memory import DailyMemory, Fetch, InvalidOverview, Page, _cited
 from agentch.db import transaction
 from agentch.feed_reader import FeedReader, SyncError, private_connection
+from agentch.task_history import TaskConflict, check_task_page, refresh_task_history
 
 _DB = "summaries.sqlite3"
 _SCHEMA = """CREATE TABLE IF NOT EXISTS snapshot (
@@ -133,6 +134,7 @@ class SavedBriefs:
                 conn.execute(_SCHEMA)
                 conn.execute("CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)")
                 conn.executemany("INSERT OR IGNORE INTO retired VALUES (?)", ((v,) for v in reader.retired_versions()))
+            refresh_task_history(self._directory, self._api, self._token)
             with _open(self._directory, read_only=False) as conn, transaction(conn):
                 try:
                     _, saved = self._load(conn)
@@ -155,8 +157,16 @@ class SavedBriefs:
                 conn.execute("INSERT OR REPLACE INTO snapshot VALUES (1,?,?)", (payload, self._tag(payload)))
                 return {"saved": len(saved), "uncacheable": 2 - len(saved),
                         "validated": sum(page["retrieval"] == "saved" for page in pair)}
+        except TaskConflict:
+            raise
         except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError, OverflowError, SyncError):
             raise SyncError("daily summaries unavailable") from None
+
+    def check_tasks(self, page: Page, groups: tuple[str, ...]) -> None:
+        try:
+            check_task_page(self._directory, page, groups)
+        except SyncError:
+            raise InvalidOverview from None
 
     def check_sources(self, sources: dict[str, str | None]) -> None:
         """Apply the same local withdrawals to a live response from another quotation tool."""
