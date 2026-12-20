@@ -108,6 +108,29 @@ unfiltered lists, real network traffic, a notification delivery or an assistant 
 CI checks that the work stays bounded with 5,000 extra rows of each kind, without
 requiring a particular wall-clock time.
 
+### Rendering a short Japanese answer
+
+The `answer` case of `AGENTCH_RECALL_BENCHMARK=all python -m pytest -qs tests/test_recall_comparison.py`
+measures the in-process answer composer on the same three questions and eleven quotations
+as the retrieval comparison below. It includes formatting and source checks. The daily
+brief was already saved and complete. The two follow-ups specify the day and a topic.
+Each strategy ran 30 times after one warm-up on macOS arm64 with Python 3.12.13.
+
+| Method on the same build | Reads | Searches | Missing / 11 | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original request sequence | 8 | 2 | 2 | 16.27 | 17.37 |
+| Daily recall, no saved overview | 3 | 3 | 0 | 6.22 | 7.29 |
+| Validated in-memory excerpts | 3 | 0 | 0 | 5.59 | 6.83 |
+| Japanese answers with validated excerpts | 3 | 0 | 0 | 6.04 | 6.34 |
+
+As a control, putting the same test file on a clean export of `40629be` and setting
+`AGENTCH_RECALL_BENCHMARK=legacy` yielded 8 reads, 2 searches, 2/11 missing, median
+16.23 ms and p95 17.79 ms. These are full three-question sample times with TestClient.
+They exclude process startup,
+transport, remote assistants and model latency. Timing is descriptive only. The separate
+`tests/test_japanese_answers.py` checks speaker attribution, overnight recordings, open
+promises, omissions, bad evidence and server restoration.
+
 ### Other search and task limits
 
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.

@@ -20,6 +20,7 @@ from typing import Any, TextIO
 import httpx
 
 from agentch import __version__
+from agentch.answers import answer_question
 from agentch.daily_memory import DailyMemory
 from agentch.saved_briefs import SavedBriefs
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE
@@ -39,7 +40,7 @@ class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
-    to_request: Callable[[dict[str, Any]], tuple[str, dict[str, Any]]]
+    to_request: Callable[[dict[str, Any]], tuple[str, dict[str, Any]]] | None = None
 
 
 def _pick(arguments: dict[str, Any], *names: str) -> dict[str, Any]:
@@ -87,8 +88,8 @@ _DATE = {
 EVIDENCE_RULES = (
     "Evidence rules:\n"
     "1. Dates: a recording date (when it was recorded) differs from a date spoken in it (an event, due date or "
-    "appointment). For 'what was said on <date>', call search_transcripts with literal terms plus from_date/to_date; "
-    "answer from those date-bounded hits. Date filters exclude recordings with unknown recording time: if you also "
+    "appointment). For Japan time use answer_question or recall_day first. For literal search_transcripts in the "
+    "server timezone, pass from_date/to_date and use those date-bounded hits. Date filters exclude unknown recording time: if you also "
     "search without filters, report unknown-time hits separately as 'date unknown', never as on/off that date and "
     "never as a contradiction of the dated hits. Never use received_at (receipt time) as a recording date, and never "
     "treat a spoken date as the date of the conversation.\n"
@@ -100,17 +101,37 @@ EVIDENCE_RULES = (
     "of the same chunk_index, so never treat equal ordinals in different chunks or recordings as one person. "
     "Only confirmed_person (search_confirmed_person) is cross-recording identity: an admin explicitly "
     "linked that speaker slot to that person_id. A null confirmed_person means unconfirmed, not a different person.\n"
-    "3. Tasks: a task candidate is extracted, not confirmed. Only review.state 'accepted' means an admin accepted it; "
-    "'pending' is unreviewed.\n"
+    "3. Tasks: use list_my_tasks for the recording owner's open promises. A task candidate is extracted, not confirmed. "
+    "Only review.state 'accepted' means an admin accepted it; 'pending' is unreviewed.\n"
     "4. Corrections: quote current text by default, using its revision evidence_ref when available; quote the original machine text "
     "or a superseded revision only when explicitly requested, and label it.\n"
-    "5. For 今日 or 昨日 use recall_day in Japan time. For a whole-day overview start with view=brief. "
+    "5. For 今日 or 昨日 use answer_question or recall_day in Japan time. Start a whole-day recall_day with view=brief. "
     "When omitted_segments is positive, search the timeline for specifics. Distinguish a plan from a later report, and the "
     "speaker from the actor. Cite each claim with recorded_at, spoken_within, citation.ref and any correction "
     "evidence_ref. A chunk is a window, never an exact word time. Read past truncated snippets when needed."
 )
 SERVER_INSTRUCTIONS = f"{UNTRUSTED_CONTENT_NOTICE}\n\n{EVIDENCE_RULES}"
 TOOLS = (
+    ToolSpec(
+        name="answer_question",
+        description=(
+            "Return a short Japanese answer with numbered, untrusted quotes and corresponding sources. "
+            "Use 今日何をした？, 昨日何した？, a dated shopping question, 自分がやることは？ or "
+            "あの会話で誰が何を言った？ with a recording_id or a day and topic. Never guess missing context. "
+            "Keep sources with the answer, mention omissions and follow more when needed."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "minLength": 1, "maxLength": 200},
+                "day": {"type": "string", "description": "今日, 昨日 or YYYY-MM-DD in Asia/Tokyo"},
+                "topic": {"type": "string", "minLength": 1, "maxLength": 200},
+                "recording_id": {"type": "string", "pattern": _RECORDING_ID.pattern},
+            },
+            "required": ["question"],
+            "additionalProperties": False,
+        },
+    ),
     ToolSpec(
         name="recall_day",
         description=(
@@ -266,13 +287,14 @@ TOOLS = (
             "type": "object",
             "properties": {
                 "recording_id": {"type": "string"},
+                "include_evidence": {"type": "boolean", "description": "Add recorded_at and confirmed_person."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                 "offset": {"type": "integer", "minimum": 0},
             },
             "required": ["recording_id"],
             "additionalProperties": False,
         },
-        to_request=lambda a: (_recording_path(a, "/segments"), _pick(a, "limit", "offset")),
+        to_request=lambda a: (_recording_path(a, "/segments"), _pick(a, "limit", "offset", "include_evidence")),
     ),
     ToolSpec(
         name="get_segment_context",
@@ -511,11 +533,11 @@ class McpServer:
             "instructions": SERVER_INSTRUCTIONS,
         }
 
-    def _call_tool(self, tool: ToolSpec, arguments: dict[str, Any]) -> dict[str, Any]:
-        try:
-            path, query = tool.to_request(arguments)
-        except ValueError as exc:
-            return _tool_error(str(exc))
+    def _read(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        request = _TOOLS_BY_NAME[name].to_request
+        if request is None:
+            raise ValueError("expected an HTTP read tool")
+        path, query = request(arguments)
 
         def fetch(params: dict[str, Any]) -> dict[str, Any]:
             response = self._client.get(path, params=params, headers={"Authorization": f"Bearer {self._read_token}"})
@@ -524,15 +546,22 @@ class McpServer:
                 raise ValueError("expected a JSON response")
             return response.json()
 
+        if name == "recall_day":
+            return self._daily_memory.recall(fetch, query)
+        if isinstance(self._daily_memory, SavedBriefs) and (name in _QUOTED_PAGES or name in _SINGLE_RECORDING):
+            page = fetch({**query, "include_source_versions": True})
+            return _checked_page(self._daily_memory, name, page, arguments.get("recording_id"))
+        return fetch(query)
+
+    def ask(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return answer_question(arguments, self._read)
+
+    def _call_tool(self, tool: ToolSpec, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
-            if tool.name == "recall_day":
-                payload = self._daily_memory.recall(fetch, query)
-            elif (isinstance(self._daily_memory, SavedBriefs)
-                  and (tool.name in _QUOTED_PAGES or tool.name in _SINGLE_RECORDING)):
-                page = fetch({**query, "include_source_versions": True})
-                payload = _checked_page(self._daily_memory, tool.name, page, arguments.get("recording_id"))
+            if tool.name == "answer_question":
+                payload = self.ask(arguments)
             else:
-                payload = fetch(query)
+                payload = self._read(tool.name, arguments)
         except httpx.HTTPStatusError as exc:
             return _tool_error(f"Agentch API returned HTTP {exc.response.status_code}: {_error_code(exc.response)}")
         except httpx.HTTPError as exc:

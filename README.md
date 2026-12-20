@@ -123,9 +123,21 @@ AGENTCH_API_URL=http://127.0.0.1:8080 AGENTCH_READ_TOKEN=... agentch mcp
 
 This starts a stdio MCP server with read-only tools for search, recording and transcript retrieval, task candidates, confirmed open todos and deadline follow-ups. See the [MCP tool list](docs/api.md#mcp-agentch-mcp).
 
+### Short answers with sources
+
+The read-only MCP tool [`answer_question`](docs/api.md#short-japanese-answers) answers in Japanese with up to eight quotes. Numbers in the answer refer to the corresponding entries in `sources`. Each source includes the recording start, speech window, citation ID and any correction reference. It makes no automatic claim about actions or identity.
+
+| Question | Tool arguments |
+| --- | --- |
+| What happened today? | `{"question":"今日何をした？"}` |
+| Who said what in yesterday's conversation about the budget? | `{"question":"あの会話で誰が何を言った？","day":"昨日","topic":"予算"}` |
+| What has the recording owner promised to do? | `{"question":"自分がやることは？"}` |
+
+If you know the conversation, pass `recording_id` instead of a day and topic. The tool will not guess a conversation from insufficient context. Follow `more` for additional results and use `get_segment_context` to check truncated quotes. It supports fixed questions and search terms without calling a language model to interpret arbitrary questions.
+
 ### Looking up a day or a conversation
 
-For a quick answer to “What happened today?”, call `recall_day` with `{"day":"今日","view":"brief"}`. The result draws quotes from across the day and includes a count of omitted segments (`omitted_segments`). If any are missing, leave out `view` and search for the topic or read the full timeline. A speaker's statement alone does not establish who took the action.
+For a closer look at the day's activity, call `recall_day` with `{"day":"今日","view":"brief"}`. The result draws quotes from across the day and includes a count of omitted segments (`omitted_segments`). If any are missing, leave out `view` and search for the topic or read the full timeline. A speaker's statement alone does not establish who took the action.
 
 For a question such as `ソラマートで牛乳買った？`, the search can also surface later remarks that omit the shop. A later quote naming milk (`later_item`) is stronger evidence than “I bought it” without an item (`later_unspecified`). Check both the speaker and the full quote. Neither establishes where someone shopped.
 
@@ -135,7 +147,7 @@ The MCP server keeps up to seven overview pages in memory and validates the save
 
 To reuse today's and yesterday's briefs after a restart, run `sync-once --refresh-summaries` with a private reader directory, then start `agentch mcp --summary-dir` with its `summaries` subdirectory. The optional [local handoff](docs/operations.md#private-briefs-across-restarts) stores sensitive plaintext excerpts. It still requires an online version check for each use. Live Dot and Duet connections have not been tested here.
 
-With that directory, `recall_day` also rejects quotes whose version IDs appear in the reader's local list of superseded or erased sources. After a [server restore](docs/operations.md#restoring-a-server-with-a-surviving-reader) reconcile any edits the reader may have missed.
+With that directory, the client records version IDs superseded by edits or erasures during sync. Answers, searches, transcript reads and task lists withhold a page that quotes any such version. After a [server restore](docs/operations.md#restoring-a-server-with-a-surviving-reader) reconcile any edits or erasures the reader may have missed and check task cancellations.
 
 ### What do I need to do?
 

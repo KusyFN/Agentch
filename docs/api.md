@@ -71,6 +71,47 @@ counts distinct recordings, including ones whose recording time is unknown. It a
 The feed measures completions. The [one-shot check](operations.md#one-shot-sync-check)
 keeps its outcome independent of these receipt counts.
 
+### Short Japanese answers
+
+The read-only MCP tool `answer_question` composes a first answer locally from the same
+HTTP reads as the other tools. It does not send the conversation to another model.
+Use one of these argument shapes.
+
+| Arguments | Read |
+| --- | --- |
+| `{"question":"今日何をした？"}` | Validates the saved Japan-time brief, or reads a new one. A short selection still samples across active hours. |
+| `{"question":"昨日ソラマードで牛乳買った？"}` | Filters a complete verified brief or searches the current day's text. Related reports and similar words are leads. |
+| `{"question":"あの会話で誰が何を言った？","day":"2026-12-01","topic":"予算"}` | Fetches that day's relevant speech, which may span recordings. |
+| `{"question":"あの会話で誰が何を言った？","recording_id":"rec_…"}` | Reads that recording directly. Unknown time stays unknown. Adding a day restricts it to speech on that day. |
+| `{"question":"自分がやることは？"}` | Reads the live open owner promises without a date filter. Accepted and pending items have separate headings. |
+
+Use the actual recording ID from a citation. The underlying `get_transcript` tool and
+`GET /v1/recordings/{recording_id}/segments` accept `include_evidence=true` to include
+the trusted `recorded_at` (null if unknown) and each segment's `confirmed_person`
+in one read. Without that switch the response is unchanged.
+
+The tool recognizes a small set of Japanese phrases. A specific dated question uses
+keyword matching. It does not translate arbitrary language into search filters. A missing
+conversation scope returns `needs_context` with no archive read. Conflicting filters,
+unavailable evidence, an older server missing required fields or a failed validation
+return a tool error. Do not answer from an older copy in that case.
+
+Keep `answer` and `sources` together. The number in each line is the one-based position
+in `sources`. Cite `ref`, the recording start `recorded_at`, `spoken_within` and any
+`evidence_ref`. Absolute times in the source fields are UTC. The Japanese text uses the
+start of each containing speech window in Japan time, not the instant a word was spoken.
+Only a confirmed person link identifies a person across recordings. The recording numbers
+used to distinguish local speakers are valid only within that response. The original
+quote remains available via its citation. The answer normalizes whitespace and brackets.
+
+There are at most eight quotations per answer. `answered` indicates available evidence,
+`no_evidence` means this read found none, and `partial` signals omissions, truncated
+quotes or ambiguous midnight windows. When `more` is present, call its tool with the
+supplied arguments. For a sampled brief, it starts the full timeline from the beginning
+on the returned ISO day. For other pages it continues after the displayed entries.
+Resolve a truncated quote with `get_segment_context` using its recording and segment IDs.
+Absence from a sample or from a search does not establish that an event did not happen.
+
 ### Daily recall
 
 `GET /v1/recall` requires a read token. MCP exposes `recall_day` with the same arguments except

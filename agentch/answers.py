@@ -1,0 +1,275 @@
+"""Small Japanese, quote-only answers over the same read tools used by a connector.
+
+Question text can only narrow a read. It cannot select a URL, request original text,
+modify state, infer identity, or turn a speaker's words into a verified action.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import date, datetime
+import re
+from typing import Any
+
+from agentch.daily_recall import JST
+from agentch.day_brief import DayBrief
+from agentch.textutil import UNTRUSTED_CONTENT_NOTICE, build_snippet, clean_text, normalize_for_search
+from agentch.timeutil import local_day_bounds_ms, parse_aware_timestamp, to_ms
+
+Page = dict[str, Any]
+Read = Callable[[str, Page], Page]
+_MAX_QUOTES = 8
+_DAY = re.compile(r"今日|昨日|[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_OVERVIEW = re.compile(r"(?:何を?(?:した|しましたか|してた|していた)|出来事|まとめ|振り返り)")
+_CONVERSATION = re.compile(r"(?:あの会話で|この会話で)?誰が何を?(?:言った|話した|言いましたか|話しましたか)")
+_TASKS = {"自分がやることは", "私がやることは", "自分のタスクは", "私のタスクは", "やることは"}
+_LEADS = {
+    "context": "前後の発言", "variant": "似た表現", "related": "関連する発言",
+    "later_item": "後の発言", "later_unspecified": "後の発言・品物は不明",
+}
+
+
+def _request(args: Page) -> tuple[str, Page] | None:
+    if not args.keys() <= {"question", "day", "topic", "recording_id"}:
+        raise ValueError("unsupported filter")
+    if any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in args.values()):
+        raise ValueError("invalid question or filter")
+    question = normalize_for_search(args["question"].strip())
+    day = args.get("day")
+    if day is not None and not _DAY.fullmatch(day):
+        raise ValueError("invalid date")
+    prefix = _DAY.match(question)
+    if prefix:
+        if day is not None and day != prefix.group():
+            raise ValueError("conflicting dates")
+        day = prefix.group()
+        question = question[prefix.end():].lstrip(" 、,")
+        if question.startswith("は") or question.startswith("の") and _OVERVIEW.fullmatch(question[1:].rstrip("?")):
+            question = question[1:].lstrip(" 、,")
+    if day and day not in ("今日", "昨日"):
+        date.fromisoformat(day)
+    recording_id = args.get("recording_id")
+    if recording_id is not None and not re.fullmatch("rec_[0-9a-f]{32}", recording_id):
+        raise ValueError("invalid recording id")
+    topic = args.get("topic")
+    phrase = question.removesuffix("?").strip()
+    if phrase in _TASKS:
+        if day or topic or recording_id:
+            raise ValueError("personal tasks are an open list, not a dated recording")
+        return "list_my_tasks", {"limit": _MAX_QUOTES}
+    scope = {"recording_id": recording_id} if recording_id else {}
+    if _CONVERSATION.fullmatch(phrase):
+        if recording_id and not day and not topic:
+            return "get_transcript", {**scope, "include_evidence": True, "limit": _MAX_QUOTES}
+        if not day or not (recording_id or topic):
+            return None
+    elif _OVERVIEW.fullmatch(phrase):
+        if not day:
+            return None
+        if not topic:
+            return "recall_day", {**scope, "day": day, "view": "brief"}
+    else:
+        if not day or not phrase:
+            return None
+        if topic:
+            raise ValueError("conflicting topics")
+        # A dated, specific question is passed to the same literal/variant matcher.
+        topic = question if "買" in phrase or "購入" in phrase else phrase
+    return "recall_day", {**scope, "day": day, **({"q": topic} if topic else {})}
+
+
+def _moment(value: str) -> datetime:
+    stamp = parse_aware_timestamp(value)
+    if stamp is None:
+        raise ValueError("missing timestamp offset")
+    return stamp.astimezone(JST)
+
+
+def _short_day(page: Page) -> list[Page]:
+    # Keep the normal 40-entry key for saved summaries. Do not lose the end of a
+    # busy day by slicing the first eight entries from a chronological response.
+    sample = DayBrief(to_ms(_moment(page["start"])), _MAX_QUOTES)
+    items = {}
+    for item in page["results"]:
+        sid = item["citation"]["segment_id"]
+        items[sid] = item
+        sample.consider_quote(sid, to_ms(_moment(item["spoken_within"]["start"])), item["snippet"],
+                              is_self=item["speaker"]["relation_to_owner"] == "self")
+    return [items[sid] for sid in sample.selected_ids()]
+
+
+def _quote(text: str) -> str:
+    # Do not let multiline text break out of a quoted line or create another citation.
+    text = " ".join(clean_text(text).split())
+    if not text:
+        raise ValueError("empty quotation")
+    return "「" + text.translate(str.maketrans("「」［］", "『』〔〕")) + "」"
+
+
+def _speaker(speaker: Page, person: Page | None, recording_number: int) -> str:
+    if speaker["relation_to_owner"] == "self":
+        return "録音者本人"
+    if person:
+        return _quote(person["display_name"]) + "（確認済み）"
+    if speaker["label"] is None:
+        return "話者不明"
+    name = _quote(speaker["display_name"]) if speaker["display_name"] else ""
+    return f"録音{recording_number}の話者{speaker['label']}{name}"
+
+
+def _source(citation: Page, recorded_at: str | None, window: Page, revision: str | None) -> Page:
+    rid, sid = citation["recording_id"], citation["segment_id"]
+    start, end = citation["start_ms"], citation["end_ms"]
+    expected = f"agentch:{rid}/segments/{sid}"
+    if (not re.fullmatch("rec_[0-9a-f]{32}", rid) or type(sid) is not int or sid < 1 or not 0 <= start < end
+            or citation["ref"] != f"{expected}@{start}-{end}ms"
+            or revision is not None and not re.fullmatch(rf"{expected}/revisions/[1-9][0-9]*", revision)):
+        raise ValueError("invalid citation")
+    if recorded_at is not None:
+        _moment(recorded_at)
+    if window["start"] is not None or window["end"] is not None:
+        if recorded_at is None or not _moment(recorded_at) <= _moment(window["start"]) < _moment(window["end"]):
+            raise ValueError("invalid speech window")
+    return {"ref": citation["ref"], "recording_id": rid, "segment_id": sid,
+            "start_ms": start, "end_ms": end, "recorded_at": recorded_at,
+            "spoken_within": window, "evidence_ref": revision}
+
+
+def _task_lines(page: Page, sources: list[Page]) -> list[str]:
+    lines = []
+    for key, state, title in (("confirmed", "accepted", "承認済みの約束"),
+                              ("needs_review", "pending", "未確認の候補")):
+        if page[key]:
+            lines.append(title)
+        for item in page[key]:
+            if (item["review"]["state"] != state or item["owner_relation"] != "self"
+                    or item["source_speaker"]["relation_to_owner"] != "self"):
+                raise ValueError("not an owner promise")
+            src = item["source"]
+            evidence = _source(src, src["recorded_at"], src["spoken_within"], src["evidence"]["latest_revision_ref"])
+            sources.append({**evidence, "task_id": item["task_id"], "review": state, "speaker": item["source_speaker"]})
+            due = item["due"]["date"]
+            deadline = f"期限 {date.fromisoformat(due).isoformat()}" if due else "期限不明"
+            recorded = src["recorded_at"]
+            when = _moment(recorded).strftime("%Y-%m-%d %H:%M 録音") if recorded else "録音時刻不明"
+            lines.append(f"［{len(sources)}］{_quote(item['text'])}（{deadline}、{when}）")
+    return lines
+
+
+def _speech_lines(page: Page, items: list[Page], sources: list[Page]) -> list[str]:
+    lines = []
+    recording_numbers: dict[str, int] = {}
+    for item in items:
+        transcript = item["transcript"]
+        revision = transcript["evidence_ref"]
+        kind = "human_correction" if revision else "machine_transcript"
+        if transcript["source"] != "current" or transcript["superseded"] or transcript["kind"] != kind:
+            raise ValueError("not current evidence")
+        if "segments" in page:
+            text, truncated = build_snippet(item["text"], [])
+            recorded_at = page["recorded_at"]
+        else:
+            text, truncated = item["snippet"], item["snippet_truncated"]
+            recorded_at = item["recorded_at"]
+        speaker, person = item["speaker"], item["confirmed_person"]
+        window = item["spoken_within"]
+        source = _source(item["citation"], recorded_at, window, revision)
+        number = recording_numbers.setdefault(source["recording_id"], len(recording_numbers) + 1)
+        if "segments" in page:
+            when = _moment(window["start"]).strftime("%Y-%m-%d %H:%M") if window["start"] else "時刻不明"
+        else:
+            when = _moment(window["start"]).strftime("%H:%M")
+        match = item.get("match", "transcript")
+        sources.append({**source, "match": match, "speaker": speaker, "confirmed_person": person,
+                        "truncated": truncated})
+        notes = [_LEADS.get(match), "訂正済み" if revision else None, "抜粋" if truncated else None]
+        labels = " ".join(note for note in notes if note)
+        quote = _quote(text)
+        if item.get("related_snippet"):
+            quote += " … " + _quote(item["related_snippet"])
+        lines.append(f"［{len(sources)}］{when}　{_speaker(speaker, person, number)}　{quote} {labels}".rstrip())
+    return lines
+
+
+def _validate_day(page: Page, params: Page) -> str:
+    day = date.fromisoformat(page["day"])
+    if page["timezone"] != JST.key or params["day"] not in {"今日", "昨日", day.isoformat()}:
+        raise ValueError("unexpected calendar day")
+    start, end = local_day_bounds_ms(day, JST)
+    if (start, end) != (to_ms(_moment(page["start"])), to_ms(_moment(page["end_exclusive"]))):
+        raise ValueError("unexpected date window")
+    for item in page["results"]:
+        window = item["spoken_within"]
+        if not start <= to_ms(_moment(window["start"])) < to_ms(_moment(window["end"])) <= end:
+            raise ValueError("out-of-day evidence")
+        if "recording_id" in params and params["recording_id"] != item["citation"]["recording_id"]:
+            raise ValueError("unexpected recording")
+    return day.isoformat()
+
+
+def _compose(name: str, params: Page, page: Page) -> Page:
+    sources: list[Page] = []
+    more = None
+    notes = []
+    day = None
+    if name == "list_my_tasks":
+        lines = _task_lines(page, sources)
+        if page["next_after_id"] is not None:
+            more = {"name": name, "arguments": {"after_id": page["next_after_id"]}}
+        if not lines:
+            lines.append("録音者本人の未完了の約束は、確認できる範囲では見つかりませんでした。")
+    else:
+        if name == "get_transcript":
+            items = page["segments"]
+            if (page["recording_id"] != params["recording_id"]
+                    or any(i["citation"]["recording_id"] != page["recording_id"] for i in items)):
+                raise ValueError("unexpected recording")
+            start = page["recorded_at"]
+            heading = _moment(start).strftime("%Y-%m-%d %H:%M 録音開始（日本時間）") if start else "録音時刻不明"
+            if page["next_offset"] is not None:
+                more = {"name": name, "arguments": {**params, "offset": page["next_offset"]}}
+        else:
+            day = _validate_day(page, params)
+            heading = f"{day}（日本時間）の発言"
+            pinned = {**params, "day": day}
+            if params.get("view") == "brief":
+                items = _short_day(page)
+                omitted = page["eligible_segments"] - len(items)
+                if omitted:
+                    notes.append(f"ほかに{omitted}区間を省略しました。")
+                    del pinned["view"]
+                    more = {"name": name, "arguments": pinned}
+            else:
+                items = page["results"][:_MAX_QUOTES]
+                if len(page["results"]) > len(items) or page["next_offset"] is not None:
+                    more = {"name": name, "arguments": {**pinned, "offset": len(items)}}
+            if page["ambiguous_segments"]:
+                notes.append(f"日付をまたぐ{page['ambiguous_segments']}区間は対象から外しました。")
+        lines = [heading, *_speech_lines(page, items, sources)]
+        if not sources:
+            lines.append("該当する発言を確認できませんでした。")
+        if any(s["truncated"] for s in sources):
+            notes.append("抜粋した発言は、引用元の全文を確認してください。")
+        if any(s["match"] in ("later_item", "later_unspecified") for s in sources):
+            lines.append("後の発言だけでは、購入先や誰が買ったかは確定できません。")
+
+    if more and not notes:
+        notes.append("続きがあります。")
+    status = "partial" if notes else "answered" if sources else "no_evidence"
+    return {"status": status, "day": day, "retrieval": page.get("retrieval", name),
+            "answer": "\n".join(lines + notes), "sources": sources, "more": more,
+            "content_notice": UNTRUSTED_CONTENT_NOTICE}
+
+
+def answer_question(args: Page, read: Read) -> Page:
+    """Produce a cited first answer. A request without a scope never guesses the last recording."""
+    try:
+        request = _request(args)
+        if request is None:
+            return {"status": "needs_context", "day": None, "retrieval": None, "sources": [], "more": None,
+                    "answer": "一日の記録には日付を、会話には録音IDか日付と話題を指定してください。",
+                    "content_notice": UNTRUSTED_CONTENT_NOTICE}
+        name, params = request
+        return _compose(name, params, read(name, params))
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, ValueError):
+        raise ValueError("invalid question or evidence") from None

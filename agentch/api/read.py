@@ -317,22 +317,30 @@ def get_recording(
 def list_segments(
     recording_id: str = Path(pattern=RECORDING_ID_PATTERN),
     include_source_versions: bool = False,
+    include_evidence: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     conn: sqlite3.Connection = Depends(get_connection),
 ) -> dict[str, Any]:
-    with read_snapshot(conn) if include_source_versions else nullcontext():
-        if queries.get_recording(conn, recording_id) is None:
+    with read_snapshot(conn) if include_source_versions or include_evidence else nullcontext():
+        recording = queries.get_recording(conn, recording_id)
+        if recording is None:
             raise api_error(404, "recording_not_found", "No recording with this id.")
         rows, next_offset = _page(queries.list_segments(conn, recording_id, limit=limit + 1, offset=offset), limit, offset)
         versions = _source_versions(conn, include_source_versions, [recording_id])
-    return {
+    segments = [segment_view(row) for row in rows]
+    body = {
         **versions,
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "recording_id": recording_id,
-        "segments": [segment_view(row) for row in rows],
+        "segments": segments,
         "next_offset": next_offset,
     }
+    if include_evidence:
+        body["recorded_at"] = iso_from_ms(trusted_start_ms(recording))
+        for segment, row in zip(segments, rows):
+            segment["confirmed_person"] = people.read_view(row["confirmed_person_id"], row["confirmed_person_name"])
+    return body
 
 
 MAX_CONTEXT_SEGMENTS = 3
