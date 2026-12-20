@@ -185,7 +185,7 @@ Upgrade the [private reader](transcript-feed.md#connecting-a-private-reader) and
 summary reader together. The first poll adds local tables to both stores. For a whole
 transcript erasure, the recording tag blocks even an unseen version or a new completion
 after a restore. The tag covers only that recording ID. It does not identify a new upload
-or extend to every past version of a single corrected or erased segment. The old reader
+or describe a single edited segment. See the [individual checks](#checking-edits-in-a-restored-feed) below. The old reader
 cannot open the new stores. On rollback, stop answering, retain the deletion records
 separately and reconcile the archive before using another client. Never discard the
 tables to work around a restore warning.
@@ -229,8 +229,22 @@ replica, stop serving the restored archive, reconcile the operator's clock, eras
 correction records, then repeat the poll. The reader cannot prove ancestry for an
 unobserved edit or a branch with a higher counter. Do not reuse the old reader on the
 upgraded database. A rollback requires an independent copy of the changes before
-retiring this replica. These checks run in the feed reader, not on raw API requests.
-See `tests/test_source_history.py` for the offline restore and upgrade tests.
+retiring this replica. Raw API requests do not consult the reader.
+
+Run `sync-once --refresh-summaries` once before starting upgraded clients with
+`--summary-dir`. In `summaries.sqlite3`, the `citation_history` table stores a recording
+tag, accepted version, a flag for a corrected recording clock and the revision numbers
+of surviving segments. It does not copy the comparison tags, times or erased segment IDs.
+The whole-recording stop replaces this row on full erasure.
+
+With that directory configured, even a live search against an unseen backup must
+pass local checks before any quote is returned. A missing segment or an older
+revision blocks the page. A changed recording version after a clock correction
+or the same positive edit number on a different version needs another poll to
+compare the full evidence. Unedited siblings remain searchable if the clock was
+never corrected. A newer edit can be shown immediately in that case. The checks
+do not add a network call. See `tests/test_source_history.py` and
+`tests/test_edited_citations.py` for offline restore and upgrade tests.
 
 ### Checking task history
 

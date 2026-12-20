@@ -291,6 +291,15 @@ class FeedReader:
             for row in conn.execute("SELECT version FROM retired"):
                 yield row["version"]
 
+    def citation_history(self) -> Iterator[tuple[str, str, int, str]]:
+        """Expose surviving IDs and revision numbers, never the text tags or recording times."""
+        with private_connection(self._directory, "transcripts.sqlite3", read_only=True) as conn:
+            for key, version, raw in conn.execute("SELECT recording_key, version, history FROM source_history"):
+                history = source_history.History.decode(raw)
+                revisions = {sid: history.revisions[sid][0] if sid in history.revisions else 0
+                             for sid in sorted(history.remaining)}
+                yield key, version, int(history.clock > 0), json.dumps(revisions, separators=(",", ":"))
+
     def pending(self, limit: int = MAX_VALIDITY_SOURCES) -> tuple[Pending, ...]:
         """Unacknowledged ids only. Call validate_and_read before using any text."""
         if not 1 <= limit <= MAX_VALIDITY_SOURCES:

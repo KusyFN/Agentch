@@ -115,6 +115,7 @@ def test_upgrade_recovers_erased_id_by_matching_replay_and_keeps_other_transcrip
         conn.execute("DROP TABLE source_history")
         conn.execute("DROP TABLE source_recordings")
     with closing(sqlite3.connect(private / "summaries" / "summaries.sqlite3")) as conn:
+        conn.execute("DROP TABLE citation_history")
         conn.execute("DROP TABLE erased_recordings")
     assert _invoke(server(harness, private), "recall_day", view="brief")[0]
     assert main(cmd) == 0

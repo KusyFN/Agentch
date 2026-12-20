@@ -22,7 +22,7 @@ import httpx
 from agentch import __version__
 from agentch.answers import answer_question
 from agentch.daily_memory import DailyMemory
-from agentch.saved_briefs import SavedBriefs
+from agentch.saved_briefs import Citation, SavedBriefs
 from agentch.textutil import UNTRUSTED_CONTENT_NOTICE
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -448,17 +448,23 @@ _QUOTED_PAGES = {**_TASK_PAGES, "search_transcripts": ("results",), "search_conf
 _SINGLE_RECORDING = {"get_transcript", "get_segment_context", "get_segment_revision"}
 
 
-def _single_source(name: str, payload: dict[str, Any], expected: str | None) -> set[str]:
+def _citation(item: dict[str, Any]) -> Citation:
+    ref = item["citation"]
+    return ref["recording_id"], ref["segment_id"], item["transcript"]["history_version"]
+
+
+def _single_source(name: str, payload: dict[str, Any], expected: str | None) -> list[Citation]:
     if name == "get_segment_context":
         context = payload["context"]
-        segments = [*context["before"], payload["segment"], *context["after"]]
+        citations = [_citation(s) for s in [*context["before"], payload["segment"], *context["after"]]]
     elif name == "get_transcript":
-        segments = payload["segments"]
+        citations = [_citation(s) for s in payload["segments"]]
     else:
-        segments = [payload]  # A numbered revision carries its citation at the top level.
-    if payload["recording_id"] != expected or any(s["citation"]["recording_id"] != expected for s in segments):
+        ref = payload["citation"]
+        citations = [(ref["recording_id"], ref["segment_id"], payload["revision"]["latest_version"])]
+    if payload["recording_id"] != expected or any(rid != expected for rid, _, _ in citations):
         raise ValueError("mismatched recording citations")
-    return {payload["recording_id"]}
+    return citations
 
 
 def _checked_page(
@@ -467,16 +473,22 @@ def _checked_page(
     """An older API may ignore the query switch. Require coverage of every cited recording."""
     try:
         if name in _SINGLE_RECORDING:
-            ids = _single_source(name, payload, expected)
+            citations = _single_source(name, payload, expected)
+            ids = {payload["recording_id"]}
         else:
-            field = "citation" if name in {"search_transcripts", "search_confirmed_person"} else "source"
-            ids = {item[field]["recording_id"] for key in _QUOTED_PAGES[name] for item in payload[key]}
+            items = (item for key in _QUOTED_PAGES[name] for item in payload[key])
+            if name in _TASK_PAGES:
+                citations = [(ref["recording_id"], ref["segment_id"], ref["evidence"]["latest_revision_version"])
+                             for ref in (item["source"] for item in items)]
+            else:
+                citations = [_citation(item) for item in items]
+            ids = {rid for rid, _, _ in citations}
             if expected is not None and ids - {expected}:
                 raise ValueError("unexpected recording")
         versions = payload.pop("source_versions")
         if not isinstance(versions, dict) or versions.keys() != ids:
             raise ValueError("unverified recording versions")
-        reader.check_sources(versions)
+        reader.check_sources(versions, citations)
         if name in _TASK_PAGES:
             reader.check_tasks(payload, _TASK_PAGES[name])
             del payload["task_progress"]
