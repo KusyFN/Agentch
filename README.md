@@ -119,6 +119,8 @@ The optional [private reader](docs/transcript-feed.md) saves full transcripts an
 
 Run [`agentch sync-once`](docs/operations.md#one-shot-sync-check) on the loopback host to check for new completions, upload shortfalls, work in progress, processing failures and sync failures. Supply an expected count only when known. Use [`intake_status`](docs/api.md#intake-status) in MCP to check receipts and processing separately.
 
+With [`--preview-reminders`](docs/operations.md#local-reminder-rehearsal), the same command checks accepted owner promises due today or tomorrow in Japan time against current evidence. A local mock recipient counts duplicates. Nothing is sent.
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): components, data model, pipeline and design decisions

@@ -261,6 +261,13 @@ page because a review or reassignment can affect an earlier ID. A missing item n
 qualifies. Withheld deadline rules match confirmed open todos. To roll back, use the previous
 read client and inspect ownership and evidence manually. No database migration is needed.
 
+An accepted promise with a trusted due date, a recording time and a source version has
+a `reminder` object. Otherwise it is null, including on unreviewed items. Its
+`change_key` and `evidence_key` have the [follow-up meanings](#follow-up-queue).
+`source_version` matches the opaque transcript revision used by the feed. A match still
+requires a current in-scope source, the same owner and speech window, and a final task
+reread. This field grants no feed access. See the [local rehearsal](operations.md#local-reminder-rehearsal).
+
 ### Confirmed open todos
 
 `GET /v1/tasks/confirmed-open?limit&offset` (MCP tool `list_confirmed_open_tasks`) answers "what are my confirmed open todos?". `GET /v1/tasks` is not suitable for that because it also lists accepted tasks whose source evidence is no longer valid. `GET /v1/follow-ups` is not suitable either because it omits tasks without a trusted due date and includes `pending` tasks. Both existing endpoints are unchanged.

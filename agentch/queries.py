@@ -528,7 +528,11 @@ def personal_tasks(
     Recheck historical classification before counting a row toward the page. A previously
     accepted third-party or video quote must not become the user's task after a speaker edit.
     """
-    statement = _task_select("s.text AS source_text, ")
+    statement = _task_select(
+        "s.text AS source_text, "
+        "(SELECT v.version_id FROM transcript_feed_source_versions AS v WHERE v.recording_id = t.recording_id) "
+        "AS source_version, "
+    )
     rows = conn.execute(
         f"""{statement}
             WHERE t.id > ? AND (? IS NULL OR t.id = ?)

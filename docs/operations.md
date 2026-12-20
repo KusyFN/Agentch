@@ -107,6 +107,36 @@ are separate snapshots; a completion between them may appear in the next check.
 To roll back, stop calling the command and follow the reader's private-copy and digest
 cleanup instructions. No deployment, service configuration or scheduler is installed.
 
+## Local reminder rehearsal
+
+Use the [one-shot check](#one-shot-sync-check) with `--preview-reminders` on a private
+test host. The option has **no outbound delivery path**. The regular command skips it.
+The two services must point at the same archive. Use the same dedicated reader directory
+on retries, and keep the preview receipts separate from archive and reader restores.
+
+1. After a successful intake read and sync, the client pages through
+   [personal promises](api.md#personal-promises) again, even if no transcript arrived.
+   This catches approvals that happened after ingestion. It considers only accepted
+   owner commitments due today or tomorrow in Japan time. Undated recordings, inferred
+   years, unreviewed tasks and sources outside the reader's activation stay out.
+2. The client revalidates the recording version, owner, current quote and speech window
+   and reads the task by id once more. Changed evidence, cancellation or completion
+   holds the item. The check is a snapshot. A later change cannot retract a past effect.
+3. The mock recipient stores one opaque idempotency key per feed event and follow-up
+   change key in `preview/receipts.sqlite3`. It stores no names, dates in plaintext, audio,
+   message text or credentials. A rename leaves the identity unchanged. A different due
+   date can create a new receipt. A reused task number on a different recording is distinct.
+4. `preview.recorded` counts new local receipts and `preview.duplicates` counts suppressed
+   retries. A null preview and exit code 1 mean the check failed or was skipped due to a
+   failed dependency. Retry with the same recipient. A successful sync remains committed.
+
+No write goes to the archive or its admin follow-up ledger. The simulated recipient
+combines its effect and deduplication in one local transaction. For Dot or Duet, require
+recipient-side idempotency and a durable acknowledgement before enabling actual sends.
+Losing or rewinding the recipient's own records can allow repeats. There is no claim
+of exactly-once delivery to a remote channel. To roll back, omit the option. Keep
+receipts until retries are retired, then follow the private-copy removal policy.
+
 ## Configuration
 
 Agentch reads environment variables only. `.env` is loaded by Docker Compose, not by Agentch itself.

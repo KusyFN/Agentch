@@ -33,17 +33,21 @@ _SCHEMA = (
          CHECK((version IS NULL) = (payload IS NULL)))""",
     # Remember ids only. Restoring an older server must not resurrect a known superseded revision.
     "CREATE TABLE IF NOT EXISTS retired (version TEXT PRIMARY KEY)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS source_by_version ON sources(version) WHERE version IS NOT NULL",
 )
 
 
 @contextmanager
-def _store(directory: Path) -> Iterator[sqlite3.Connection]:
+def private_connection(directory: Path, filename: str) -> Iterator[sqlite3.Connection]:
+    """Client-only SQLite file in an owner-only directory. Caller owns schema and transactions."""
+    if filename not in {"transcripts.sqlite3", "receipts.sqlite3"}:
+        raise ValueError("invalid reader database name")
     try:
         directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise SyncError("reader directory must be private and owned by this user")
-        path = directory / "transcripts.sqlite3"
+        path = directory / filename
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             info = os.fstat(fd)
@@ -55,19 +59,24 @@ def _store(directory: Path) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(path, isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA secure_delete = ON")
-            # One writer at a time, including across overlapping hourly invocations. A remote
-            # failure rolls the whole pass back. No lock is held on the producer's archive.
-            with transaction(conn):
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if tables and tables != {"reader", "sources", "retired"}:
-                    raise SyncError("not a reader database")
-                for sql in _SCHEMA:
-                    conn.execute(sql)
-                yield conn
+            yield conn
     except (sqlite3.Error, OSError):
         raise SyncError("reader storage unavailable") from None
     except (KeyError, TypeError, ValueError, IndexError):
         raise SyncError("invalid feed or reader data") from None
+
+
+@contextmanager
+def _store(directory: Path) -> Iterator[sqlite3.Connection]:
+    # One writer at a time, including across overlapping hourly invocations. A remote
+    # failure rolls the whole pass back. No lock is held on the producer's archive.
+    with private_connection(directory, "transcripts.sqlite3") as conn, transaction(conn):
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables and tables != {"reader", "sources", "retired"}:
+            raise SyncError("not a reader database")
+        for sql in _SCHEMA:
+            conn.execute(sql)
+        yield conn
 
 
 @dataclass(frozen=True)
@@ -200,6 +209,15 @@ class FeedReader:
                 (delivery.source_id, delivery.version),
             )
             return result.rowcount == 1
+
+    def validate_version(self, version: str) -> Json | None:
+        """Only a source already in this reader's scope can confirm a task revision."""
+        with _store(self._directory) as conn:
+            row = conn.execute("SELECT source_id FROM sources WHERE version = ?", (version,)).fetchone()
+        if row is None:
+            return None
+        payload = self.validate_and_read(row["source_id"])
+        return payload if payload and payload["source_version"] == version else None
 
     def validate_and_read(self, source_id: str) -> Json | None:
         """Recheck before each use. Purge a stale copy, leaving its replacement to the next poll."""

@@ -91,6 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync.add_argument("--feed-port", type=int, default=8090)
     sync.add_argument("--minutes", type=int, default=60, help="look back 1 to 1440 minutes for Auday receipts")
     sync.add_argument("--expected", type=int, help="known number of distinct Auday recordings expected")
+    sync.add_argument("--preview-reminders", action="store_true", help="record local mock receipts only")
     sync.set_defaults(handler=_sync_once)
 
     feed_credential = commands.add_parser(
@@ -475,14 +476,26 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
     from agentch.feed_reader import FeedReader, SyncError
 
     # A separate client per credential, with fixed loopback hosts even if API_URL or a proxy is set.
-    with httpx.Client(base_url=f"http://127.0.0.1:{args.api_port}", trust_env=False, timeout=20) as api:
+    preview_status: dict[str, int] | None = None
+    with (
+        httpx.Client(base_url=f"http://127.0.0.1:{args.api_port}", trust_env=False, timeout=20) as api,
+        httpx.Client(base_url=f"http://127.0.0.1:{args.feed_port}", trust_env=False, timeout=20) as feed,
+    ):
         intake = _receipt_report(api, read_token, args.minutes, args.expected)
-    with httpx.Client(base_url=f"http://127.0.0.1:{args.feed_port}", trust_env=False, timeout=20) as feed:
+        reader = FeedReader(feed, feed_token, args.reader_dir)
         try:
-            changes = FeedReader(feed, feed_token, args.reader_dir).sync()
+            changes = reader.sync()
         except SyncError as exc:
             print(f"sync failed: {exc}", file=sys.stderr)
             changes = None
+        if args.preview_reminders and changes is not None and intake is not None:
+            from agentch.reminder_preview import preview
+
+            try:
+                result = preview(api, read_token, reader, args.reader_dir / "preview", clock=utc_now)
+                preview_status = {"recorded": result.recorded, "duplicates": result.duplicates}
+            except SyncError as exc:
+                print(f"reminder preview failed: {exc}", file=sys.stderr)
     if intake is None:
         print("intake status unavailable", file=sys.stderr)
     outcome = "sync_failed"
@@ -495,8 +508,10 @@ def _poll_loopback(args: argparse.Namespace, read_token: str, feed_token: str) -
         "removed": len(changes.removed) if changes else None,
         "rewound": changes.rewound if changes else None,
         "intake": intake,
+        **({"preview": preview_status} if args.preview_reminders else {}),
     }))
-    return 0 if intake is not None and changes is not None else 1
+    ok = intake is not None and changes is not None and (not args.preview_reminders or preview_status is not None)
+    return 0 if ok else 1
 
 
 def _feed_credential_create(args: argparse.Namespace) -> int:
