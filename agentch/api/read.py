@@ -36,6 +36,7 @@ from agentch.day_brief import DayBrief
 from agentch.db import read_snapshot
 from agentch.follow_up_evidence import evidence_key
 from agentch.task_extraction import still_matches_deadline
+from agentch.task_progress import progress_view
 from agentch.textutil import (
     MAX_SEARCH_TERMS, UNTRUSTED_CONTENT_NOTICE, clean_text, normalize_for_search, search_terms,
 )
@@ -440,6 +441,7 @@ def _parse_follow_up_cursor(cursor: str | None, actual_today: date) -> _FollowUp
 @router.get("/v1/follow-ups")
 def list_follow_ups(
     include_source_versions: bool = False,
+    include_task_progress: bool = False,
     due_within_days: int = Query(default=7, ge=0, le=30, description="Include tasks due today .. today+N."),
     overdue_days: int = Query(default=7, ge=0, le=30, description="Include overdue tasks at most N days late."),
     cursor: str | None = Query(default=None, max_length=40),
@@ -469,6 +471,7 @@ def list_follow_ups(
     next_cursor = f"{today.isoformat()}~{rows[-1]['due_date']}~{rows[-1]['id']}" if has_more else None
     return {
         **versions,
+        **_progress_fields(rows, include_task_progress),
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "today": today.isoformat(),
         "timezone": settings.timezone,
@@ -478,9 +481,30 @@ def list_follow_ups(
     }
 
 
+def _progress_fields(rows: list[sqlite3.Row], enabled: bool) -> dict[str, Any]:
+    return {"task_progress": [progress_view(row) for row in rows]} if enabled else {}
+
+
+@router.get("/v1/tasks/progress")
+def list_task_progress(
+    response: Response,
+    after_id: int = Query(default=0, ge=0, le=2**63 - 1),
+    limit: int = Query(default=200, ge=1, le=500),
+    conn: sqlite3.Connection = Depends(get_connection),
+) -> dict[str, Any]:
+    """Page through current task counters. Restart at zero for each poll, even with no new text."""
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = queries.task_progress(conn, after_id=after_id, limit=limit + 1)
+    return {
+        "tasks": [progress_view(row) for row in rows[:limit]],
+        "next_after_id": rows[limit - 1]["id"] if len(rows) > limit else None,
+    }
+
+
 @router.get("/v1/tasks")
 def list_tasks(
     include_source_versions: bool = False,
+    include_task_progress: bool = False,
     review_state: Literal["pending", "accepted", "dismissed"] | None = None,
     commitment: Literal["explicit", "uncertain"] | None = None,
     recording_id: str | None = Query(default=None, pattern=RECORDING_ID_PATTERN),
@@ -505,6 +529,7 @@ def list_tasks(
         versions = _source_versions(conn, include_source_versions, (r["recording_id"] for r in rows))
     return {
         **versions,
+        **_progress_fields(rows, include_task_progress),
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "tasks": [task_view(row) for row in rows],
         "next_offset": next_offset,
@@ -515,6 +540,7 @@ def list_tasks(
 def list_my_tasks(
     response: Response,
     include_source_versions: bool = False,
+    include_task_progress: bool = False,
     limit: int = Query(default=50, ge=1, le=100),
     after_id: int = Query(default=0, ge=0, le=2**63 - 1),
     task_id: int | None = Query(default=None, ge=1, le=2**63 - 1),
@@ -544,6 +570,7 @@ def list_my_tasks(
         else:
             needs_review.append(item)
     body = {
+        **_progress_fields(rows[:limit], include_task_progress),
         "content_notice": UNTRUSTED_CONTENT_NOTICE, "confirmed": confirmed, "needs_review": needs_review,
         "next_after_id": rows[limit - 1]["id"] if len(rows) > limit else None,
     }
@@ -560,6 +587,7 @@ CONFIRMED_OPEN_MAX_OFFSET = 10_000
 @router.get("/v1/tasks/confirmed-open")
 def list_confirmed_open_tasks(
     include_source_versions: bool = False,
+    include_task_progress: bool = False,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=CONFIRMED_OPEN_MAX_OFFSET),
     conn: sqlite3.Connection = Depends(get_connection),
@@ -577,6 +605,7 @@ def list_confirmed_open_tasks(
     capped = next_offset is not None and next_offset > CONFIRMED_OPEN_MAX_OFFSET
     return {
         **versions,
+        **_progress_fields(rows, include_task_progress),
         "content_notice": UNTRUSTED_CONTENT_NOTICE,
         "tasks": [open_task_view(row) for row in rows],
         "next_offset": None if capped else next_offset,

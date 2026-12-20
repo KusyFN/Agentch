@@ -451,6 +451,26 @@ def latest_revision_version(conn: sqlite3.Connection, segment_id: int) -> int:
     return row["v"]
 
 
+def task_progress(conn: sqlite3.Connection, *, after_id: int, limit: int) -> list[sqlite3.Row]:
+    """Changed tasks, including completed and canceled ones absent from an open list.
+
+    The counters are independent. A canceled pending task may never have a follow-up
+    generation. Do not pull the original utterance or any admin note into this scan.
+    """
+    return conn.execute(
+        f"""SELECT t.id, t.recording_id, t.segment_id, t.review_state, t.completed_at_ms,
+                   t.review_evidence_version, t.commitment, t.owner_label, t.due_date,
+                   t.due_date_basis, t.due_date_reference, t.due_clock_revision,
+                   COALESCE(fg.generation, 0) AS follow_up_generation, {CANCELLATION_COLUMNS}
+            FROM task_candidates AS t
+            LEFT JOIN follow_up_task_generations AS fg ON fg.task_id = t.id
+            {LATEST_CANCELLATION_JOIN}
+            WHERE t.id > ? AND (fg.task_id IS NOT NULL OR ce.id IS NOT NULL)
+            ORDER BY t.id LIMIT ?""",
+        (after_id, limit),
+    ).fetchall()
+
+
 def list_tasks(
     conn: sqlite3.Connection,
     *,

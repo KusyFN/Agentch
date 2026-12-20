@@ -5,7 +5,7 @@ Every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`. E
 | Scope | Allowed |
 | --- | --- |
 | `ingest` | `POST /v1/audio/transcriptions` only. It cannot read anything back. |
-| `read` | `GET /v1/recall`, `/v1/search`, `/v1/recordings…`, `/v1/people…`, `/v1/intake/status`, `/v1/tasks`, `/v1/tasks/mine`, `/v1/tasks/confirmed-open` and `/v1/follow-ups`. It cannot write. |
+| `read` | `GET /v1/recall`, `/v1/search`, `/v1/recordings…`, `/v1/people…`, `/v1/intake/status`, `/v1/tasks`, `/v1/tasks/mine`, `/v1/tasks/confirmed-open`, `/v1/tasks/progress` and `/v1/follow-ups`. It cannot write. |
 | `admin` | `/v1/admin/*`. It cannot read transcripts through the agent endpoints. |
 
 Errors use `{"detail": {"code": "...", "message": "..."}}`. 401 Unauthorized means the token is missing, unknown or revoked. 403 Forbidden (`insufficient_scope`) means the token is valid but has the wrong scope. 422 Unprocessable Entity means the input is invalid.
@@ -325,6 +325,36 @@ A reviewed task whose segment was never revised is unaffected (`needs_recheck: f
 `evidence_key` (`fev_` + 64 hex, opaque) is an optimistic snapshot of the follow-up's evidence, used only to stage it in the admin ledger (below). It is **not** a dedupe key: it also changes on transitions that return to the same visible state (complete then reopen, dismiss then re-accept, cancel then restore, a same-date due revalidation, an owner reassignment), because it includes monotonic counters. It hashes only ids, dates, states and counters, never text, names or recipients.
 
 A polling adapter should dedupe on `change_key` (`task-<task_id>:<due_date>:<review_state>`). It stays the same across polls and changes only when the due date or review state changes. The adapter must store the keys it has delivered itself, because Agentch keeps no delivery state. Agentch does not choose a notification channel; the user must select one (for example chat, mail or a desktop notification) and configure it in the adapter.
+
+### Task changes after a restore
+
+Transcript versions deliberately ignore review, completion and cancellation. To
+detect a server that lost one of those changes, an independent reader can poll
+`GET /v1/tasks/progress` with its **read** credential. The endpoint returns no
+quotes, admin notes, dates, audio, voice features or credentials. The response is
+private metadata and should not be shared or cached by intermediaries.
+
+- `tasks` contains one current row for each surviving task with a recorded change,
+  including dismissed, completed or canceled items. This is a projection of
+  existing counters, not a history or a new transcript event.
+- Start each poll at `after_id=0`, even on a quiet hour. Pass `next_after_id` until
+  null. Pages are ordered by increasing task ID. The default `limit` is 200 and
+  the maximum is 500. Concurrent changes to earlier rows appear on the next poll.
+- Each row contains `task_id`, a stable `key` based on the recording and task id,
+  `generation` for material task updates, `cancellation_revision` for cancellations
+  and explicit restores, and an opaque `state_id` for comparing decisions at equal
+  counters. A number reused for a different recording has a different key.
+- Add `include_task_progress=true` on tasks, personal promises, confirmed open
+  tasks or follow-ups to receive `task_progress` for exactly the returned tasks,
+  including unchanged ones. Match by key, never by order or task number alone.
+  Default responses are unchanged.
+
+If either counter is lower than previously observed for that key, or equal counters
+have different state IDs, hold the page for operator reconciliation. Never lower a
+saved counter or discard one merely because an open list no longer includes a task.
+These markers cannot detect an unobserved change or guarantee that a later branch
+contains every past decision. Use source versions separately for transcript changes.
+Neither kind of marker authenticates the server or confirms delivery.
 
 ### Personal promises
 
