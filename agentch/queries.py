@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import islice
 
 from agentch.recording_clock import (
     CLOCK_COLUMNS,
@@ -613,6 +615,13 @@ def segment_attribution(conn: sqlite3.Connection, recording_id: str, segment_id:
 def personal_tasks(
     conn: sqlite3.Connection, *, after_id: int, task_id: int | None, limit: int,
 ) -> list[sqlite3.Row]:
+    """Ordinary polling stops once a complete page and its lookahead have been read."""
+    return list(islice(personal_task_rows(conn, after_id=after_id, task_id=task_id), limit))
+
+
+def personal_task_rows(
+    conn: sqlite3.Connection, *, after_id: int = 0, task_id: int | None = None,
+) -> Iterator[sqlite3.Row]:
     """Explicit, active promises in the owner's own words, including unreviewed suggestions.
 
     Recheck historical classification before counting a row toward the page. A previously
@@ -639,15 +648,11 @@ def personal_tasks(
             ORDER BY t.id""",
         params,
     )
-    result = []
     for row in rows:
         if (external_speech_context(row["source_text"], row["previous_text"], row["following_text"])
                 or not explicit_speaker_promise(row["text"])):
             continue
-        result.append(row)
-        if len(result) == limit:
-            break
-    return result
+        yield row
 
 
 def list_confirmed_open_tasks(conn: sqlite3.Connection, *, limit: int, offset: int) -> list[sqlite3.Row]:

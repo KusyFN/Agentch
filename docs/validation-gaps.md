@@ -172,6 +172,24 @@ selection, not speaker recognition. Tests also clear one label, purge the synthe
 ten days and check the surviving evidence IDs. Another case selects eight out of 100,000
 unlabeled turns without treating them as one person.
 
+### Near-term promises behind older suggestions
+
+Run `AGENTCH_PRIORITY_BENCHMARK=current python -m pytest -qs tests/test_task_priorities.py -k one_request`.
+To reproduce the old answer, run the same case on a clean export of `1059b42` with
+this test file copied in and set the variable to `legacy`. The fixture has 12
+unreviewed suggestions followed by six accepted owner promises. Count the three
+due today, tomorrow or yesterday in the first eight displayed results. Each method
+uses one HTTP read through TestClient on macOS arm64, Python 3.12.13, with one
+warm-up and 30 samples. Both select from the same synthetic text.
+
+| Selection | Reads | Missing / 3 | Median ms | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| First eight IDs | 1 | 3 | 2.53 | 3.11 |
+| Priority sample | 1 | 0 | 2.70 | 4.16 |
+
+The priority sample scans eligible rows. A large backlog can take longer than a
+single ordinary page. These timings exclude network and model latency.
+
 ### Other search and task limits
 
 - `/v1/search` uses NFKC-normalized substrings. It has no morphological analysis, kana/kanji equivalence or synonym handling. Results default to time order. The opt-in literal ranking (`order=relevance`) uses phrase, term window and match share. Its small labeled fixture deliberately disadvantages time order. The separate [daily recall API](api.md#daily-recall) adds limited kana and purchase variants. Neither test measures real-world semantic accuracy.

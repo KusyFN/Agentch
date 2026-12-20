@@ -400,7 +400,8 @@ TOOLS = (
         description=(
             "For 自分がやることは？ List explicit open promises by the marked recording owner. "
             "Only confirmed entries are accepted. Show needs_review separately as suggestions, never as assigned "
-            "tasks. Follow next_after_id. Cite source.ref, recorded_at and spoken_within. Never guess a null "
+            "tasks. For a short answer use view=priorities and report omitted counts from eligible. For a full "
+            "list omit view and follow next_after_id. Cite source.ref, recorded_at and spoken_within. Never guess a null "
             "date. Empty results do not establish that the user has nothing to do. Sends no notifications."
         ),
         input_schema={
@@ -409,10 +410,11 @@ TOOLS = (
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "after_id": {"type": "integer", "minimum": 0},
                 "task_id": {"type": "integer", "minimum": 1},
+                "view": {"type": "string", "enum": ["timeline", "priorities"]},
             },
             "additionalProperties": False,
         },
-        to_request=lambda a: ("/v1/tasks/mine", _pick(a, "limit", "after_id", "task_id")),
+        to_request=lambda a: ("/v1/tasks/mine", _pick(a, "limit", "after_id", "task_id", "view")),
     ),
     ToolSpec(
         name="list_confirmed_open_tasks",

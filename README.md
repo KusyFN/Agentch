@@ -161,6 +161,8 @@ After you enable summaries or reminder previews, keep using the same reader dire
 
 Use [`GET /v1/tasks/mine`](docs/api.md#personal-promises) or `list_my_tasks`. Only explicit promises from a speaker marked as the recording owner qualify. Show accepted promises (`confirmed`) separately from unreviewed candidates (`needs_review`). Each has a citation.
 
+For “自分がやることは？” the first answer considers the entire open list. It shows up to eight entries, accepted promises first. Within each group, trusted deadlines for today and tomorrow in Japan come first, followed by overdue, later and undated items. For the complete list, use `list_my_tasks` without a view and follow `next_after_id`.
+
 Playback or reported speech can exclude a whole segment. The check also uses the immediately preceding and following segments in the same recording when the gap between chunks is at most 10 seconds. This can hide a genuine promise or miss an unmarked quote. The read itself never sends a notification.
 
 ### Hourly reads
