@@ -64,6 +64,21 @@ def test_only_confirmed_near_term_owner_promises_with_live_evidence_and_feed_sco
             assert value.encode() not in data
 
 
+def test_an_adjacent_correction_can_identify_a_video_even_after_approval(harness, feed, tmp_path):
+    token = _activate(harness)
+    rid = record(harness, "音が聞こえます。", "私が明日までに資料を送ります。")
+    mark(harness, rid, "B")
+    task, = mine(harness)["needs_review"]
+    accept(harness, task["task_id"])
+    assert mine(harness, task_id=task["task_id"])["confirmed"]
+    _correct_segment(harness, rid, _segment_ids(harness, rid)[0], "これから動画を再生します。")
+    assert not mine(harness, task_id=task["task_id"])["confirmed"]
+    assert run(harness, feed, token, tmp_path).recorded == 0
+    # Another recording with the same timestamp has its own context and remains eligible.
+    owner_task(harness, seed=7490)
+    assert run(harness, feed, token, tmp_path).recorded == 1
+
+
 def test_japan_midnight_moves_the_window_without_double_counting_the_same_deadline(harness, feed, tmp_path):
     token = _activate(harness)
     owner_task(harness, text="私が明後日までに提出します。")

@@ -123,6 +123,18 @@ def test_plain_past_does_not_drop_an_independent_promise() -> None:
     assert (promise.segment_id, promise.due.text, promise.due.date.isoformat()) == (1, "tomorrow", "2026-12-01")
 
 
+def test_a_distant_or_finished_video_does_not_hide_a_personal_promise() -> None:
+    texts = [
+        SegmentText(1, "動画を再生します。", "A", 0, 5_000),
+        SegmentText(2, "私が明日までに送ります。", "A", 90_000, 95_000),
+        SegmentText(3, "動画を再生します。これで終わりです。", "A", 95_000, 100_000),
+        SegmentText(4, "私が明日までに提出します。", "A", 100_000, 105_000),
+    ]
+    assert [(t.segment_id, t.commitment, t.owner_label) for t in extract_task_candidates(iter(texts), _REFERENCE)] == [
+        (2, EXPLICIT, "A"), (4, EXPLICIT, "A"),
+    ]
+
+
 def test_multi_sentence_quote_keeps_due_and_citation_and_later_promise_stays() -> None:
     quoted, own = _extract("「了解です。明日までに送ります」と。12月15日までに私が確認します。")
     assert quoted.text == "「了解です。明日までに送ります」と。"

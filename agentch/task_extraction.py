@@ -44,20 +44,39 @@ _HEDGE = re.compile(
     re.IGNORECASE,
 )
 _THIRD_PARTY_SUBJECT = re.compile(
-    # An unqualified leading noun + が, or a speaker tag, can identify another actor.
-    # Withhold ownership without attempting to infer a name.
-    r"^(?!(?:自分|当方)が)[一-龯]{2,6}が|^(?:[一-龯ァ-ヶ]{2,12}|[A-Z]):|"
+    # A name-like subject can follow a date or topic. Keep first-person forms such as 当方が.
+    r"[一-龯々ァ-ヶー]{2,12}(?<!自分)(?<!当方)(?<!私)(?<!僕)(?<!俺)が|"
+    r"^(?:[一-龯々ァ-ヶー]{1,12}(?:さん|くん|様|氏)?|[A-Z])\s*:|"
+    r"(?:(?:私|わたし|僕|ぼく|俺|おれ)(?:たち|達|ら)|我々|われわれ)(?:は|で|が)|"
     r"(?:さん|くん|君|様|部長|課長|先生|母|父|兄|姉|弟|妹|両親|彼女?|同僚|上司|友人|友達|"
-    r"担当者|先方|相手|配信者|出演者|司会者)(?:が|は)|\b(?:he|she|they)(?:['’]ll| will)\b", re.IGNORECASE
+    r"担当者|先方|相手|配信者|出演者|司会者)(?:が|は|によると|によれば)|\b(?:he|she|they)(?:['’]ll| will)\b",
+    re.IGNORECASE,
 )
 _QUESTION = re.compile(r"(?:か|\?)[。.!]*\s*$")
 # A playback introduction may be a separate sentence in the same provider chunk.
 # Avoid suppressing the object of a real promise such as 動画を送ります.
 _PLAYBACK = re.compile(
-    r"(?:動画|テレビ|ラジオ|放送|配信|YouTube)(?:で|から|の(?:中|声|音声|台詞|セリフ|せりふ|発言|ナレーション))"
+    r"(?:動画|テレビ|ラジオ|放送|配信|YouTube)(?:で|から|内で|の(?:中|声|音(?!声|量|質|楽)|"
+    r"(?:音声|切り抜き)(?!を[^。!?\n]{0,24}(?:送ります|共有します|提出します|確認します))|"
+    r"台詞|セリフ|せりふ|発言|ナレーション))"
     r"|(?:動画|テレビ|ラジオ|配信)を(?:再生|流し|流す)|[\[【](?:動画|テレビ|音声|配信)[\]】]"
     r"|\b(?:in the video|on TV|on the radio|video playback)\b", re.IGNORECASE,
 )
+_READ_ALOUD = re.compile(
+    r"(?:メッセージ|返事|メール|手紙|台本|コメント)を(?:今から)?(?:読みます|読み上げ|読んでみ|代読)"
+)
+_REPORT_TAIL = re.compile(
+    r"(?:って|と)(?:[、, ]?[一-龯々ァ-ヶー]{1,12}(?:さん|くん|様)?(?:が|は|から))?"
+    r"(?:言[っい]|話し|聞[いき]|伝え|書[いき]|返事|連絡|のこと|いう(?:話|こと|内容))"
+)
+_BACK_REFERENCE = re.compile(r"(?:これ|今の|さっきの)(?:は|が).{0,20}(?:セリフ|台詞|発言|音声|メッセージ)")
+_AFTER_BREAK = re.compile(r"[。!?\n]\s*(?:" + _REPORT_TAIL.pattern + "|" + _BACK_REFERENCE.pattern + ")")
+# Match the report after a predicate. Plain と can instead mean "with" (友人と話してから) or
+# belong to an adverb (ちゃんと連絡します).
+_AFTER_PREDICATE = re.compile(r"(?:ます|です)[、, ]?" + _REPORT_TAIL.pattern)
+# Transcription can split an introduction or reporting clause from the quotation. Inspect only
+# the immediate neighbor in the same recording, using the original chunk timeline.
+ATTRIBUTION_GAP_MS = 10_000
 
 # FR-06.1 boundary guards. These are surface-form markers only, not sentiment or intent
 # inference. A sentence with only a refusal or a finished report (no commitment/request
@@ -85,7 +104,7 @@ _CHANGE = re.compile(
     r"変更|変わ|延期|延び|前倒し|\b(?:changed|moved|postponed|pushed back|rescheduled)\b", re.IGNORECASE
 )
 _REPORTED = re.compile(
-    r"[「」『』\"“”]|って言|と言って|と言われ|と話し|とのこと|と聞(?:い|き)|\b(?:said|says|told)\b",
+    r"[「」『』\"“”]|って言|と言って|と言われ|とのこと|と聞(?:い|き)|って[。.!?]*\s*$|\b(?:said|says|told)\b",
     re.IGNORECASE,
 )
 _CONDITIONAL = re.compile(r"もし|(?<![ばけ])なら(?![なず])|\bif\b|\bunless\b|\bwould\b|\bin case\b", re.IGNORECASE)
@@ -104,7 +123,8 @@ class _Guards:
 def _guards(normalized: str) -> _Guards:
     negative_or_done = bool(_REFUSAL.search(normalized) or _COMPLETED.search(normalized))
     ambiguous = negative_or_done or bool(
-        _REPORTED.search(normalized) or _CONDITIONAL.search(normalized) or _REVERSAL.search(normalized)
+        _REPORTED.search(normalized) or _AFTER_PREDICATE.search(normalized)
+        or _CONDITIONAL.search(normalized) or _REVERSAL.search(normalized)
     )
     return _Guards(negative_or_done, bool(_CHANGE.search(normalized)), ambiguous)
 _SENTENCE_BREAK = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+|\n+")
@@ -226,8 +246,8 @@ def split_sentences(text: str) -> list[str]:
     """Splits at sentence ends, but never inside a quotation within this text.
 
     A multi-sentence quotation therefore stays one sentence with its reporting frame,
-    so the quote guard applies to every commitment inside it. Quotations spanning
-    several segments are not tracked (a documented limitation).
+    so the quote guard applies to every commitment inside it. Adjacent segments are
+    checked separately for speech attribution.
     """
     sentences: list[str] = []
     start = 0
@@ -243,19 +263,56 @@ def split_sentences(text: str) -> list[str]:
 
 
 def extract_task_candidates(segments: Iterable[SegmentText], reference: DueReference) -> list[TaskCandidateDraft]:
+    """Process one recording in timeline order with a one-segment lookahead."""
     drafts: list[TaskCandidateDraft] = []
-    for segment in segments:
+    remaining = iter(segments)
+    previous = None
+    segment = next(remaining, None)
+    while segment is not None:
+        following = next(remaining, None)
         reference_date = chunk_reference_date(reference, segment.chunk_start_ms, segment.chunk_end_ms)
-        playback = has_playback_cue(segment.text)
+        before = after = None
+        if previous is not None and segment.chunk_start_ms - previous.chunk_end_ms <= ATTRIBUTION_GAP_MS:
+            before = previous.text
+        if following is not None and following.chunk_start_ms - segment.chunk_end_ms <= ATTRIBUTION_GAP_MS:
+            after = following.text
+        external = external_speech_context(segment.text, before, after)
         for sentence in split_sentences(segment.text):
-            draft = _classify_sentence(segment, sentence, reference_date, playback=playback)
+            draft = _classify_sentence(segment, sentence, reference_date, external=external)
             if draft is not None:
                 drafts.append(draft)
+        previous, segment = segment, following
     return drafts
 
 
 def has_playback_cue(segment_text: str) -> bool:
     return bool(_PLAYBACK.search(unicodedata.normalize("NFKC", segment_text)))
+
+
+def external_speech_context(text: str, previous: str | None, following: str | None) -> bool:
+    """Withhold the segment when explicit attribution crosses a sentence or chunk boundary.
+
+    The caller supplies only adjacent chunks within ATTRIBUTION_GAP_MS. A future playback
+    introduction does not describe an earlier promise, and a closed quote does not carry forward.
+    """
+    normalized = unicodedata.normalize("NFKC", text)
+    if _PLAYBACK.search(normalized) or _READ_ALOUD.search(normalized) or _AFTER_BREAK.search(normalized):
+        return True
+    if previous:
+        prior = unicodedata.normalize("NFKC", previous)
+        tail = _SENTENCE_BREAK.split(prior.rstrip("。.!? \n"))[-1]
+        if _inside_quote(prior) or _PLAYBACK.search(tail) or _READ_ALOUD.search(tail):
+            return True
+    if following:
+        lead = unicodedata.normalize("NFKC", following).lstrip(" 」』”\"、,\n")
+        if _REPORT_TAIL.match(lead) or _BACK_REFERENCE.match(lead):
+            return True
+    return False
+
+
+def explicit_speaker_promise(sentence: str) -> bool:
+    """A historical explicit flag alone cannot prove that the speaker made an unhedged promise."""
+    return speaker_owns_sentence(sentence) and not _HEDGE.search(unicodedata.normalize("NFKC", sentence))
 
 
 def speaker_owns_sentence(sentence: str) -> bool:
@@ -276,7 +333,7 @@ def speaker_owns_sentence(sentence: str) -> bool:
 
 
 def _classify_sentence(
-    segment: SegmentText, sentence: str, reference: ReferenceDate, *, playback: bool,
+    segment: SegmentText, sentence: str, reference: ReferenceDate, *, external: bool,
 ) -> TaskCandidateDraft | None:
     normalized = unicodedata.normalize("NFKC", sentence)
     first_person_commitment = bool(_COMMIT_JA.search(normalized) or _COMMIT_EN_SINGULAR.search(normalized))
@@ -298,8 +355,8 @@ def _classify_sentence(
     third_party = bool(_THIRD_PARTY_SUBJECT.search(normalized))
     hedged = bool(_HEDGE.search(normalized))
     question = bool(_QUESTION.search(normalized))
-    is_explicit = kind == "commitment" and not (third_party or hedged or question or guards.ambiguous or playback)
-    speaker_owns_it = not playback and speaker_owns_sentence(sentence)
+    is_explicit = kind == "commitment" and not (third_party or hedged or question or guards.ambiguous or external)
+    speaker_owns_it = not external and speaker_owns_sentence(sentence)
     return TaskCandidateDraft(
         segment_id=segment.segment_id,
         text=sentence,

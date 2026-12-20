@@ -20,7 +20,7 @@ from agentch.task_cancellation import (
     TASK_ACTIVE_SQL,
     TASK_CANCELED_SQL,
 )
-from agentch.task_extraction import has_playback_cue, speaker_owns_sentence
+from agentch.task_extraction import ATTRIBUTION_GAP_MS, explicit_speaker_promise, external_speech_context
 from agentch.textutil import escape_like
 
 # Every date window and ordering below uses the effective (admin-corrected or ingest) clock.
@@ -547,6 +547,35 @@ def list_follow_ups(
     ).fetchall()
 
 
+def _neighbor_text(*, earlier: bool) -> str:
+    """One adjacent segment in the same recording, resolved at this statement's revision snapshot."""
+    comparison, order = ("<", "DESC") if earlier else (">", "ASC")
+    gap = "c.start_ms - nc.end_ms" if earlier else "nc.start_ms - c.end_ms"
+    # Apply the gap to the closest row only. Filtering first could skip an intervening segment.
+    return f"""(SELECT CASE WHEN {gap} <= {ATTRIBUTION_GAP_MS}
+                         THEN CASE WHEN nr.action = 'correct' THEN nr.text ELSE n.text END END
+                FROM segments AS n JOIN chunks AS nc ON nc.id = n.chunk_id AND nc.recording_id = n.recording_id
+                LEFT JOIN segment_revisions AS nr ON nr.id = (
+                    SELECT id FROM segment_revisions WHERE segment_id = n.id ORDER BY version DESC LIMIT 1)
+                WHERE n.recording_id = s.recording_id AND (n.start_ms, n.id) {comparison} (s.start_ms, s.id)
+                ORDER BY n.start_ms {order}, n.id {order} LIMIT 1)"""
+
+
+_ATTRIBUTION_COLUMNS = (
+    f"s.text AS source_text, {_neighbor_text(earlier=True)} AS previous_text,"
+    f" {_neighbor_text(earlier=False)} AS following_text"
+)
+
+
+def segment_attribution(conn: sqlite3.Connection, recording_id: str, segment_id: int) -> sqlite3.Row | None:
+    """The same bounded context used to withhold personal promises on read and on speaker reassignment."""
+    return conn.execute(
+        f"""SELECT {_ATTRIBUTION_COLUMNS} FROM segments AS s JOIN chunks AS c ON c.id = s.chunk_id
+            WHERE s.recording_id = ? AND s.id = ? AND c.recording_id = s.recording_id""",
+        (recording_id, segment_id),
+    ).fetchone()
+
+
 def personal_tasks(
     conn: sqlite3.Connection, *, after_id: int, task_id: int | None, limit: int,
 ) -> list[sqlite3.Row]:
@@ -556,7 +585,7 @@ def personal_tasks(
     accepted third-party or video quote must not become the user's task after a speaker edit.
     """
     statement = _task_select(
-        "s.text AS source_text, "
+        f"{_ATTRIBUTION_COLUMNS}, "
         "(SELECT v.version_id FROM transcript_feed_source_versions AS v WHERE v.recording_id = t.recording_id) "
         "AS source_version, "
     )
@@ -574,7 +603,8 @@ def personal_tasks(
     )
     result = []
     for row in rows:
-        if has_playback_cue(row["source_text"]) or not speaker_owns_sentence(row["text"]):
+        if (external_speech_context(row["source_text"], row["previous_text"], row["following_text"])
+                or not explicit_speaker_promise(row["text"])):
             continue
         result.append(row)
         if len(result) == limit:
