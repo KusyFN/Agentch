@@ -131,17 +131,27 @@ def _embed(samples: np.ndarray, backend: EmbeddingBackend) -> SpanEmbedding:
     return embed_wav_span(span, 0, span.duration_ms, SpanQuality(span.duration_ms, False, False), backend)
 
 
-def compare(
-    backend: EmbeddingBackend, detector: TurnDetector, references: list[list[np.ndarray]], probes: list[list[np.ndarray]],
-) -> dict:
-    templates = []
+def synthetic_templates(
+    backend: EmbeddingBackend, references: list[list[np.ndarray]],
+) -> list[list[ConfirmedVoiceTemplate]]:
+    """Treat each generated reference as a separate confirmed recording of its fixture voice."""
+    people = []
     for voice, samples in enumerate(references):
+        templates = []
         for index, clip in enumerate(samples):
             vector = _embed(clip, backend)
             templates.append(ConfirmedVoiceTemplate(
                 _person(voice), f"fixture-{voice}-{index}", f"reference-{voice}-{index}", Confirmation.HUMAN_LINK,
                 vector.extractor, vector.span, vector.vector,
             ))
+        people.append(templates)
+    return people
+
+
+def compare(
+    backend: EmbeddingBackend, detector: TurnDetector, references: list[list[np.ndarray]], probes: list[list[np.ndarray]],
+) -> dict:
+    templates = [t for person in synthetic_templates(backend, references) for t in person]
     stats: dict[str, dict[str, Counts]] = {"baseline": {}, "screened": {}, "strict": {}}
     # Reuse the close probes, now pretending the true speaker is unregistered.
     # This is a separate challenge, not additional independent utterances.
@@ -180,10 +190,10 @@ def compare(
     }
 
 
-def main() -> None:
+def load_models(voices: tuple[str, ...]) -> tuple[EmbeddingBackend, TurnDetector]:
     installed = subprocess.check_output(["/usr/bin/say", "-v", "?"], timeout=15, text=True)
-    if not all(f"{v} (日本語（日本）)" in installed for v in _VOICES):
-        raise RuntimeError("the five Japanese system voices must be available")
+    if not all(f"{v} (日本語（日本）)" in installed for v in voices):
+        raise RuntimeError("the requested Japanese system voices must be available")
     segmentation = Path(os.environ["AGENTCH_EVAL_SEGMENTATION_MODEL"])
     embedding = Path(os.environ["AGENTCH_EVAL_EMBEDDING_MODEL"])
     with segmentation.open("rb") as model:
@@ -193,6 +203,11 @@ def main() -> None:
     detector = build_sherpa_onnx_diarizer(SherpaOnnxOptions(
         segmentation, embedding, DEFAULT_DIARIZER_CLUSTER_THRESHOLD, 15,
     ))
+    return backend, detector
+
+
+def main() -> None:
+    backend, detector = load_models(_VOICES)
     with TemporaryDirectory(prefix="agentch-voices-") as tmp:
         root = Path(tmp)
         references = [[_render(root, v, text, 170) for text in _REFERENCE] for v in _VOICES[:-1]]

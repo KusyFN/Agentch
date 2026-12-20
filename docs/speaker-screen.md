@@ -77,6 +77,43 @@ fixture. Strict mode returned only 3 correct candidates for 40 known clean
 utterances. The cost of abstention is substantial. Zero observed false IDs in
 this small experiment is not a production error bound.
 
+## Changing the number of confirmed examples
+
+With the same model files and four additional Japanese system voices (Grandma,
+Grandpa, Rocko and Shelley), run the following from the repository root.
+
+```sh
+python -m scripts.evaluate_reference_coverage
+python -m pytest -q tests/test_reference_coverage.py
+```
+
+Each of the four enrolled voices starts with the original two phrases. Add one
+new phrase at a time, at varied speeds, up to the pilot limit of five. All four
+conditions use the same six new probe sentences and the same strict matcher.
+Each condition covers 114 trials (24 clean, 30 unregistered, 24 noisy and 36
+overlapping). The last row reuses the same 24 clean queries,
+each time removing all examples of the true speaker. It counts as a separate
+check, without increasing the number of independent queries.
+
+| Measure | Trials | 2 examples | 3 examples | 4 examples | 5 examples |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Distinct voice, correct candidate | 12 | 2 | 6 | 8 | 7 |
+| Distinct voice, missed | 12 | 10 | 6 | 4 | 5 |
+| Close voice, missed | 12 | 12 | 12 | 12 | 12 |
+| Known clean voice, wrong person | 24 | 0 | 0 | 0 | 0 |
+| Five unregistered voices, false ID | 30 | 0 | 0 | 0 | 0 |
+| Noise, false ID | 24 | 0 | 0 | 0 | 0 |
+| Overlap, false ID | 36 | 0 | 0 | 0 | 0 |
+| True speaker removed, false ID | 24 | 0 | 0 | 0 | 0 |
+
+Four examples helped on these phrases. Five did not improve on four. The added
+examples also changed the sentences, speech rates and agreement among examples,
+so the trial cannot isolate a sample-count effect or establish a recommended
+minimum. The [long review replay](japanese-review-benchmark.md) uses the same
+enrollment phrases with a different set of queries and the real local pilot.
+Keep human confirmation and consent for every new source. A candidate must
+never become an example on its own.
+
 ## Limits and rollback
 
 The evaluation assumes valid human links for generated voices. No person, wearable,

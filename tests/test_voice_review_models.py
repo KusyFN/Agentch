@@ -25,11 +25,13 @@ from agentch.providers import FakeTranscriptionProvider
 from agentch.storage import AudioStore
 from agentch.voice_reference_pilot import PilotDependencies
 from agentch.worker import Worker
-from scripts.evaluate_speaker_screen import _EMBEDDING, _PROBES, _REFERENCE, _SEGMENTATION, _render
+from scripts.evaluate_reference_coverage import REFERENCE_COUNTS, REFERENCE_LINES
+from scripts.evaluate_speaker_screen import _EMBEDDING, _PROBES, _SEGMENTATION, _render
 
 
-@pytest.fixture
-def enrolled_pilot(pilot, monkeypatch, tmp_path):
+def _enroll(pilot, monkeypatch, tmp_path, reference_count: int) -> None:
+    if reference_count not in REFERENCE_COUNTS:
+        raise ValueError(f"use one of these synthetic reference counts: {REFERENCE_COUNTS}")
     segmentation = Path(os.environ["AGENTCH_EVAL_SEGMENTATION_MODEL"])
     embedding = Path(os.environ["AGENTCH_EVAL_EMBEDDING_MODEL"])
     for path, expected in ((segmentation, _SEGMENTATION), (embedding, _EMBEDDING)):
@@ -45,12 +47,14 @@ def enrolled_pilot(pilot, monkeypatch, tmp_path):
     )
     harness.workers.append(worker)
     recordings = []
-    for text, rate in [*zip(_REFERENCE, (170, 170), strict=True), (_PROBES[-1], 185)]:
+    for text, rate in [*REFERENCE_LINES[:reference_count], (_PROBES[-1], 185)]:
         samples = _render(tmp_path, "Kyoko", text, rate)
         recordings.append(harness.upload_ok(wav_bytes(samples), recorded_at="2026-11-30T11:00:00+09:00"))
     harness.drain(worker)
-    pilot.recordings = tuple(recordings)
-    for intent, rid in zip(("first", "second"), recordings[:2], strict=True):
+    # Keep the CLI fixture's two examples and held-out query separate from extra enrollment clips.
+    pilot.recordings = (recordings[0], recordings[1], recordings[-1])
+    intents = ["first", "second", *(f"extra-{i}" for i in range(3, reference_count + 1))]
+    for intent, rid in zip(intents, recordings[:-1], strict=True):
         _link(harness, rid, "A", pilot.person["person_id"])
         _, start, end = _segment(harness, rid, "A")
         body = _body(harness, rid, "A", pilot.person, offset_cs=0, length_cs=end // 10 - (start + 9) // 10)
@@ -63,13 +67,14 @@ def enrolled_pilot(pilot, monkeypatch, tmp_path):
     pilot.deps = PilotDependencies(clock=harness.clock)
     _initialized(pilot)
     assert pilot.authorize("--subject-consented")[0] == 0
-    assert pilot.enroll("first", REF_1)[0] == 0
-    assert pilot.enroll("second", REF_2)[0] == 0
-    return pilot
+    reference_ids = [REF_1, REF_2, *("vrr_" + f"a{i}" * 16 for i in range(3, reference_count + 1))]
+    for intent, reference_id in zip(intents, reference_ids, strict=True):
+        assert pilot.enroll(intent, reference_id)[0] == 0
+    assert pilot.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(reference_count,)]
 
 
-def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(enrolled_pilot):
-    pilot = enrolled_pilot
+def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(pilot, monkeypatch, tmp_path):
+    _enroll(pilot, monkeypatch, tmp_path, 2)
     query = ("review-recording", "--recording-id", pilot.recordings[2])
     code, result, error = pilot.pilot(*query)
     assert code == 0 and not error and len(result["windows"]) == 1
@@ -85,7 +90,7 @@ def test_real_local_review_of_a_different_synthetic_phrase_then_revoke(enrolled_
 
 
 @pytest.mark.skipif(not os.environ.get("AGENTCH_EVAL_LONG_REVIEW_HOURS"), reason="opt-in long Japanese timeline")
-def test_restarting_local_review_of_generated_japanese_speech(enrolled_pilot, tmp_path):
+def test_restarting_local_review_of_generated_japanese_speech(pilot, monkeypatch, tmp_path):
     """Stop after an uncommitted page. Reopen the same authorized sources in a fresh process."""
     import json
     from collections import Counter
@@ -100,7 +105,8 @@ def test_restarting_local_review_of_generated_japanese_speech(enrolled_pilot, tm
     from agentch.intake import IntakeRequest, register_upload, stage_upload
     from agentch.timeutil import to_ms
 
-    pilot = enrolled_pilot
+    reference_count = int(os.environ.get("AGENTCH_EVAL_REVIEW_REFERENCES", "2"))
+    _enroll(pilot, monkeypatch, tmp_path, reference_count)
     hours = int(os.environ["AGENTCH_EVAL_LONG_REVIEW_HOURS"])
     source = generate_timeline(tmp_path, hours)
     harness = pilot.harness
@@ -136,8 +142,9 @@ def test_restarting_local_review_of_generated_japanese_speech(enrolled_pilot, tm
     false_ids = sum(proposed[i] for i in range(4, 9))
     missed_clean = 24 * hours - sum(proposed[i] for i in range(4))
     assert _rows(harness, "SELECT COUNT(*) FROM recording_speaker_people WHERE recording_id=?", rid) == [(0,)]
-    assert pilot.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(2,)]
+    assert pilot.store_rows("SELECT COUNT(*) FROM vrs_envelopes") == [(reference_count,)]
     report = {
+        "references": reference_count,
         "hours": hours, "retained_ms": retained, "worker": worker, "delivered": len(delivered),
         "states": counts, "page_recomputed": len(replayed),
         "repeated_delivery": len(delivered) - len({w[0] for w in delivered}),
