@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -128,6 +129,30 @@ DIARIZED_DURATION_TOLERANCE_MS = 1000
 _PROVIDER_SPEAKER_LABEL = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
+MAX_KEYWORDS = 32
+MAX_KEYWORD_CHARS = 80
+MAX_KEYWORDS_BYTES = 4096
+
+
+def validate_keywords(terms: tuple[str, ...]) -> tuple[str, ...]:
+    """Validate literal, operator-selected vocabulary without exposing it in errors."""
+    if not isinstance(terms, tuple):
+        raise ValueError("transcription keywords must be a tuple")
+    if len(terms) > MAX_KEYWORDS:
+        raise ValueError("too many transcription keywords")
+    clean: list[str] = []
+    for term in terms:
+        if not isinstance(term, str) or not term or term != term.strip() or len(term) > MAX_KEYWORD_CHARS:
+            raise ValueError("invalid transcription keyword")
+        if any(c in "<>" or unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in term):
+            raise ValueError("invalid transcription keyword")
+        if term not in clean:
+            clean.append(term)
+    if len("\n".join(clean).encode("utf-8")) > MAX_KEYWORDS_BYTES:
+        raise ValueError("transcription keywords exceed byte limit")
+    return tuple(clean)
+
+
 def sends_language_hint(model: str) -> bool:
     return not model.startswith(_LANGUAGE_HINT_UNVERIFIED_MODEL_PREFIXES)
 
@@ -157,6 +182,7 @@ class OpenAITranscriptionProvider:
         base_url: str,
         timeout_seconds: float,
         http_client: httpx.Client | None = None,
+        keywords: tuple[str, ...] = (),
     ) -> None:
         if not api_key:
             raise ValueError("api_key must not be empty")
@@ -164,6 +190,9 @@ class OpenAITranscriptionProvider:
             raise ValueError("model must not be empty")
         if model != OPENAI_DIARIZE_MODEL and model.startswith(OPENAI_DIARIZE_MODEL):
             raise ValueError(f"only the exact model {OPENAI_DIARIZE_MODEL!r} is supported for diarized output")
+        self._keywords = validate_keywords(keywords)
+        if self._keywords and model != "gpt-transcribe":
+            raise ValueError("transcription keywords require gpt-transcribe")
         self._api_key = api_key
         self.model = model
         # Read by the worker: a provider that returns chunk-local speakers excludes a local diarizer.
@@ -177,7 +206,9 @@ class OpenAITranscriptionProvider:
     def transcribe(self, audio_path: Path, context: ChunkContext, language: str | None) -> TranscriptionResult:
         if self.produces_chunk_speakers:
             return self._transcribe_diarized(audio_path, context)
-        form = {"model": self.model, "response_format": "json"}
+        form: dict[str, str | list[str]] = {"model": self.model, "response_format": "json"}
+        if self._keywords:
+            form["keywords[]"] = list(self._keywords)
         if language and sends_language_hint(self.model):
             form["language"] = language
         body = self._post(audio_path, form)
@@ -205,7 +236,7 @@ class OpenAITranscriptionProvider:
         input_tokens, output_tokens = _usage_tokens(body.get("usage"))
         return TranscriptionResult(segments=segments, input_tokens=input_tokens, output_tokens=output_tokens)
 
-    def _post(self, audio_path: Path, form: dict[str, str]) -> Any:
+    def _post(self, audio_path: Path, form: dict[str, str | list[str]]) -> Any:
         """Sends one request and returns the decoded JSON body; classifies every failure for retry."""
         try:
             with audio_path.open("rb") as audio:

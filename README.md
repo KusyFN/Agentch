@@ -89,6 +89,13 @@ docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --b
 
 Both paths are required, must be distinct absolute paths, and the files must be readable by uid 10001. To roll back, run `docker compose -f docker-compose.yml up -d --build --force-recreate worker` (never `down -v`; data and volumes are kept). See [Diarization with Docker Compose](docs/operations.md#diarization-with-docker-compose-opt-in).
 
+### Optional transcription dictionary
+
+The [dictionary guide](docs/auday-dictionary.md) describes an opt-in, field-shape-only
+Auday intake diagnostic and the independent worker vocabulary file for `gpt-transcribe`.
+Automatic Auday dictionary import remains unverified. Enable the diagnostic only temporarily,
+and use explicitly authorized vocabulary; hints are not proof of speech.
+
 ### Checking speaker suggestions offline
 
 An [operator pilot](docs/voice-reference-pilot.md) can keep encrypted voice references in a separate store with explicit consent. The [synthetic Japanese evaluation](docs/speaker-screen.md) tests a stricter rule for automatically selected spans. It withholds a suggestion on detected overlap or noise, a close tie, or a weaker match than the person's own examples have with each other. This also misses genuine speakers. A candidate requires human confirmation and cannot set a name, a task owner or a notification.

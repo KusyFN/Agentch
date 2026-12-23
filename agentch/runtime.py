@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -10,7 +12,10 @@ from agentch.audio import FfmpegDecoder, max_samples_for_duration
 from agentch.config import DEFAULT_OPENAI_MODEL, ConfigError, Settings
 from agentch.db import init_db
 from agentch.diarization import Diarizer
-from agentch.providers import FakeTranscriptionProvider, OpenAITranscriptionProvider, TranscriptionProvider
+from agentch.providers import (
+    MAX_KEYWORDS_BYTES, FakeTranscriptionProvider, OpenAITranscriptionProvider,
+    TranscriptionProvider, validate_keywords,
+)
 from agentch.storage import AudioStore
 from agentch.streaming_chunks import FfmpegBlockSource
 from agentch.worker import Worker
@@ -27,9 +32,39 @@ def load_openai_api_key(env: Mapping[str, str]) -> str:
     return key
 
 
+def load_transcription_keywords(env: Mapping[str, str]) -> tuple[str, ...]:
+    """Read an optional bounded UTF-8 vocabulary file only in the worker process."""
+    filename = env.get("AGENTCH_TRANSCRIPTION_KEYWORDS_FILE", "").strip()
+    if not filename:
+        return ()
+    try:
+        # Reject special files (e.g. FIFOs) before reading. O_NONBLOCK also guards
+        # against blocking on a FIFO substituted during open on POSIX.
+        fd = os.open(filename, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("not a regular file")
+            raw = stream.read(MAX_KEYWORDS_BYTES + 1)
+        if len(raw) > MAX_KEYWORDS_BYTES:
+            raise ValueError("too many bytes")
+        text = raw.decode("utf-8").replace("\r\n", "\n")
+        if "\r" in text:
+            raise ValueError("invalid line ending")
+        return validate_keywords(tuple(line.strip() for line in text.split("\n") if line.strip()))
+    except (OSError, ValueError):
+        # Path and contents can be sensitive; avoid exception chains in startup logs.
+        raise ConfigError("invalid AGENTCH_TRANSCRIPTION_KEYWORDS_FILE") from None
+
+
 def build_provider(settings: Settings, env: Mapping[str, str]) -> TranscriptionProvider:
     if settings.transcription_provider is None:
         raise ConfigError("set AGENTCH_TRANSCRIPTION_PROVIDER to 'openai' or 'fake' before starting the worker")
+    keywords = load_transcription_keywords(env)
+    if keywords and (
+        settings.transcription_provider != "openai"
+        or (settings.openai_model or DEFAULT_OPENAI_MODEL) != "gpt-transcribe"
+    ):
+        raise ConfigError("transcription keywords require the openai provider and gpt-transcribe model")
     if settings.transcription_provider == "fake":
         logger.warning("using the fake transcription provider: transcripts will be synthetic placeholders")
         return FakeTranscriptionProvider()
@@ -38,6 +73,7 @@ def build_provider(settings: Settings, env: Mapping[str, str]) -> TranscriptionP
         model=settings.openai_model or DEFAULT_OPENAI_MODEL,
         base_url=settings.openai_base_url,
         timeout_seconds=settings.openai_timeout_seconds,
+        keywords=keywords,
     )
     if provider.produces_chunk_speakers:
         logger.warning(

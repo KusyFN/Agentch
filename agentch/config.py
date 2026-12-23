@@ -169,6 +169,8 @@ class Settings:
     # Chunk files are only written if this much disk space stays free afterwards.
     min_free_disk_bytes: int = 256 * 1024 * 1024
     vad: VadSettings = field(default_factory=VadSettings)
+    # Temporary shape-only diagnostic for authenticated Auday multipart uploads.
+    auday_form_diagnostics: bool = False
     # Synchronous Auday mode. Disabled by default: verbose_json is then rejected (422) exactly as
     # before and json/text keep the asynchronous 202 contract.
     auday_sync_enabled: bool = False
@@ -209,6 +211,8 @@ class Settings:
     transcript_feed_enabled: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.auday_form_diagnostics, bool):
+            raise ConfigError("AGENTCH_AUDAY_FORM_DIAGNOSTICS must be a boolean")
         self._validate_auday_sync()
         self._validate_auday_async()
         if not isinstance(self.transcript_feed_enabled, bool):
@@ -441,6 +445,7 @@ class Settings:
             max_derived_audio_bytes=reader.integer("AGENTCH_MAX_DERIVED_AUDIO_BYTES", cls.max_derived_audio_bytes),
             min_free_disk_bytes=reader.integer("AGENTCH_MIN_FREE_DISK_BYTES", cls.min_free_disk_bytes),
             vad=vad,
+            auday_form_diagnostics=reader.boolean("AGENTCH_AUDAY_FORM_DIAGNOSTICS", False),
             auday_sync_enabled=reader.boolean("AGENTCH_AUDAY_SYNC_ENABLED", False),
             auday_sync_max_upload_bytes=reader.integer(
                 "AGENTCH_AUDAY_SYNC_MAX_UPLOAD_BYTES", cls.auday_sync_max_upload_bytes
