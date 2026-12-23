@@ -15,7 +15,9 @@ Exception (opt-in, AGENTCH_AUDAY_ASYNC_ENABLED): verbose_json WITH the request h
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+from collections import Counter
 
 from fastapi import APIRouter, Depends, File, Form, Header, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -55,9 +57,37 @@ SYNC_RESPONSE_FORMAT = "verbose_json"
 INTAKE_PATH = "/v1/audio/transcriptions"
 INTAKE_METHOD = "POST"
 INTAKE_SCOPE = "ingest"
+logger = logging.getLogger(__name__)
+# Only fixed, non-sensitive field names may appear in diagnostics. Unknown keys
+# can themselves contain private data; report their count, never their spelling.
+_DIAGNOSTIC_FIELDS = frozenset({
+    "file", "model", "source", "response_format", "recorded_at", "recorded_end_at",
+    "timestamp_granularities[]", "timestamp_granularities", "language", "languages", "languages[]",
+    "prompt", "keywords", "keywords[]", "hotwords", "hotwords[]", "hot_words", "hot_words[]",
+    "dictionary", "dictionary[]", "transcription_dictionary", "transcriptionDictionary",
+    "vocabulary", "vocabulary[]", "initial_prompt", "temperature",
+})
 
 
-@router.post(INTAKE_PATH)
+async def observe_auday_form(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    _principal: Principal = Depends(require_ingest),
+) -> None:
+    """Opt-in shape-only diagnostic; FastAPI already parsed and bounded this form."""
+    if not settings.auday_form_diagnostics:
+        return
+    form = await request.form()
+    if form.get("source", "auday") != "auday":
+        return
+    counts = Counter(key for key, _ in form.multi_items())
+    known = {key: counts[key] for key in sorted(_DIAGNOSTIC_FIELDS) if key in counts}
+    unknown_parts = sum(count for key, count in counts.items() if key not in _DIAGNOSTIC_FIELDS)
+    logger.info("auday_form_shape fields=%s unknown_parts=%d async_header=%s",
+                known, unknown_parts, request.headers.get(ASYNC_HEADER, "").strip() == "1")
+
+
+@router.post(INTAKE_PATH, dependencies=[Depends(observe_auday_form)])
 def create_transcription(
     request: Request,
     file: UploadFile = File(...),

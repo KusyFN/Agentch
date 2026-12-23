@@ -89,6 +89,13 @@ docker compose -f docker-compose.yml -f docker-compose.diarization.yml up -d --b
 
 2つのパスはどちらも必須で、互いに異なる絶対パスにしてください。ファイルはUID 10001から読める必要があります。元に戻すには `docker compose -f docker-compose.yml up -d --build --force-recreate worker` を実行します（`down -v` は使わないでください。データとボリュームは残ります）。[Docker Composeでの話者分離](docs/operations.md#diarization-with-docker-compose-opt-in)を参照してください。
 
+### オプションの文字起こし辞書
+
+[辞書ガイド](docs/auday-dictionary.md)では、Auday受信時のフィールド名・件数だけを確認する
+一時的な診断機能と、`gpt-transcribe`用の独立したワーカー辞書ファイルを説明しています。
+Audayの辞書の自動取り込みは未検証です。診断は一時的に有効化し、許可された用語のみ設定してください。
+ヒントは実際に発話された証拠ではありません。
+
 ### 話者候補をローカルで検証する
 
 [管理者向けの試験機能](docs/voice-reference-pilot.ja.md)では、本人から明示的に同意を得た声の見本を暗号化し、アーカイブとは別に保存できます。[日本語の合成音声による試験](docs/speaker-screen.md)では、自動で選ぶ区間に厳しい判定条件を設けました。声の重なりや雑音を検出した場合、候補が僅差の場合、本人の見本同士より一致度が低い場合は「不明」とします。この条件では本人の声も見逃します。候補は人が確認する必要があり、名前の設定、タスクの担当者の決定、通知には使いません。

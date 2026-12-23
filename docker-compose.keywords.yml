@@ -1,0 +1,13 @@
+# Opt-in operator vocabulary. Pass only an explicitly selected file to the worker.
+# docker compose -f docker-compose.yml -f docker-compose.keywords.yml up -d
+services:
+  worker:
+    environment:
+      AGENTCH_TRANSCRIPTION_KEYWORDS_FILE: /run/agentch/keywords.txt
+    volumes:
+      - type: bind
+        source: ${AGENTCH_TRANSCRIPTION_KEYWORDS_HOST_FILE:?set a private UTF-8 vocabulary file}
+        target: /run/agentch/keywords.txt
+        read_only: true
+        bind:
+          create_host_path: false
